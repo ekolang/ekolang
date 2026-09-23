@@ -1,0 +1,21 @@
+# clangd 配置（clangd 22 / clang 22）
+# 关键点：
+# 1. 编译数据库放在项目根目录 compile_commands.json（clangd 自动发现）
+# 2. --target 必须设为 MinGW，否则 clangd 默认用 msvc target 解析 MinGW 的 stdio.h 失败
+# 3. -D__CLANG_MAX_ALIGN_T_DEFINED 抑制 clang 与 GCC 13.2 对 max_align_t 的重定义冲突
+CompileFlags:
+  Compiler: F:/c++/mingw64/bin/g++.exe
+  Add:
+    - --target=x86_64-w64-mingw32
+    - -std=c++17
+    - -D__CLANG_MAX_ALIGN_T_DEFINED
+    # 项目自身 include 路径
+    - -IF:/Project/newlgg/include
+    - -IF:/Project/newlgg/interpreter
+    # MinGW libstdc++ 头文件（g++ -E -x c++ - -v 提取）
+    - -IF:/c++/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/include/c++
+    - -IF:/c++/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/include/c++/x86_64-w64-mingw32
+    - -IF:/c++/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/include/c++/backward
+    - -IF:/c++/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/include
+    - -IF:/c++/mingw64/lib/gcc/x86_64-w64-mingw32/13.2.0/include-fixed
+    - -IF:/c++/mingw64/x86_64-w64-mingw32/include

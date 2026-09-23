@@ -1,0 +1,6 @@
+x := 1
+print(x)
+for v := range [10, 20] {
+    print(v)
+}
+print("done")

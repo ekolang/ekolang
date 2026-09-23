@@ -1,0 +1,57 @@
+// Go 风格特性测试
+
+// 1. := 短变量声明
+x := 10
+y := 20
+print(x + y)
+
+// 2. ++/-- 运算符
+x++
+print(x)
+
+y--
+print(y)
+
+// 3. append 内置函数
+arr := [1, 2, 3]
+arr = append(arr, 4)
+print(len(arr))
+
+// 4. struct 定义和使用
+p := {"x": 10, "y": 20}
+print(p.x)
+print(p.y)
+
+// 5. switch 语句
+val := 2
+switch (val) {
+    case 1:
+        print("one")
+    case 2:
+        print("two")
+    case 3:
+        print("three")
+}
+
+// 6. 类型转换
+s := "123"
+n := int(s)
+print(n)
+
+f := float64(n)
+print(f)
+
+// 7. 多返回值（简化：用 struct 模拟）
+func swap(a, b) {
+    return {"first": b, "second": a}
+}
+
+result := swap(1, 2)
+print(result.first)
+print(result.second)
+
+// 8. string 操作
+str := "hello"
+print(len(str))
+
+print("Go style features test passed!")

@@ -1,0 +1,10 @@
+func worker(id) {
+    print("worker " + id + " done")
+}
+
+go worker("A")
+go worker("B")
+go worker("C")
+go worker("D")
+go worker("E")
+print("main: launched 5 workers")

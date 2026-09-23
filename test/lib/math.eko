@@ -1,0 +1,8 @@
+export add;
+export PI;
+
+var PI = 3;
+
+func add(a, b) {
+    return a + b;
+}

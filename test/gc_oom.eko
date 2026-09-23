@@ -1,0 +1,18 @@
+// 8.2 / 8.3 / 8.5 端到端验证：受控 OOM
+// 预期：在小 --max-heap 下，因局部变量 chain 持续持有整条数组链（GC 无法回收），
+//       分配超限后抛出受控 OutOfMemoryError，VM 转译为 RE_RUNTIME 并以非零码退出，而非崩溃。
+
+func buildChain(n) {
+    var chain = [];
+    var i = 0;
+    while (i < n) {
+        var a = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        a[0] = chain;
+        chain = a;
+        i = i + 1;
+    }
+    return chain;
+}
+
+buildChain(100000);
+print("SHOULD_NOT_REACH");

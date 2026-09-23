@@ -1,0 +1,24 @@
+func fib(n) {
+    if (n < 2) {
+        return n;
+    }
+    return fib(n - 1) + fib(n - 2);
+}
+print(fib(10));
+
+func fact(n) {
+    var r = 1;
+    var i = 1;
+    while (i <= n) {
+        r = r * i;
+        i = i + 1;
+    }
+    return r;
+}
+print(fact(5));
+
+func greet(name) {
+    var msg = name;
+    return msg;
+}
+print(greet(42));

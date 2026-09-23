@@ -1,0 +1,8 @@
+func f(n) {
+    return n;
+}
+print(f(42));
+func g(n) {
+    return n;
+}
+print(g(7));

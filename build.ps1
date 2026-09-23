@@ -1,0 +1,21 @@
+$ErrorActionPreference = "Continue";
+
+Write-Host "=== 编译 semantic (C) ==="
+gcc -std=c99 -Wall -Wextra -O2 -o semantic\semantic.exe semantic\semantic.c semantic\semantic_main.c
+if ($LASTEXITCODE -ne 0) { Write-Error "编译失败: semantic (exit=$LASTEXITCODE)"; exit 1 }
+
+Write-Host "=== 编译 ekoc (C++ 单一可执行文件) ==="
+g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter `
+    -DEKO_VERSION_MAJOR=0 -DEKO_VERSION_MINOR=1 -DEKO_VERSION_PATCH=0 `
+    -o interpreter\ekoc.exe `
+    interpreter\main.cpp `
+    interpreter\console\console.cpp
+if ($LASTEXITCODE -ne 0) { Write-Error "编译失败: ekoc (exit=$LASTEXITCODE)"; exit 1 }
+
+Write-Host "=== 编译 test_runner (C++ 测试运行器, 10.1) ==="
+g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter `
+    -o test\test_runner.exe `
+    test\test_runner.cpp
+if ($LASTEXITCODE -ne 0) { Write-Error "编译失败: test_runner (exit=$LASTEXITCODE)"; exit 1 }
+
+Write-Host "=== 完成 (产物: interpreter\ekoc.exe, test\test_runner.exe) ==="

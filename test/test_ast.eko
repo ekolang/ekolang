@@ -1,0 +1,39 @@
+func fib(n) {
+    if (n < 2) {
+        return n;
+    } else {
+        return fib(n - 1) + fib(n - 2);
+    }
+}
+
+class Counter {
+    func inc(self) {
+        self.count = self.count + 1;
+        return self.count;
+    }
+}
+
+func main() {
+    var i = 0;
+    var total = 0;
+    for (var k = 0; k < 10; k = k + 1) {
+        total = total + k;
+    }
+    while (i < 3) {
+        print(i);
+        i = i + 1;
+    }
+    switch (total) {
+        case 45:
+            print("forty-five");
+        default:
+            print("other");
+    }
+    var arr = [1, 2, 3];
+    arr[0] = arr[0] * 2;
+    break;
+    continue;
+    return fib(10);
+}
+
+main();

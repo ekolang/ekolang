@@ -1,0 +1,486 @@
+#pragma once
+// NativeBackend：把 eko AST 转译为 C++ 源码（原生后端，与 VM 后端并级）。
+// 关键优化：局部数值类型推断（inferNumVars）+ 数值特化——
+//   被推断为“永远是数值”的局部变量提升为原生 double，算术/比较直接生成机器指令，
+//   绕开 EkoValue 装箱与 eko_add/eko_lt 等运行时动态分发，从而逼近手写 C++ 速度。
+#include <string>
+#include <vector>
+#include <set>
+#include <map>
+#include <sstream>
+#include <fstream>
+#include <iostream>
+#include <cmath>
+#include <memory>
+#include "compiler/Lexer.hpp"
+#include "parser/parser.hpp"
+#include "ast/ast.hpp"
+#include "backends/eko_runtime.h"
+
+namespace backends {
+
+class NativeBackend {
+public:
+    // 表达式生成的带类型标记结果：用于决定能否走数值特化路径
+    struct EmitRes {
+        std::string code;
+        enum Kind { VALUE, NUM, BOOL } kind;
+    };
+
+    // 入口：把 eko 源码转成 C++ 文件。成功返回 true，失败信息写入 err。
+    static bool generate(const std::string& src, const std::string& cppPath, std::string& err) {
+        try {
+            Lexer lex;
+            auto toks = lex.tokenize(src);
+            bool hasErr = false;
+            auto prog = parser::Parser::parse(toks, hasErr);
+            if (hasErr) { err = "语法错误（parser 报 hadError）"; return false; }
+
+            NativeBackend nb;
+            std::vector<ast::FuncStmt*> funcs;
+            std::vector<ast::Stmt*>     topStmts;
+            for (auto& s : prog->statements) {
+                if (auto* f = dynamic_cast<ast::FuncStmt*>(s.get())) funcs.push_back(f);
+                else topStmts.push_back(s.get());
+            }
+
+            std::ostringstream o;
+            o << "#include <iostream>\n#include <string>\n#include <vector>\n"
+                 "#include <map>\n#include <memory>\n#include <cmath>\n#include <sstream>\n";
+            o << "#include \"eko_runtime.h\"\n\n";
+
+            // 前向声明，支持函数互相递归调用
+            for (auto* f : funcs) {
+                o << "EkoValue " << f->name << "(";
+                for (size_t i = 0; i < f->params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << f->params[i]; }
+                o << ");\n";
+            }
+            // 类方法前向声明（与 VM 对齐：方法以 ClassName_method 注册为全局函数）
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    for (auto& st : c->body->statements) {
+                        if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
+                            o << "EkoValue " << (c->name + "_" + m->name) << "(";
+                            for (size_t i = 0; i < m->params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << m->params[i]; }
+                            o << ");\n";
+                        }
+                    }
+                }
+            }
+            o << "\n";
+
+            for (auto* f : funcs) {
+                nb.numVars = inferNumVars(f->body->statements);
+                o << nb.emitFuncDef(*f);
+            }
+            // 类方法定义（提到 main 之外，避免 C++ 不允许在函数内定义函数）
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    for (auto& st : c->body->statements) {
+                        if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
+                            std::string fullName = c->name + "_" + m->name;
+                            nb.numVars = inferNumVars(m->body->statements);
+                            o << nb.emitFuncDef(*m, &fullName);
+                        }
+                    }
+                }
+            }
+
+            nb.numVars = inferNumVars(topStmts);
+            o << "int main() {\n";
+            for (auto* s : topStmts) o << nb.emitStmt(*s, 1);
+            o << "    return 0;\n}\n";
+
+            std::ofstream out(cppPath);
+            if (!out) { err = "无法写入 " + cppPath; return false; }
+            out << o.str();
+            return true;
+        } catch (const std::exception& ex) {
+            err = std::string("native backend 生成异常: ") + ex.what();
+            return false;
+        }
+    }
+
+private:
+    std::set<std::string> numVars; // 当前函数/作用域内“永远是数值”的变量名
+
+    static std::string I(int n) { return std::string((size_t)n * 4, ' '); }
+
+    static std::string escape(const std::string& s) {
+        std::string o; o.reserve(s.size());
+        for (char c : s) {
+            switch (c) {
+                case '\n': o += "\\n"; break;
+                case '\r': o += "\\r"; break;
+                case '\t': o += "\\t"; break;
+                case '\\': o += "\\\\"; break;
+                case '"':  o += "\\\""; break;
+                case '\'': o += "\\'"; break;
+                default:   o += c;
+            }
+        }
+        return o;
+    }
+
+    // 把任意 EmitRes 包成“EkoValue 上下文可用”的表达式
+    static std::string wrapVal(const EmitRes& r) {
+        if (r.kind == EmitRes::NUM)  return "EkoValue::number(" + r.code + ")";
+        if (r.kind == EmitRes::BOOL) return "EkoValue::boolean_(" + r.code + ")";
+        return r.code;
+    }
+    std::string emitExprVal(const ast::Expr& e) { return wrapVal(emitExprRaw(e)); }
+
+    // 条件上下文：返回可直接用于 if/while 的 C++ 布尔表达式
+    std::string emitCond(const ast::Expr& e) {
+        EmitRes r = emitExprRaw(e);
+        if (r.kind == EmitRes::BOOL) return r.code;
+        return "eko_truthy(" + wrapVal(r) + ")";
+    }
+
+    // ─────────────────── 局部数值类型推断 ───────────────────
+    // 一个表达式在给定 num 集合下是否一定是“数值类型”
+    static bool isNumExpr(const ast::Expr* e, const std::set<std::string>& num) {
+        if (!e) return false;
+        if (auto* l = dynamic_cast<const ast::LiteralExpr*>(e))
+            return l->type == ast::LiteralExpr::Type::INT || l->type == ast::LiteralExpr::Type::FLOAT;
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return u->op == "-" && isNumExpr(u->operand.get(), num);
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            static const std::set<std::string> arith = {"+","-","*","/","%"};
+            if (arith.count(b->op))
+                return isNumExpr(b->left.get(), num) && isNumExpr(b->right.get(), num);
+            return false; // 比较/逻辑运算结果非数值
+        }
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e))
+            return num.count(v->name) > 0;
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e))
+            if (auto* callee = dynamic_cast<const ast::VariableExpr*>(c->callee.get()))
+                return callee->name == "len"; // len 一定返回数值
+        return false;
+    }
+
+    // 收集函数体内所有“简单变量的赋值定义”，并登记候选变量名
+    static void collectDefs(const ast::Stmt* s,
+                            std::vector<std::pair<std::string, const ast::Expr*>>& defs,
+                            std::set<std::string>& candidates) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) {
+            candidates.insert(v->name);
+            if (v->initializer) defs.push_back({v->name, v->initializer.get()});
+        } else if (auto* a = dynamic_cast<const ast::AssignExpr*>(s)) {
+            if (auto* tgt = dynamic_cast<const ast::VariableExpr*>(a->target.get())) {
+                candidates.insert(tgt->name);
+                defs.push_back({tgt->name, a->value.get()});
+            }
+        } else if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
+            collectDefs(es->expression.get(), defs, candidates);
+        } else if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& st : b->statements) collectDefs(st.get(), defs, candidates);
+        } else if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            collectDefs(i->thenBranch.get(), defs, candidates);
+            collectDefs(i->elseBranch.get(), defs, candidates);
+        } else if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) {
+            collectDefs(w->body.get(), defs, candidates);
+        } else if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            collectDefs(f->initializer.get(), defs, candidates);
+            if (f->increment) collectDefs((const ast::Expr*)f->increment.get(), defs, candidates);
+            collectDefs(f->body.get(), defs, candidates);
+        } else if (auto* c = dynamic_cast<const ast::ConsoleStmt*>(s)) {
+            // input x; → x 被赋值为字符串，永远不是数值
+            if (c->command == "input" && !c->arguments.empty())
+                if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->arguments[0].get())) {
+                    candidates.insert(ve->name);
+                    defs.push_back({ve->name, nullptr});
+                }
+        }
+        // FuncStmt/ClassStmt/SwitchStmt/TryStmt/ReturnStmt/Break/Continue：不产生简单变量定义
+    }
+
+    // 表达式版收集（处理 for 的 increment 等裸表达式赋值）
+    static void collectDefs(const ast::Expr* e,
+                            std::vector<std::pair<std::string, const ast::Expr*>>& defs,
+                            std::set<std::string>& candidates) {
+        if (!e) return;
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) {
+            if (auto* tgt = dynamic_cast<const ast::VariableExpr*>(a->target.get())) {
+                candidates.insert(tgt->name);
+                defs.push_back({tgt->name, a->value.get()});
+            }
+        }
+    }
+
+    // 定点求“永远是数值”的变量集合：只要某变量存在一处非数值赋值，即剔除
+    static std::set<std::string> solveNum(
+            const std::vector<std::pair<std::string, const ast::Expr*>>& defs,
+            std::set<std::string> num) {
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (auto& d : defs) {
+                if (num.count(d.first) && !isNumExpr(d.second, num)) {
+                    num.erase(d.first);
+                    changed = true;
+                }
+            }
+        }
+        return num;
+    }
+    static std::set<std::string> inferNumVars(const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        std::vector<std::pair<std::string, const ast::Expr*>> defs;
+        std::set<std::string> candidates;
+        for (const auto& s : stmts) collectDefs(s.get(), defs, candidates);
+        return solveNum(defs, candidates);
+    }
+    static std::set<std::string> inferNumVars(const std::vector<ast::Stmt*>& stmts) {
+        std::vector<std::pair<std::string, const ast::Expr*>> defs;
+        std::set<std::string> candidates;
+        for (auto* s : stmts) collectDefs(s, defs, candidates);
+        return solveNum(defs, candidates);
+    }
+
+    // ─────────────────── 表达式生成（带类型标记）───────────────────
+    EmitRes emitExprRaw(const ast::Expr& e) {
+        if (auto* l = dynamic_cast<const ast::LiteralExpr*>(&e)) {
+            if (l->type == ast::LiteralExpr::Type::INT)
+                return { l->value + ".0", EmitRes::NUM }; // 以 double 字面量输出，避免整型溢出
+            if (l->type == ast::LiteralExpr::Type::FLOAT)
+                return { l->value, EmitRes::NUM };
+            if (l->type == ast::LiteralExpr::Type::BOOL)
+                return { std::string("EkoValue::boolean_(") + (l->value == "true" ? "true" : "false") + ")", EmitRes::VALUE };
+            if (l->type == ast::LiteralExpr::Type::STRING)
+                return { "EkoValue::string_(\"" + escape(l->value) + "\")", EmitRes::VALUE };
+            return { "EkoValue::nil_()", EmitRes::VALUE }; // NONE
+        }
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(&e)) {
+            if (numVars.count(v->name)) return { v->name, EmitRes::NUM };
+            return { v->name, EmitRes::VALUE };
+        }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e)) {
+            EmitRes op = emitExprRaw(*u->operand);
+            if (u->op == "-") {
+                if (op.kind == EmitRes::NUM) return { "(-" + op.code + ")", EmitRes::NUM };
+                return { "eko_neg(" + wrapVal(op) + ")", EmitRes::VALUE };
+            }
+            return { "eko_not(" + wrapVal(op) + ")", EmitRes::VALUE };
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+            EmitRes L = emitExprRaw(*b->left);
+            EmitRes R = emitExprRaw(*b->right);
+            static const std::set<std::string> arith = {"+","-","*","/","%"};
+            if (arith.count(b->op)) {
+                // 两端都是数值 → 直接原生 double 运算（绕开 eko_add 与装箱）
+                if (L.kind == EmitRes::NUM && R.kind == EmitRes::NUM)
+                    return { "(" + L.code + ") " + b->op + " (" + R.code + ")", EmitRes::NUM };
+                static const std::map<std::string,std::string> fn = {
+                    {"+","eko_add"},{"-","eko_sub"},{"*","eko_mul"},{"/","eko_div"},{"%","eko_mod"}};
+                return { fn.at(b->op) + "(" + wrapVal(L) + ", " + wrapVal(R) + ")", EmitRes::VALUE };
+            }
+            static const std::set<std::string> cmp = {"==","!=","<","<=",">",">="};
+            if (cmp.count(b->op)) {
+                // 两端都是数值 → 直接原生比较，结果是 C++ bool（可在 if/while 中原生使用）
+                if (L.kind == EmitRes::NUM && R.kind == EmitRes::NUM)
+                    return { "(" + L.code + ") " + b->op + " (" + R.code + ")", EmitRes::BOOL };
+                static const std::map<std::string,std::string> fn = {
+                    {"==","eko_eq"},{"!=","eko_ne"},{"<","eko_lt"},{"<=","eko_le"},{">","eko_gt"},{">=","eko_ge"}};
+                return { fn.at(b->op) + "(" + wrapVal(L) + ", " + wrapVal(R) + ")", EmitRes::VALUE };
+            }
+            // 逻辑 and/or：非短路（与既有行为一致）
+            if (b->op == "and" || b->op == "&&")
+                return { "(eko_truthy(" + wrapVal(L) + ") ? (" + wrapVal(R) + ") : (" + wrapVal(L) + "))", EmitRes::VALUE };
+            if (b->op == "or" || b->op == "||")
+                return { "(eko_truthy(" + wrapVal(L) + ") ? (" + wrapVal(L) + ") : (" + wrapVal(R) + "))", EmitRes::VALUE };
+            throw std::runtime_error("native backend: 未知二元运算符 " + b->op);
+        }
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(&e)) {
+            return { emitAssign(*a), EmitRes::VALUE };
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(&e)) {
+            std::string callee;
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                std::string name = ve->name;
+                if (name == "print")      callee = "eko_println";
+                else if (name == "input") callee = "eko_input";
+                else if (name == "len")   callee = "eko_len";
+                else if (name == "split") callee = "eko_split";
+                else if (name == "has")   callee = "eko_has";
+                else                      callee = name; // 用户函数
+            } else {
+                callee = emitExprVal(*c->callee);
+            }
+            std::string args;
+            for (size_t i = 0; i < c->arguments.size(); ++i) {
+                if (i) args += ", ";
+                args += emitExprVal(*c->arguments[i]);
+            }
+            return { callee + "(" + args + ")", EmitRes::VALUE };
+        }
+        if (auto* idx = dynamic_cast<const ast::IndexExpr*>(&e)) {
+            return { "eko_index(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ")", EmitRes::VALUE };
+        }
+        if (auto* mem = dynamic_cast<const ast::MemberExpr*>(&e)) {
+            return { "eko_get(" + emitExprVal(*mem->object) + ", \"" + escape(mem->member) + "\")", EmitRes::VALUE };
+        }
+        if (auto* li = dynamic_cast<const ast::ListExpr*>(&e)) {
+            std::ostringstream o;
+            o << "([&]() -> EkoValue { EkoVec* __v = new EkoVec(); ";
+            for (auto& el : li->elements) o << "__v->items.push_back(" << emitExprVal(*el) << "); ";
+            o << "return EkoValue::vec(__v); })()";
+            return { o.str(), EmitRes::VALUE };
+        }
+        if (auto* mp = dynamic_cast<const ast::MapExpr*>(&e)) {
+            std::ostringstream o;
+            o << "([&]() -> EkoValue { EkoMap* __m = new EkoMap(); ";
+            for (auto& kv : mp->entries)
+                o << "__m->items[eko_to_string(" << emitExprVal(*kv.first) << ")] = " << emitExprVal(*kv.second) << "; ";
+            o << "return EkoValue::map(__m); })()";
+            return { o.str(), EmitRes::VALUE };
+        }
+        if (auto* te = dynamic_cast<const ast::TernaryExpr*>(&e)) {
+            return { "(eko_truthy(" + emitExprVal(*te->cond) + ") ? (" + emitExprVal(*te->thenE)
+                     + ") : (" + emitExprVal(*te->elseE) + "))", EmitRes::VALUE };
+        }
+        throw std::runtime_error("native backend: 不支持的表达式类型");
+    }
+
+    // 赋值表达式（返回赋值表达式字符串，调用方负责结尾 ';'）
+    std::string emitAssign(const ast::AssignExpr& a) {
+        EmitRes rhs = emitExprRaw(*a.value);
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(a.target.get())) {
+            if (numVars.count(v->name)) {
+                if (rhs.kind == EmitRes::NUM) return v->name + " = " + rhs.code;
+                return v->name + " = " + wrapVal(rhs); // 极少数推断与实情不符 → 回退装箱
+            }
+            return v->name + " = " + wrapVal(rhs);
+        }
+        if (auto* idx = dynamic_cast<const ast::IndexExpr*>(a.target.get())) {
+            return "eko_set(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ", " + wrapVal(rhs) + ")";
+        }
+        if (auto* mem = dynamic_cast<const ast::MemberExpr*>(a.target.get())) {
+            return "eko_set(" + emitExprVal(*mem->object) + ", EkoValue::string_(\"" + escape(mem->member) + "\"), " + wrapVal(rhs) + ")";
+        }
+        throw std::runtime_error("native backend: 仅支持对简单变量 / 索引 / 成员的赋值");
+    }
+
+    // ─────────────────── 语句生成 ───────────────────
+    std::string emitStmt(const ast::Stmt& s, int ind) {
+        std::string t = I(ind);
+        if (auto* c = dynamic_cast<const ast::ClassStmt*>(&s)) {
+            // 类定义在 generate() 的预处理阶段已展开为各方法函数（ClassName_method）；
+            // 在此不产生任何主体运行时代码，避免重复或崩溃。
+            (void)c;
+            return "";
+        }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(&s)) {
+            std::ostringstream o;
+            for (auto& st : b->statements) o << emitStmt(*st, ind);
+            return o.str();
+        }
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(&s)) {
+            if (numVars.count(v->name)) {
+                if (v->initializer) {
+                    EmitRes r = emitExprRaw(*v->initializer);
+                    if (r.kind == EmitRes::NUM) return t + "double " + v->name + " = " + r.code + ";\n";
+                }
+                // 推断与实情不符的极少数情况：回退为 EkoValue
+                return t + "EkoValue " + v->name + " = "
+                       + (v->initializer ? wrapVal(emitExprRaw(*v->initializer)) : "EkoValue::nil_()") + ";\n";
+            }
+            if (v->initializer)
+                return t + "EkoValue " + v->name + " = " + wrapVal(emitExprRaw(*v->initializer)) + ";\n";
+            return t + "EkoValue " + v->name + " = EkoValue::nil_();\n";
+        }
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(&s)) {
+            if (auto* a = dynamic_cast<const ast::AssignExpr*>(es->expression.get()))
+                return t + emitAssign(*a) + ";\n";
+            return t + emitExprVal(*es->expression) + ";\n";
+        }
+        if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(&s)) {
+            if (cs->command == "print") {
+                if (cs->arguments.empty())
+                    return t + "eko_println(EkoValue::nil_());\n";
+                if (cs->arguments.size() == 1)
+                    return t + "eko_println(" + emitExprVal(*cs->arguments[0]) + ");\n";
+                std::string expr = "eko_println_str(";
+                for (size_t i = 0; i < cs->arguments.size(); ++i) {
+                    if (i) expr += " + ";
+                    expr += "eko_to_string(" + emitExprVal(*cs->arguments[i]) + ")";
+                }
+                return t + expr + ");\n";
+            }
+            if (cs->command == "input") {
+                if (cs->arguments.empty()) return t + "eko_input();\n";
+                if (auto* ve = dynamic_cast<const ast::VariableExpr*>(cs->arguments[0].get()))
+                    return t + ve->name + " = eko_input();\n";
+                return t + "eko_input(" + emitExprVal(*cs->arguments[0]) + ");\n";
+            }
+            return t + "/* 原生后端暂不支持的控制台命令: " + cs->command + " */\n";
+        }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(&s)) {
+            std::ostringstream o;
+            o << t << "if (" << emitCond(*i->condition) << ") {\n";
+            o << emitStmt(*i->thenBranch, ind + 1);
+            o << t << "}\n";
+            if (i->elseBranch) {
+                o << t << "else {\n";
+                o << emitStmt(*i->elseBranch, ind + 1);
+                o << t << "}\n";
+            }
+            return o.str();
+        }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(&s)) {
+            std::ostringstream o;
+            o << t << "while (" << emitCond(*w->condition) << ") {\n";
+            o << emitStmt(*w->body, ind + 1);
+            o << t << "}\n";
+            return o.str();
+        }
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(&s)) {
+            std::ostringstream o;
+            if (f->initializer) o << emitStmt(*f->initializer, ind);
+            std::string cond = f->condition ? emitCond(*f->condition) : "true";
+            o << t << "while (" << cond << ") {\n";
+            o << emitStmt(*f->body, ind + 1);
+            if (f->increment) {
+                if (auto* a = dynamic_cast<const ast::AssignExpr*>(f->increment.get()))
+                    o << I(ind + 1) << emitAssign(*a) << ";\n";
+                else
+                    o << I(ind + 1) << emitExprVal(*f->increment) << ";\n";
+            }
+            o << t << "}\n";
+            return o.str();
+        }
+        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(&s)) {
+            if (r->value) return t + "return " + emitExprVal(*r->value) + ";\n";
+            return t + "return EkoValue::nil_();\n";
+        }
+        if (dynamic_cast<const ast::BreakStmt*>(&s))    return t + "break;\n";
+        if (dynamic_cast<const ast::ContinueStmt*>(&s)) return t + "continue;\n";
+        if (dynamic_cast<const ast::FuncStmt*>(&s))
+            throw std::runtime_error("native backend: 不支持嵌套函数定义");
+        // 7.7 类定义：与 VM 对齐 —— 扁平化为“类名 + 方法函数”。
+        // 方法以 "ClassName.method" 注册（首参 self 当作普通形参），类体内其它语句当普通语句处理。
+        if (auto* c = dynamic_cast<const ast::ClassStmt*>(&s)) {
+            // 方法已在全局阶段 emit（见 emitProgram），此处只 emit 类体内非方法语句
+            std::ostringstream o;
+            for (auto& st : c->body->statements) {
+                if (dynamic_cast<const ast::FuncStmt*>(st.get())) continue;
+                o << emitStmt(*st, ind);
+            }
+            return o.str();
+        }
+        throw std::runtime_error("native backend: 不支持的语句类型");
+    }
+
+    std::string emitFuncDef(const ast::FuncStmt& f, const std::string* nameOverride = nullptr) {
+        std::ostringstream o;
+        std::string fname = nameOverride ? *nameOverride : f.name;
+        o << "EkoValue " << fname << "(";
+        for (size_t i = 0; i < f.params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << f.params[i]; }
+        o << ") {\n";
+        for (auto& st : f.body->statements) o << emitStmt(*st, 1);
+        o << "    return EkoValue::nil_();\n}\n\n";
+        return o.str();
+    }
+};
+
+} // namespace backends

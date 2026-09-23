@@ -1,0 +1,16 @@
+func cleanup() {
+    print("cleanup 1")
+}
+
+func cleanup2() {
+    print("cleanup 2")
+}
+
+func main() {
+    defer cleanup()
+    defer cleanup2()
+    print("in main")
+}
+
+main()
+print("done")

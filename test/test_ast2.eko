@@ -1,0 +1,11 @@
+func demo() {
+    var x = 10;
+    x += 5;
+    x -= 2;
+    x *= 3;
+    x /= 2;
+    arr[1] += 7;
+    obj.val += 1;
+    return x;
+}
+demo();

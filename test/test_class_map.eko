@@ -1,0 +1,30 @@
+// T7D 验收：映射对象 / 类 / 数组成员控制 的 vm==native 一致性
+// 覆盖：映射字面量、成员读写、字符串键下标、复合赋值（整数/浮点）、
+//       嵌套成员复合赋值、数组元素复合赋值与写入、类定义（不报错）。
+
+var o = {"x": 1, "y": 2.5, "name": "hi"};
+print(o.x);
+print(o.y);
+print(o["name"]);
+
+o.x += 10;
+print(o.x);
+o.y *= 2;
+print(o.y);
+
+var p = {"b": {"c": 7}};
+p.b.c += 3;
+print(p.b.c);
+
+var arr = [1, 2, 3];
+arr[1] += 5;
+print(arr[1]);
+arr[0] = arr[0] * 2;
+print(arr[0]);
+
+class Counter {
+    func inc(self, n) {
+        return self.count + n;
+    }
+}
+print("class-ok");

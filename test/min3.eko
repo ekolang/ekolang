@@ -1,0 +1,12 @@
+func count(n) {
+    var i = 0;
+    while (i < n) {
+        i = i + 1;
+    }
+    return i;
+}
+print(count(3));
+func h(n) {
+    return n;
+}
+print(h(9));

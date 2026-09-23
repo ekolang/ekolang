@@ -1,0 +1,9 @@
+func main(){
+    var x = 10;
+    if (x > 5) {
+        print(x);
+    }
+    return x;
+}
+
+main();

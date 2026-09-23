@@ -1,0 +1,8 @@
+// T5 验收：IR dump 函数与控制流降格
+func add(a, b) {
+    return a + b;
+}
+var y = add(3, 4);
+while (y > 0) {
+    y = y - 1;
+}

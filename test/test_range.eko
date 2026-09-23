@@ -1,0 +1,23 @@
+// Test range loop
+arr := [10, 20, 30]
+for v := range arr {
+    print(v)
+}
+
+// Test range with index
+for i, v := range arr {
+    print(i)
+    print(v)
+}
+
+// Test range on string
+for ch := range "hello" {
+    print(ch)
+}
+
+// Test range on map
+m := {"a": 1, "b": 2}
+for k, v := range m {
+    print(k)
+    print(v)
+}

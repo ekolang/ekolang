@@ -1,0 +1,6 @@
+print("before")
+func hello() {
+    print("hello")
+}
+hello()
+print("after")

@@ -1,0 +1,7 @@
+// Type conversion test
+s := "123"
+n := int(s)
+print(n)
+
+f := float64(n)
+print(f)

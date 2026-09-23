@@ -1,0 +1,9 @@
+// Test closures
+func outer() {
+    x := 10
+    func inner() {
+        print(x)
+    }
+    inner()
+}
+outer()

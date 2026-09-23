@@ -1,0 +1,25 @@
+var a = [1, 2, 3]
+print a
+print a[0]
+print a[2]
+print a[5]
+
+var m = {"name": "eko", "age": 3}
+print m["name"]
+print m["age"]
+print m["missing"]
+
+var n = 10
+n += 5
+print n
+n *= 2
+print n
+
+print 1 > 2 ? "yes" : "no"
+print true ? 1 : 0
+
+var xs = [10, 20, 30]
+xs[1] += 100
+print xs
+print len(xs)
+print len(m)

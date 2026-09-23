@@ -1,0 +1,3 @@
+func g(n){return n}
+print(g(7));
+print(g(3));

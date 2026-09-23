@@ -1,0 +1,4 @@
+var s = "123"
+print(s)
+var x = int(s)
+print(x)

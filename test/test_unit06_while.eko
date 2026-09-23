@@ -1,0 +1,401 @@
+// 单元测试文档：unit06_while（100 个用例，逐行 print + 配套 .expected）
+var s0 = 0;
+var i0 = 0;
+while (i0 < 47) { s0 = s0 + i0; i0 = i0 + 1; }
+print(s0);
+var s1 = 0;
+var i1 = 0;
+while (i1 < 39) { s1 = s1 + i1; i1 = i1 + 1; }
+print(s1);
+var s2 = 0;
+var i2 = 0;
+while (i2 < 43) { s2 = s2 + i2; i2 = i2 + 1; }
+print(s2);
+var s3 = 0;
+var i3 = 0;
+while (i3 < 16) { s3 = s3 + i3; i3 = i3 + 1; }
+print(s3);
+var s4 = 0;
+var i4 = 0;
+while (i4 < 4) { s4 = s4 + i4; i4 = i4 + 1; }
+print(s4);
+var s5 = 0;
+var i5 = 0;
+while (i5 < 21) { s5 = s5 + i5; i5 = i5 + 1; }
+print(s5);
+var s6 = 0;
+var i6 = 0;
+while (i6 < 44) { s6 = s6 + i6; i6 = i6 + 1; }
+print(s6);
+var s7 = 0;
+var i7 = 0;
+while (i7 < 36) { s7 = s7 + i7; i7 = i7 + 1; }
+print(s7);
+var s8 = 0;
+var i8 = 0;
+while (i8 < 44) { s8 = s8 + i8; i8 = i8 + 1; }
+print(s8);
+var s9 = 0;
+var i9 = 0;
+while (i9 < 30) { s9 = s9 + i9; i9 = i9 + 1; }
+print(s9);
+var s10 = 0;
+var i10 = 0;
+while (i10 < 8) { s10 = s10 + i10; i10 = i10 + 1; }
+print(s10);
+var s11 = 0;
+var i11 = 0;
+while (i11 < 23) { s11 = s11 + i11; i11 = i11 + 1; }
+print(s11);
+var s12 = 0;
+var i12 = 0;
+while (i12 < 32) { s12 = s12 + i12; i12 = i12 + 1; }
+print(s12);
+var s13 = 0;
+var i13 = 0;
+while (i13 < 1) { s13 = s13 + i13; i13 = i13 + 1; }
+print(s13);
+var s14 = 0;
+var i14 = 0;
+while (i14 < 9) { s14 = s14 + i14; i14 = i14 + 1; }
+print(s14);
+var s15 = 0;
+var i15 = 0;
+while (i15 < 46) { s15 = s15 + i15; i15 = i15 + 1; }
+print(s15);
+var s16 = 0;
+var i16 = 0;
+while (i16 < 5) { s16 = s16 + i16; i16 = i16 + 1; }
+print(s16);
+var s17 = 0;
+var i17 = 0;
+while (i17 < 15) { s17 = s17 + i17; i17 = i17 + 1; }
+print(s17);
+var s18 = 0;
+var i18 = 0;
+while (i18 < 29) { s18 = s18 + i18; i18 = i18 + 1; }
+print(s18);
+var s19 = 0;
+var i19 = 0;
+while (i19 < 38) { s19 = s19 + i19; i19 = i19 + 1; }
+print(s19);
+var s20 = 0;
+var i20 = 0;
+while (i20 < 4) { s20 = s20 + i20; i20 = i20 + 1; }
+print(s20);
+var s21 = 0;
+var i21 = 0;
+while (i21 < 4) { s21 = s21 + i21; i21 = i21 + 1; }
+print(s21);
+var s22 = 0;
+var i22 = 0;
+while (i22 < 3) { s22 = s22 + i22; i22 = i22 + 1; }
+print(s22);
+var s23 = 0;
+var i23 = 0;
+while (i23 < 42) { s23 = s23 + i23; i23 = i23 + 1; }
+print(s23);
+var s24 = 0;
+var i24 = 0;
+while (i24 < 11) { s24 = s24 + i24; i24 = i24 + 1; }
+print(s24);
+var s25 = 0;
+var i25 = 0;
+while (i25 < 22) { s25 = s25 + i25; i25 = i25 + 1; }
+print(s25);
+var s26 = 0;
+var i26 = 0;
+while (i26 < 4) { s26 = s26 + i26; i26 = i26 + 1; }
+print(s26);
+var s27 = 0;
+var i27 = 0;
+while (i27 < 1) { s27 = s27 + i27; i27 = i27 + 1; }
+print(s27);
+var s28 = 0;
+var i28 = 0;
+while (i28 < 23) { s28 = s28 + i28; i28 = i28 + 1; }
+print(s28);
+var s29 = 0;
+var i29 = 0;
+while (i29 < 15) { s29 = s29 + i29; i29 = i29 + 1; }
+print(s29);
+var s30 = 0;
+var i30 = 0;
+while (i30 < 9) { s30 = s30 + i30; i30 = i30 + 1; }
+print(s30);
+var s31 = 0;
+var i31 = 0;
+while (i31 < 41) { s31 = s31 + i31; i31 = i31 + 1; }
+print(s31);
+var s32 = 0;
+var i32 = 0;
+while (i32 < 23) { s32 = s32 + i32; i32 = i32 + 1; }
+print(s32);
+var s33 = 0;
+var i33 = 0;
+while (i33 < 9) { s33 = s33 + i33; i33 = i33 + 1; }
+print(s33);
+var s34 = 0;
+var i34 = 0;
+while (i34 < 22) { s34 = s34 + i34; i34 = i34 + 1; }
+print(s34);
+var s35 = 0;
+var i35 = 0;
+while (i35 < 50) { s35 = s35 + i35; i35 = i35 + 1; }
+print(s35);
+var s36 = 0;
+var i36 = 0;
+while (i36 < 43) { s36 = s36 + i36; i36 = i36 + 1; }
+print(s36);
+var s37 = 0;
+var i37 = 0;
+while (i37 < 40) { s37 = s37 + i37; i37 = i37 + 1; }
+print(s37);
+var s38 = 0;
+var i38 = 0;
+while (i38 < 8) { s38 = s38 + i38; i38 = i38 + 1; }
+print(s38);
+var s39 = 0;
+var i39 = 0;
+while (i39 < 6) { s39 = s39 + i39; i39 = i39 + 1; }
+print(s39);
+var s40 = 0;
+var i40 = 0;
+while (i40 < 28) { s40 = s40 + i40; i40 = i40 + 1; }
+print(s40);
+var s41 = 0;
+var i41 = 0;
+while (i41 < 25) { s41 = s41 + i41; i41 = i41 + 1; }
+print(s41);
+var s42 = 0;
+var i42 = 0;
+while (i42 < 20) { s42 = s42 + i42; i42 = i42 + 1; }
+print(s42);
+var s43 = 0;
+var i43 = 0;
+while (i43 < 19) { s43 = s43 + i43; i43 = i43 + 1; }
+print(s43);
+var s44 = 0;
+var i44 = 0;
+while (i44 < 16) { s44 = s44 + i44; i44 = i44 + 1; }
+print(s44);
+var s45 = 0;
+var i45 = 0;
+while (i45 < 32) { s45 = s45 + i45; i45 = i45 + 1; }
+print(s45);
+var s46 = 0;
+var i46 = 0;
+while (i46 < 3) { s46 = s46 + i46; i46 = i46 + 1; }
+print(s46);
+var s47 = 0;
+var i47 = 0;
+while (i47 < 2) { s47 = s47 + i47; i47 = i47 + 1; }
+print(s47);
+var s48 = 0;
+var i48 = 0;
+while (i48 < 32) { s48 = s48 + i48; i48 = i48 + 1; }
+print(s48);
+var s49 = 0;
+var i49 = 0;
+while (i49 < 47) { s49 = s49 + i49; i49 = i49 + 1; }
+print(s49);
+var s50 = 0;
+var i50 = 0;
+while (i50 < 13) { s50 = s50 + i50; i50 = i50 + 1; }
+print(s50);
+var s51 = 0;
+var i51 = 0;
+while (i51 < 8) { s51 = s51 + i51; i51 = i51 + 1; }
+print(s51);
+var s52 = 0;
+var i52 = 0;
+while (i52 < 41) { s52 = s52 + i52; i52 = i52 + 1; }
+print(s52);
+var s53 = 0;
+var i53 = 0;
+while (i53 < 24) { s53 = s53 + i53; i53 = i53 + 1; }
+print(s53);
+var s54 = 0;
+var i54 = 0;
+while (i54 < 41) { s54 = s54 + i54; i54 = i54 + 1; }
+print(s54);
+var s55 = 0;
+var i55 = 0;
+while (i55 < 13) { s55 = s55 + i55; i55 = i55 + 1; }
+print(s55);
+var s56 = 0;
+var i56 = 0;
+while (i56 < 36) { s56 = s56 + i56; i56 = i56 + 1; }
+print(s56);
+var s57 = 0;
+var i57 = 0;
+while (i57 < 37) { s57 = s57 + i57; i57 = i57 + 1; }
+print(s57);
+var s58 = 0;
+var i58 = 0;
+while (i58 < 41) { s58 = s58 + i58; i58 = i58 + 1; }
+print(s58);
+var s59 = 0;
+var i59 = 0;
+while (i59 < 49) { s59 = s59 + i59; i59 = i59 + 1; }
+print(s59);
+var s60 = 0;
+var i60 = 0;
+while (i60 < 22) { s60 = s60 + i60; i60 = i60 + 1; }
+print(s60);
+var s61 = 0;
+var i61 = 0;
+while (i61 < 25) { s61 = s61 + i61; i61 = i61 + 1; }
+print(s61);
+var s62 = 0;
+var i62 = 0;
+while (i62 < 46) { s62 = s62 + i62; i62 = i62 + 1; }
+print(s62);
+var s63 = 0;
+var i63 = 0;
+while (i63 < 25) { s63 = s63 + i63; i63 = i63 + 1; }
+print(s63);
+var s64 = 0;
+var i64 = 0;
+while (i64 < 22) { s64 = s64 + i64; i64 = i64 + 1; }
+print(s64);
+var s65 = 0;
+var i65 = 0;
+while (i65 < 27) { s65 = s65 + i65; i65 = i65 + 1; }
+print(s65);
+var s66 = 0;
+var i66 = 0;
+while (i66 < 17) { s66 = s66 + i66; i66 = i66 + 1; }
+print(s66);
+var s67 = 0;
+var i67 = 0;
+while (i67 < 34) { s67 = s67 + i67; i67 = i67 + 1; }
+print(s67);
+var s68 = 0;
+var i68 = 0;
+while (i68 < 30) { s68 = s68 + i68; i68 = i68 + 1; }
+print(s68);
+var s69 = 0;
+var i69 = 0;
+while (i69 < 30) { s69 = s69 + i69; i69 = i69 + 1; }
+print(s69);
+var s70 = 0;
+var i70 = 0;
+while (i70 < 50) { s70 = s70 + i70; i70 = i70 + 1; }
+print(s70);
+var s71 = 0;
+var i71 = 0;
+while (i71 < 2) { s71 = s71 + i71; i71 = i71 + 1; }
+print(s71);
+var s72 = 0;
+var i72 = 0;
+while (i72 < 27) { s72 = s72 + i72; i72 = i72 + 1; }
+print(s72);
+var s73 = 0;
+var i73 = 0;
+while (i73 < 7) { s73 = s73 + i73; i73 = i73 + 1; }
+print(s73);
+var s74 = 0;
+var i74 = 0;
+while (i74 < 12) { s74 = s74 + i74; i74 = i74 + 1; }
+print(s74);
+var s75 = 0;
+var i75 = 0;
+while (i75 < 13) { s75 = s75 + i75; i75 = i75 + 1; }
+print(s75);
+var s76 = 0;
+var i76 = 0;
+while (i76 < 21) { s76 = s76 + i76; i76 = i76 + 1; }
+print(s76);
+var s77 = 0;
+var i77 = 0;
+while (i77 < 11) { s77 = s77 + i77; i77 = i77 + 1; }
+print(s77);
+var s78 = 0;
+var i78 = 0;
+while (i78 < 2) { s78 = s78 + i78; i78 = i78 + 1; }
+print(s78);
+var s79 = 0;
+var i79 = 0;
+while (i79 < 33) { s79 = s79 + i79; i79 = i79 + 1; }
+print(s79);
+var s80 = 0;
+var i80 = 0;
+while (i80 < 4) { s80 = s80 + i80; i80 = i80 + 1; }
+print(s80);
+var s81 = 0;
+var i81 = 0;
+while (i81 < 13) { s81 = s81 + i81; i81 = i81 + 1; }
+print(s81);
+var s82 = 0;
+var i82 = 0;
+while (i82 < 3) { s82 = s82 + i82; i82 = i82 + 1; }
+print(s82);
+var s83 = 0;
+var i83 = 0;
+while (i83 < 11) { s83 = s83 + i83; i83 = i83 + 1; }
+print(s83);
+var s84 = 0;
+var i84 = 0;
+while (i84 < 8) { s84 = s84 + i84; i84 = i84 + 1; }
+print(s84);
+var s85 = 0;
+var i85 = 0;
+while (i85 < 27) { s85 = s85 + i85; i85 = i85 + 1; }
+print(s85);
+var s86 = 0;
+var i86 = 0;
+while (i86 < 10) { s86 = s86 + i86; i86 = i86 + 1; }
+print(s86);
+var s87 = 0;
+var i87 = 0;
+while (i87 < 7) { s87 = s87 + i87; i87 = i87 + 1; }
+print(s87);
+var s88 = 0;
+var i88 = 0;
+while (i88 < 26) { s88 = s88 + i88; i88 = i88 + 1; }
+print(s88);
+var s89 = 0;
+var i89 = 0;
+while (i89 < 43) { s89 = s89 + i89; i89 = i89 + 1; }
+print(s89);
+var s90 = 0;
+var i90 = 0;
+while (i90 < 15) { s90 = s90 + i90; i90 = i90 + 1; }
+print(s90);
+var s91 = 0;
+var i91 = 0;
+while (i91 < 34) { s91 = s91 + i91; i91 = i91 + 1; }
+print(s91);
+var s92 = 0;
+var i92 = 0;
+while (i92 < 37) { s92 = s92 + i92; i92 = i92 + 1; }
+print(s92);
+var s93 = 0;
+var i93 = 0;
+while (i93 < 47) { s93 = s93 + i93; i93 = i93 + 1; }
+print(s93);
+var s94 = 0;
+var i94 = 0;
+while (i94 < 44) { s94 = s94 + i94; i94 = i94 + 1; }
+print(s94);
+var s95 = 0;
+var i95 = 0;
+while (i95 < 4) { s95 = s95 + i95; i95 = i95 + 1; }
+print(s95);
+var s96 = 0;
+var i96 = 0;
+while (i96 < 46) { s96 = s96 + i96; i96 = i96 + 1; }
+print(s96);
+var s97 = 0;
+var i97 = 0;
+while (i97 < 17) { s97 = s97 + i97; i97 = i97 + 1; }
+print(s97);
+var s98 = 0;
+var i98 = 0;
+while (i98 < 12) { s98 = s98 + i98; i98 = i98 + 1; }
+print(s98);
+var s99 = 0;
+var i99 = 0;
+while (i99 < 45) { s99 = s99 + i99; i99 = i99 + 1; }
+print(s99);

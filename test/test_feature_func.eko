@@ -1,0 +1,5 @@
+func add(a, b) { return a + b; }
+func mul(a, b) { return a * b; }
+print(add(2, 3));
+print(mul(4, 5));
+print(add(add(1, 1), 2));

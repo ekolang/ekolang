@@ -1,0 +1,21 @@
+var o = {"x": 1};
+print(o.x);
+o.x += 10;
+print(o.x);
+o.x -= 2;
+print(o.x);
+o.y = 100;
+print(o.y);
+o.y *= 3;
+print(o.y);
+print(o["x"]);
+var arr = [1,2,3];
+arr[1] += 5;
+print(arr[1]);
+class Counter {
+    func inc(self, n) {
+        return self.count + n;
+    }
+}
+var c = {"count": 10};
+print(c.count);
