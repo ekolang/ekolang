@@ -1,0 +1,120 @@
+// test_gcmark.eko —— §5.3「markValue 立即排空」改造的钉子
+//
+// ── 这个测试要暴露什么 ───────────────────────────────────────────
+//
+// 改造把 markValue 从「标记 + 立刻把工作栈排空」改成「只入标记，排空交给
+// collect() 末尾统一做」。做错时的表现不是「报错」，而是：
+//
+//     **间接可达的对象被漏标记 → sweep 里被回收 → use-after-free**
+//
+// 最容易被漏掉的是「根 → 子 → 孙」这种**间接路径**：如果标记队列在排空前
+// 被清空，孙对象就是不可达的 —— 而它**看起来仍然活着**（没人改它的引用，
+// 只是没人扫到它），不崩不报错，只是值悄悄变了。所以每一段都在读完深层对象
+// 之前塞一次大量分配，强制 GC 真的跑一次，然后**立刻**读回。
+//
+// ── 关于 churn 的写法（这里踩过一个坑）─────────────────────────
+//
+// 最初每段写的是 `for (...) { churn = churn + 1 }`。那是**零分配**的：
+// GC 只在 bytes_allocated 越过阈值时才跑，纯整数自增永远不分配，于是
+// 整个测试跑完 GC 一次都没触发 —— 一个「什么都没测」的绿灯。
+//
+// 正确的 churn 必须真的分配：反复造短命数组并立刻丢掉，让 bytes_allocated
+// 冲过 DEFAULT_THRESHOLD(1MB)。实测下面对每段的 CHURN 次循环约分配 3.5MB，
+// 远超阈值，所以**不加任何命令行参数也会触发多次 GC**。
+// 另外 test/gcmark_check.py 还会在 --max-heap 16K 下再跑一遍，
+// 逼 GC 更频繁地回收（能跑完就证明回收在正常工作）。
+
+// ═══ A. 三层间接：数组 → 数组元素 → 元素的元素 → 元素的元素 ═══
+// 直接把深层对象放进「藏在三层下面」的结构，再逼一次 GC。
+var inner = [7, 8, 9]
+var mid = [inner]              // inner 只被 mid 引用
+var root = [mid]               // mid 只被 root 引用
+mid = nil                      // 丢掉唯一的中间层引用：
+inner = nil                    // 现在通往 [7,8,9] 的唯一路径是 root[0][0]
+
+var CHURN = 40000
+var cA = 0
+for (var i = 0; i < CHURN; i = i + 1) {
+  cA = [i, i + 1, i + 2]       // 造短命垃圾，立刻丢
+  cA = nil
+}
+print("A1", root[0][0][0])     // 期望 7 —— 漏标的话这里会是 nil 或垃圾值
+print("A2", root[0][0][1])     // 期望 8
+print("A3", root[0][0][2])     // 期望 9
+// root[0][1] 必须是 nil：mid 只有一个元素。顺带钉住「没多长出来」，
+// 免得漏标时变成一个来路不明的对象还看不出来。
+print("A3b", root[0][1])       // 期望 nil
+
+// 再来一轮：确认第二轮 GC 不会把上一轮已经标过的对象收掉
+var cA2 = 0
+for (var i = 0; i < CHURN; i = i + 1) {
+  cA2 = [i, i + 1]
+  cA2 = nil
+}
+print("A4", root[0][0][0])     // 期望 7（第二轮 GC 之后仍必须是 7）
+print("A5", root[0][0][2])     // 期望 9
+
+// ═══ B. map → value → value 里的数组 ═══
+// MapObject 的标记走 buckets/entry 链表，是与数组**完全不同**的代码路径
+// （expandMarked 的 MAP 分支）。不漏标 A 段不代表不漏标 B 段。
+var payload = [111, 222, 333]
+var table = {"k1": payload, "k2": [444]}
+payload = nil
+
+var cB = 0
+for (var i = 0; i < CHURN; i = i + 1) {
+  cB = [i, i + 1, i + 2]
+  cB = nil
+}
+print("B1", table["k1"][0])      // 期望 111
+print("B2", table["k1"][2])      // 期望 333
+print("B3", table["k2"][0])      // 期望 444
+
+// ═══ C. 嵌套函数捕获的对象（CLOSURE / upvalue 路径）═══
+// expandMarked 的 CLOSURE 分支要读 upvalues[i]->value，形状与数组/map 都不同。
+// 语言目前没有「把闭包当值传递」的写法（写 `return func() {...}` 会报
+// 「期望表达式」），所以这里用**嵌套函数 + 调用**来覆盖：
+// captured 被 inner 捕获，inner 在 GC 之后再读它。
+func captureReader() {
+  var captured = [555, 666]
+  func inner() {
+    return captured[0]
+  }
+  var first = inner()          // 先跑一次，让闭包和 upvalue 建起来
+  var cC = 0
+  for (var i = 0; i < CHURN; i = i + 1) {
+    cC = [i, i + 1]
+    cC = nil
+  }
+  return inner() * 1000 + first  // GC 之后再读，期望 555*1000+555
+}
+print("C1", captureReader())    // 期望 555555
+
+// ═══ D. 根遍历的另一条路：常量表 ═══
+// 数组/对象字面量会进 constants。若常量表没被标记，跨 GC 之后就没了。
+// （字符串常量不挂在对象图上，所以必须用容器字面量才有意义。）
+var lit = [[1, 2], [3, 4]]
+var cD = 0
+for (var i = 0; i < CHURN; i = i + 1) {
+  cD = [i, i + 1]
+  cD = nil
+}
+print("D1", lit[1][0])          // 期望 3
+print("D2", lit[1][1])          // 期望 4
+
+// ═══ E. 回收后立刻大批分配再读：把「内存被复用」的窗口顶开 ═══
+// 漏标最阴险的表现不是读到 nil，而是 sweep 回收后原内存被新对象复用，
+// 于是读回一个**看起来合法但完全无关**的值。这里回收后立刻分配 1.5 倍
+// 的垃圾再读，让复用几乎必然发生。
+var victim = [9001, 9002]
+var holder = [victim]
+victim = nil
+var cE = 0
+for (var i = 0; i < 60000; i = i + 1) {
+  cE = [i, i + 1, i + 2, i + 3]
+  cE = nil
+}
+print("E1", holder[0][0])        // 期望 9001
+print("E2", holder[0][1])        // 期望 9002
+
+print("gcmark-done")

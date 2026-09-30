@@ -1,4 +1,4 @@
-﻿// rt_selftest.cpp - runtime module self-test (Task / Scheduler / NetPoller)
+// rt_selftest.cpp - runtime module self-test (Task / Scheduler / NetPoller)
 // Does not need the VM; exercises the three foundations directly.
 #include "../interpreter/runtime/Scheduler.hpp"
 #include "../interpreter/runtime/Hook.hpp"

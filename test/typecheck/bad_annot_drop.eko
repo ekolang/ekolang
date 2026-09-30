@@ -1,0 +1,13 @@
+// bad_annot_drop.eko — EKO-TY002：标注与初值**完全一致**，值照样活不下来
+//
+// 这是本轮最反直觉的一条，所以单独一个用例钉住它：
+//     var x: int = 1
+// 标注对、初值对、类型匹配，但 print(x) 得到 nil（实测）。
+// 原因在 `Compiler::parseVar()`：读完名字后要求下一个 token 是
+// ASSIGN，带标注时下一个是 COLON，于是直接 return，整条声明不发射字节码。
+//
+// 期望：只有 EKO-TY002，**没有** EKO-TY001（类型是对的）。
+// 如果哪天这里冒出 TY001，说明 relate() 的数值互通规则被改坏了。
+
+var x: int = 1
+print("x =", x)

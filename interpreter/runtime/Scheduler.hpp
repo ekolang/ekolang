@@ -1,4 +1,4 @@
-﻿// Scheduler.hpp — 协程调度器（eko 版的 G-M 简化模型）
+// Scheduler.hpp — 协程调度器（eko 版的 G-M 简化模型）
 //
 // 解决三件事：
 //   1) op_go 不再「深拷贝整个 VM + 开 OS 线程」。协程共享字节码/常量/函数表/

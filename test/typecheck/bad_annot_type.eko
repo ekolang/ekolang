@@ -1,0 +1,10 @@
+// bad_annot_type.eko — EKO-TY001：类型标注与初值不符
+//
+// 期望：编译期报错，两条诊断
+//   [1:5]  EKO-TY001 类型标注与初值不符：'x' 标注为 string，初值是 int
+//   [1:5]  EKO-TY002 带类型标注的声明 'x' 的初值会被编译器丢弃
+//
+// 对照 Go：`var x string = 42` 是编译错误。eko 改动之前是 rc=0 且 x == nil。
+
+var x: string = 42
+print(x)

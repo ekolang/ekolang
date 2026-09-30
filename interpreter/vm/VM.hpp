@@ -47,7 +47,10 @@ private:
     std::unordered_map<std::string, uint8_t> method_table;
     std::vector<Value> call_stack; // 实参 + 局部变量按槽存放
 
-    GarbageCollector gc;
+    // GC 实例用具体类 HeapGC（成员总得能构造出来，接口没法实例化）。
+    // 但**所有对外交互**——setRootTracer 的回调参数、markValue 的调用点——
+    // 一律走 IGC 接口，见下方 tracer。耦合 1 就破在这里。
+    HeapGC gc;
 
     // 9.1 对象字段访问内联缓存（GET_FIELD/SET_FIELD/NEW_OBJECT 共用）
     PropertyCache field_cache;
@@ -139,8 +142,13 @@ public:
     Value getRegister(uint8_t reg) const { return registers[reg]; }
     void setRegister(uint8_t reg, const Value& val) { registers[reg] = val; }
 
-    GarbageCollector& getGC() { return gc; }
-    const GarbageCollector& getGC() const { return gc; }
+    // 返回 HeapGC& 而不是 IGC&：Interpreter.hpp:807 有一句
+    //     GarbageCollector* g = &vmPtr->getGC();
+    // 若这里返回 IGC&，&getGC() 就是 IGC*，赋给 GarbageCollector*（=HeapGC*）
+    // 需要向下转型，那会编译不过 —— 而 Interpreter.hpp 不归本任务所有。
+    // Interpreter.hpp 迁到 IGC* 之后，这里就可以收窄成 IGC&。
+    HeapGC& getGC() { return gc; }
+    const HeapGC& getGC() const { return gc; }
 
     // 8.5 内存上限透传
     void setMaxHeap(size_t maxBytes) { gc.setMaxHeap(maxBytes); }
@@ -159,14 +167,48 @@ inline VM::VM()
     }
     // 8.1 将寄存器/调用栈/常量表注册为 GC 根，保证存活对象不被误回收。
     gc.addRootRange(registers, MAX_REGISTERS);
-    gc.setRootTracer([this](GarbageCollector& g) {
-        (void)g;
+    //
+    // ── 本回调依赖的 GC 契约（规格书 §5.3 耦合 1）────────────
+    //
+    // 与 VMOptimized.hpp 里那个回调是**同一条契约**，一字不差地成立：
+    // 这里只用最弱的那一条 —— markValue 保证「val 及其可达对象被标记」，
+    // 可重复调用、可任意时机调用；**何时排空标记栈是 GC 自己的事**。
+    //
+    // 明确不依赖：「每次 markValue 立刻把工作栈排空」。契约权威写在
+    // core/IGC.hpp 的 IGC::markValue 声明处（那里写的是**解法 A**：只入标记，
+    // 传递闭包由 collect() 末尾统一收敛）。这里不复述契约，免得两份文档
+    // 各写一遍、各自漂移 —— 改契约请改 IGC.hpp。
+    //
+    // ⚠ 现状与契约**不一致**，如实记下，别当成已修好：
+    //     core/HeapGC.hpp:324 的 markValue() 里 drainMark() 还在，
+    //     注释自己标着「按解法 B 保留到语义说明里，**需要删**」。
+    //   也就是说：**文档是 A，实现还是 B**。HeapGC.hpp 归 GC 那条线所有，
+    //   本任务没动它。好消息是 B 是比契约**更强**的行为（多排空一次，
+    //   不会漏标），所以不违反契约、也不影响正确性。
+    //   build/gcmark/compare.py 实测过：删掉它、真正切到 A，93 个用例
+    //   92 个逐字节相同、1 个并发顺序抖动、0 个分歧。
+    //
+    // 两条调用侧约束（与 IGC.hpp 的契约配套）：
+    //   1. 只调 markValue，不调 collect()/drainMark，不读任何对象的 marked 位；
+    //   2. 本循环内不得触发 GC 分配 —— 一次 collect() 会让标记阶段重来，
+    //      已入队未展开的标记会被丢弃（漏标 -> use-after-free）。
+    //      靠结构保证：本文件所有 markValue 调用点都在这个回调内，
+    //      而回调只会被 collect() 的根遍历调用。
+    //
+    // 参数类型用 IGC&（接口）而非 GarbageCollector&（具体类别名）：
+    // 这是耦合 1 的最后一环 —— 回调只依赖接口，换任何 GC 实现都不用改这里。
+    // 副作用是 vm/GC.hpp 里那个 `using GarbageCollector = HeapGC;`
+    // 兼容别名在本文件已无用处（Interpreter.hpp 仍在用，待其迁移后即可删除）。
+    gc.setRootTracer([this](IGC& g) {
         for (auto& kv : globals) g.markValue(kv.second);
-        for (Value& v : call_stack) gc.markValue(v);
-        for (Value& v : constants) gc.markValue(v);
+        for (Value& v : call_stack) g.markValue(v);
+        for (Value& v : constants) g.markValue(v);
         // 8.3 修复：每个调用帧的 savedRegs 保存了调用者的活动寄存器快照（含对象引用），
         // 但 OP_CALL 会清零当前寄存器窗口，所以调用期间这些对象只存活于 savedRegs。
         // 若不扫描 frames，调用方对象会被误回收（返回后 use-after-free 崩溃）。
+        //
+        // 约束：只调 markValue，不调 drainMark/collect、不读 marked 标记位，
+        // 且本循环内不得触发 GC 分配（漏标 -> use-after-free，见上方说明）。
         for (auto& fr : frames) {
             for (Value& v : fr.savedRegs) g.markValue(v);
         }

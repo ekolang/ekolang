@@ -1,0 +1,54 @@
+// ok_normal.eko — 常规强类型代码必须零诊断（误报红线）
+//
+// 这一组是**反向**用例：如果 TypeChecker 在正常代码上报错，那它比没有更糟
+// —— 给人虚假的安全感，同时逼人绕过检查。
+//
+// 覆盖了推断能确定的那几种形状：
+//   标量 / 数组 / map / 字符串、字面量与容器字面量、内建返回值、
+//   用户函数返回值、int 与 float64 互通、数值与字符串 `+` 的结果类型。
+//
+// 运行期结果（人工判定，2026-09-30 实测 VM）：
+//     1 2.5 hi 3 true
+//     [1, 2, 3] 3
+//     {a: 1} true
+//     7 ab
+//     7 ab true
+//     1.5 3 6
+//     2 text
+//     1.5 1.5
+
+var n = 1
+var f = 2.5
+var s = "hi"
+print(n, f, s, len(s), n < 2)
+
+var a = [1, 2, 3]
+print(a, len(a))
+
+var m = { "a": 1 }
+print(m, has(m, "a"))
+
+var t = "a"
+t = t + "b"
+var u = 1
+u = u + 2
+u = u + 1
+print(u, t)
+
+print(len([9, 9]), len("abcd"), len({ "k": 1 }))
+
+var w = 1
+w = w + 0.5
+print(w, int(w), int(w) * 2)
+
+var acc = 0
+acc = acc + 2
+print(acc, "text")
+
+func addone(x) {
+    return x + 1
+}
+func half(x) {
+    return x / 2
+}
+print(addone(1), half(3.0))

@@ -1,4 +1,4 @@
-﻿// Hook.hpp — 把阻塞 I/O 挂进 VMOptimized 的 computed-goto 循环
+// Hook.hpp — 把阻塞 I/O 挂进 VMOptimized 的 computed-goto 循环
 //
 // VMOptimized::run() 是一个大 switch，opcode 直接操作 VM 成员
 // (registers / ip / frames / call_stack / running)。要让同一个解释循环

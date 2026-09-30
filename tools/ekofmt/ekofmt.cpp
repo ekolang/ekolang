@@ -1,4 +1,4 @@
-﻿// tools/ekofmt/ekofmt.cpp
+// tools/ekofmt/ekofmt.cpp
 // ekofmt —— Eko 源码格式化器（10.5 骨架实现）
 //
 // 目标：读取 .eko 源码，按统一风格重新输出：

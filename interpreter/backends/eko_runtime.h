@@ -508,12 +508,32 @@ inline void eko_println(const EkoValue& v) {
 //   放到后面会让 defer 看到已析构的对象。
 //
 // 递归安全：栈是 C++ 栈上的普通对象，每层调用各有一份，不会互相污染。
+// panic 展开标记。由**任何运行期错误**的抛出点置位，由 ~eko_defer_stack 读取。
+//
+// 为什么需要：C++ 里抛异常必然栈展开，于是 `eko_defer_stack` 的析构函数照样
+// 被调用、defer 照样执行。而 VM 侧 op_panic **明确不跑 defer**
+// （VMOptimized.hpp op_panic 处的注释写「panic 不执行 defer」）；方法找不到
+// 那类运行期错误 VM 是 `running = false; return 0`，同样不展开、不跑 defer。
+// 不置这个位的话就会有两处两端不一致：
+//   1. `defer cleanup(); panic("x")` —— native 打出 CLEANUP RAN，VM 不打。
+//      （test/verify_panic_input.py 的 panic_no_defer 断言）
+//   2. `defer cleanup(); x.NoSuchMethod()` —— 同上，native 跑、VM 不跑。
+//
+// 置位后**不复位**：运行期错误之后程序立即终止，没有「恢复执行」这条路径。
+// 将来若实现 recover()，必须在 recover 里清掉它。
+inline bool& eko_panicking() {
+    static bool v = false;
+    return v;
+}
+
 class eko_defer_stack {
 public:
     eko_defer_stack() = default;
     eko_defer_stack(const eko_defer_stack&) = delete;
     eko_defer_stack& operator=(const eko_defer_stack&) = delete;
     ~eko_defer_stack() {
+        // panic 展开途中：不跑 defer，与 VM 的 op_panic 一致。见 eko_panicking()。
+        if (eko_panicking()) return;
         // 逆序遍历 = 后进先出。故意不用 for 循环正序，那是先进先出，
         // 与 Go 的 defer 相反（test_defer 的 cleanup 1 / cleanup 2 会反着打）。
         for (auto it = fns_.rbegin(); it != fns_.rend(); ++it) {
@@ -545,11 +565,58 @@ inline EkoValue eko_mul(const EkoValue& a, const EkoValue& b) {
     if (a.isInt() && b.isInt()) return EkoValue::integer(a.i * b.i);
     return EkoValue::number(a.asNum() * b.asNum());
 }
+// ── panic（P0-1）────────────────────────────────────────────────────────
+//
+// 与 VM 的 op_panic 逐字节对齐。VM 那边 op_panic 只做一件事：
+//     error_message = "panic: " + valueToString(val)
+// 再由 main.cpp 打成一行 `错误 [0:0]: <error_message>` 然后 return 1。
+// 所以这里让 what() **自带那个前缀**，生成的 main() 只要
+// `std::cerr << p.what()` 就能得到与 VM 完全相同的一行，不需要各自拼格式。
+//
+// 单独一个异常类型（而不是复用 std::runtime_error）是为了让生成的 main()
+// 能把它与「方法找不到」那类运行期错误分开：**panic 的退出码是 1**，
+// 而后者实测两端都是 0。混在一个 catch 里就区分不出来。
+class EkoPanic : public std::exception {
+    std::string msg_;
+public:
+    explicit EkoPanic(std::string m) : msg_(std::move(m)) {}
+    const char* what() const noexcept override { return msg_.c_str(); }
+};
+
+// v 缺省为 nil：`panic()` 空参等价于 `panic(nil)`，与 Go 一致，仍然终止程序。
+// 此前空参在两侧都是**静默无操作**（Compiler.hpp 那边被 `argRegs.size() >= 1`
+// 挡住，落进链尾「未知内置函数，生成 nil」），已一并修掉。
+[[noreturn]] inline void eko_panic(const EkoValue& v = EkoValue::nil_()) {
+    // 置展开标记，让栈展开途中析构的 eko_defer_stack 不执行 defer
+    // —— 与 VM 的 op_panic「不跑 defer」对齐。详见 eko_panicking()。
+    eko_panicking() = true;
+    throw EkoPanic(std::string("错误 [0:0]: panic: ") + eko_to_string(v));
+}
+
+// ── P0-2：除零守卫 ──────────────────────────────────────────────────────
+//
+// **只在除数是数值零时拦**，与 VM 侧 Compiler.hpp emitDivZeroGuard 同进同退。
+//
+// 非数值除数（字符串 / nil / bool / 数组）不在这里拦：那些值经 asNum()/asInt()
+// 会得到 0，但那不是除零而是**类型错误** —— VM 的 op_div_int 在非 float 分支里
+// 用 toInt，对非数值同样给 0，于是 `1 / "abc"` 两端今天都静默返回 0。
+// 在这里一并拦的话，native 会在 VM 返回 0 的地方抛错：那是**新造**出来的
+// 两端不一致，比原来的静默 0 更糟。类型错误是另一笔独立的债。
+inline void eko_div_zero_guard(const EkoValue& b) {
+    // isNum() 覆盖 INT 与 NUM，所以 int 0 / 0.0 / -0.0 三种都会命中
+    //（-0.0 == 0.0 为真）。
+    if (b.isNum() && b.asNum() == 0.0) eko_panic(EkoValue::string_("除数为 0"));
+}
+
 inline EkoValue eko_div(const EkoValue& a, const EkoValue& b) {
-    // 除零返回 0，与两个 VM 的除零保护保持一致（VM 也不是 IEEE Inf）。
-    // 这条保护是承重的：NativeBackend 以前把字面量除法折叠成裸 C++ 的
-    // (1LL)/(0LL)，绕开这里直接触发硬件整数除零把进程打死。见 NativeBackend
-    // emitExprRaw 的 BinaryExpr 分支 —— 现在 `/` 和 `%` 一律回装箱路径。
+    // 旧行为是「除零返回 0」，与两个 VM 的除零保护一致（VM 也不是 IEEE Inf）。
+    // P0-2 已把「除零」改成 panic：字面量 0 由 SemanticAnalyzer 在编译期拦，
+    // 动态除数由 eko_div_zero_guard 在这里拦，消息与 VM 侧逐字节相同。
+    //
+    // 下面那两个 `!= 0 ? … : 0` 三元**不能删**。数值零已经在守卫里 panic 了，
+    // 所以它们现在只为**非数值除数**可达（asNum() 给 0.0）：删掉会让
+    // `1 / "abc"` 从 0 变成 1.0/0.0 = +Inf —— 既改了行为，又与 VM 不一致。
+    eko_div_zero_guard(b);
     if (a.isInt() && b.isInt())
         return b.i != 0 ? EkoValue::integer(a.i / b.i) : EkoValue::integer(0);
     double d = b.asNum();
@@ -558,6 +625,8 @@ inline EkoValue eko_div(const EkoValue& a, const EkoValue& b) {
 inline EkoValue eko_mod(const EkoValue& a, const EkoValue& b) {
     // 对齐 VM 的 op_mod_int：**先各自向零截断成整数再取模**，结果恒为整数。
     // 不用 std::fmod：fmod(7.5, 2) = 1.5，而 VM 给 1（int(7.5)=7, 7%2=1）。
+    // 同 eko_div：守卫在前，`d != 0` 三元留给非数值除数，不要删。
+    eko_div_zero_guard(b);
     long long d = b.asInt();
     return d != 0 ? EkoValue::integer(a.asInt() % d) : EkoValue::integer(0);
 }
@@ -887,6 +956,11 @@ inline EkoValue eko_method_call(const EkoValue& recv, const char* name,
     }
     // 找不到就明确报错。绝不静默返回 nil —— 静默会让「方法名拼错」退化成
     // 「调用返回 nil」，正是方法要消除的那类痛点。
+    //
+    // 置展开标记：VM 侧这里是 `running = false; return 0`，不展开也不跑 defer；
+    // native 抛异常必然展开，不置位就会让 defer 跑起来，与 VM 不一致。
+    // 详见 eko_panicking()。
+    eko_panicking() = true;
     throw std::runtime_error("no method '" + std::string(name) + "' on type '" +
                              eko_dispatch_tag(recv) + "'");
 }

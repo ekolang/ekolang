@@ -15,6 +15,11 @@
 #include "parser/parser.hpp"
 #include "backends/NativeBackend.hpp"
 #include "core/Prelude.hpp"
+#include "core/GcOptions.hpp"
+// 曾在这里权宜 #include "core/ObjectFactory.hpp"：那些 create(..., IGC*) 是 inline
+// 定义，而当时整棵树里没有任何一个翻译单元 include 它 —— 于是所有调用点编译得过、
+// 链接不过。21:56 对方把正确的 include 补进了 vm/GC.hpp（真正的使用方，见
+// vm/GC.hpp 末尾的 #include "../core/ObjectFactory.hpp"），本行已删除。
 
 // ── 共享前端（lexer -> parser）：vm 与原生后端共用的统一入口 ──
 // 原生路线不再寄生在 Interpreter / VM 类上，而是由顶层 Driver 直接驱动，
@@ -86,6 +91,10 @@ void printHelp(const char* prog) {
     std::cout << "  --verify-ir        dump-ir 时附加 IR 校验 pass\n";
     std::cout << "  --disassemble,-x   反汇编：输出字节码，不执行\n";
     std::cout << "  --gc-stats         程序结束后打印 GC 统计\n";
+    std::cout << "  --gc <策略>        内存回收策略: mark-sweep（默认）| none（arena，不回收）\n";
+    std::cout << "  --gc-arena-size N  arena 初始块大小（字节，默认 16MB）。\n";
+    std::cout << "                    仅对 --gc=none 生效；小于 64KB 会被拒绝\n";
+    std::cout << "  --max-heap <N>     堆上限（字节）。回收后仍不够就受控报 OOM\n";
     std::cout << "  --optimized,-o     使用优化版虚拟机\n";
     std::cout << "  --skip-semantic,-s 跳过语义分析\n";
     std::cout << "  --no-cache,-nc     禁用字节码缓存，强制重新编译\n";
@@ -163,6 +172,67 @@ int main(int argc, char* argv[]) {
             else { std::cerr << "--read-eko 需要一个文件名参数\n"; return 1; }
             continue;
         }
+        // ── 内存策略（规格书 §6.2：内存策略变成运行期选项）────────────────
+        //
+        // 两种写法都收（`--gc=x` 与 `--gc x`），与既有的 --target / --artifacts
+        // 保持一致 —— 这一段里凡是「等号可省」的选项都给了两种形式。
+        //
+        // 解析与校验**全部委托给 core/GcOptions.hpp**，不在这里手写。理由：
+        // 那两个解析器同时被本文件、将来的 Interpreter 接线、以及 gc_selftest
+        // 用到，三处各写一遍必然漂移，而漂移的方向通常是「命令行比测试宽松」，
+        // 也就是只有人手敲才会踩到。
+        if (arg.rfind("--gc=", 0) == 0) {
+            std::string err;
+            if (!parseGcStrategy(arg.substr(5), gcOptions().strategy, err)) {
+                std::cerr << "错误: --gc=" << err << "\n";
+                return 1;
+            }
+            continue;
+        }
+        if (arg == "--gc") {
+            if (i + 1 >= argc) {
+                std::cerr << "错误: --gc 需要一个策略名。可用值: "
+                          << gcStrategyChoices() << "\n";
+                return 1;
+            }
+            std::string err;
+            if (!parseGcStrategy(argv[++i], gcOptions().strategy, err)) {
+                std::cerr << "错误: --gc " << err << "\n";
+                return 1;
+            }
+            continue;
+        }
+        if (arg.rfind("--gc-arena-size=", 0) == 0 || arg == "--gc-arena-size") {
+            std::string raw;
+            if (arg.rfind("--gc-arena-size=", 0) == 0) {
+                raw = arg.substr(16);
+            } else {
+                if (i + 1 >= argc) {
+                    std::cerr << "错误: --gc-arena-size 需要一个字节数，例如 "
+                              << DEFAULT_ARENA_BLOCK_SIZE << "（16MB）\n";
+                    return 1;
+                }
+                raw = argv[++i];
+            }
+            size_t v = 0;
+            std::string err;
+            if (!parseByteSize(raw, v, err)) {
+                std::cerr << "错误: --gc-arena-size " << err << "\n";
+                return 1;
+            }
+            // 下限在这里拦一次。理由和 --gc 的严格校验同源：值小到没有意义的
+            // 时候越早拒绝越好 —— 给用户一句能照着改的话，而不是一个被静默
+            // 抬高的数字（ArenaAllocator 内部也夹一次，MIN_BLOCK_SIZE 同源）。
+            if (v < MIN_ARENA_BLOCK_SIZE) {
+                std::cerr << "错误: --gc-arena-size " << v << " 太小。arena 的「一块」"
+                          << "至少要有 " << MIN_ARENA_BLOCK_SIZE
+                          << " 字节（64KB），否则几乎每个对象都要单独占一块，"
+                             "退化成逐对象 malloc\n";
+                return 1;
+            }
+            gcOptions().arenaBlockSize = v;
+            continue;
+        }
         if (arg.rfind("--", 0) == 0) {
             std::cerr << "未知选项: " << arg << "\n";
             return 1;
@@ -178,6 +248,48 @@ int main(int argc, char* argv[]) {
     if (showHelp || (!doRepl && sourceFile.empty() && readEko.empty())) {
         printHelp(argv[0]);
         return showHelp ? 0 : 1;
+    }
+
+    // ── 策略可执行性检查：明确拒绝，绝不静默回退 ─────────────────────────
+    //
+    // 放在 --version / --help 之后：这两个是无副作用的查询，即便带着一个
+    // 尚未接线的策略也应该照常工作（`ekoc --gc=none --help` 要能打出帮助）。
+    //
+    // 为什么要在这一层拦：--gc=none 的语义是「换一个分配器」。而两个 VM 头文件里的
+    // GC 仍是**按值的具体类型成员**（各有一处形如 `HeapGC gc;` 的按值成员；这个类
+    // 在本轮期间还被改名过，历史名是 `GarbageCollector`），getGC() 返回的也是这个
+    // **具体类型**成员的引用，整个 VM 直接按具体类型用它。所以「换策略」不是开关
+    // 能做的事，必须先把它改成 IGC*（那是 M1-D 的文件，不在本轮所有权内）。
+    //
+    // 那为什么不能「认出来、记下、然后当没这回事」？因为那是任务书明令禁止的
+    // 静默回退，而且是最坏的那种：用户会得到一个**跑得好好的 mark-sweep 进程**，
+    // 以为自己开了 arena、据此下了「内存曲线很平」的结论，然后去查一个根本
+    // 不存在的 bug。宁可拒绝启动。
+    //
+    // 下面的消息**故意不写行号、也不写确切的调用点数量**：这条线正在把
+    // GarbageCollector 改名成 HeapGC，行号与计数都在动。给一个会过期的坐标
+    // 比不给更糟 —— 读者照着搜一个不存在的位置，然后开始怀疑这条消息是不是假的。
+    // 定位方式一律写成「搜符号」而不是「去第几行」。
+    if (gcOptions().strategy != GcStrategy::MarkSweep) {
+        std::cerr
+            << "错误: --gc=" << gcStrategyName(gcOptions().strategy)
+            << " 参数已识别，但 VM 尚未接到 IGC 接口，本轮无法启用。\n\n"
+            << "  原因: 两个 VM 头文件里的 GC 仍是**按值的具体类型成员**\n"
+            << "        （在 interpreter/vm/VMOptimized.hpp 与 interpreter/vm/VM.hpp\n"
+            << "          各搜一个形如 `HeapGC gc;` 的按值成员；getGC() 返回的也是这个\n"
+            << "          具体类型成员的引用，VM 内部全程按具体类型使用它）。换策略必须\n"
+            << "          先把它改成 IGC*，那是 M1-D 的文件，不在本轮改动范围内。\n\n"
+            << "  已就绪: core/ArenaAllocator.hpp（arena 分配器）与 core/NoneGC.hpp\n"
+            << "        （arena 版 IGC 实现）都已实现，240 项自测全过。\n\n"
+            << "  还缺两步（属于 M1-D，详见 doc/gc-runtime-option.md §5）:\n"
+            << "    1) 两个 VM 头文件里 GC 成员改成 IGC*，并适配所有 gc.* 调用点\n"
+            << "       （在两个头文件里搜 `gc.` 逐个过；行号会漂，按符号找）\n"
+            << "    2) Interpreter.hpp 的 initVM() 读 core/GcOptions.hpp 的 gcOptions()\n"
+            << "       选实现\n\n"
+            << "    自测: test/arena_selftest.cpp（240 项，不依赖 VM，M1-D 接线前\n"
+            << "          别删 —— 那两个类在 CLI 上够不着，它是唯一的验证途径）\n\n"
+            << "  本次未改用 mark-sweep 继续执行: 那样等于把 --gc=none 变成静默回退。\n";
+        return 1;
     }
 
     if (doRepl) {

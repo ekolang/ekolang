@@ -246,6 +246,75 @@ private:
         return reg;
     }
 
+    // ---- P0-2：除零守卫（运行期，给动态除数兜底）----
+    //
+    // 字面量 0 除数由 SemanticAnalyzer 在编译期拦下；这里处理「除数编译期
+    // 不可知」的情况：除数求值后为 0 就 panic，而不是静默返回 0。
+    //
+    // 用 OP_PANIC 而不是新增操作码：op_panic 已经是完整的运行期报错指令
+    // （取一个寄存器 → "panic: " + 值 → 置 error_message → 停机），
+    // 不动 VM 就能拿到和用户手写 panic 完全一致的报错格式。
+    //
+    // **scratch 必须传「紧邻其后那条 DIV/MOD 的 dst 寄存器」—— 复用，不许
+    // 新 allocReg()**。这是本守卫的硬性调用约定，5 个调用点全部遵守：
+    //
+    //   - parseTerm 的 SLASH / PERCENT：传 result
+    //   - parseCompoundAssign / 索引复合赋值 / 成员复合赋值：传 dst
+    //
+    // 理由有两条，第二条是后来才意识到的：
+    //
+    //   1. nextReg 是单调递增、整个编译单元只清零一次（只在 compile() 里），
+    //      没有寄存器回收。每个除法多占 1 个寄存器都会让 255 上限更早撞上。
+    //      而这个 scratch 在紧随其后的 DIV/MOD 之前本来就是死的 —— 那条指令
+    //      的第一个操作数就是它的 dst，会整个覆盖掉。复用等于零开销。
+    //   2. allocReg() 溢出时返回 **255** 并记一条 register overflow，但**不中止
+    //      编译**（reportError 只往 errors_ 里塞，Compiler.hpp L196-197）。
+    //      VM 侧 MAX_REGISTERS = 256，所以 255 本身是合法下标、不会越界写，
+    //      驱动会因为 hasError_ 拒绝执行 —— 但这依赖「出错后字节码根本不跑」。
+    //      复用 dst 就让守卫完全不参与分配，这条依赖链从根上不存在了。
+    //
+    // 将来若要加第 6 个调用点，先确认目标 DIV/MOD 的 dst 在守卫期间确实是死的。
+    //
+    // **三个复合赋值调用点的条件 `== OP_DIV_INT` 是穷尽的，不是漏了 MOD。**
+    // isCompoundAssign（下方）只认 `+= -= *= /=`，compoundToOp 里也没有
+    // PERCENT_ASSIGN 分支 —— eko 根本没有 `%=` 这个运算符，`x %= d` 在两端
+    // 都是语法错误。实测记录在 test/verify_divzero.py 的对应注释里。
+    // 所以除法类复合赋值只有 `/=` 一个，三处都已守卫。往条件里加
+    // `|| op == OP_MOD_INT` 只会写进永远不执行的死代码。
+    // （二元 `%` 是有的、也有守卫 —— 见 parseTerm 的 PERCENT 分支。
+    //   「有 `%` 没有 `%=`」是语言本身的不对称，要补 `%=` 得先动 Lexer。）
+    inline void emitDivZeroGuard(uint8_t scratch, uint8_t divisor) {
+        // scratch = 0
+        emit(OP_LOAD_CONST);
+        emit(scratch);
+        emit(addConstant(Value::fromInt(0)));
+        // scratch = (divisor == 0)
+        //
+        // 走 OP_EQ（valuesEqual）而不是 toInt 比较：valuesEqual 对**双数值**
+        // 按 toFloat 比，所以 int 0 / 0.0 / -0.0 三种都能被抓到。
+        // 非数值除数（字符串 / nil / bool / 数组）走的是末尾 `x == y` 分支，
+        // 结果为 false —— 那种情况不是除零而是类型错误，除法本身仍会静默
+        // 返回 0（op_div_int 的 toInt 对非数值给 0）。守卫必须与除法**同进同退**：
+        // 在这里额外报错会让 VM 报 panic 而 native 报 0，制造新的两端不一致。
+        emit(OP_EQ);
+        emit(scratch);   // dst
+        emit(divisor);   // a
+        emit(scratch);   // b
+        // if (!scratch) goto done
+        emit(OP_JUMP_IF_FALSE);
+        emit(scratch);
+        emit(0);
+        emit(0);
+        size_t doneJump = bytecode.size() - 2;
+        // panic("除数为 0")
+        emit(OP_LOAD_CONST);
+        emit(scratch);
+        emit(addStringConstant("除数为 0"));
+        emit(OP_PANIC);
+        emit(scratch);
+        patchJump(doneJump);
+    }
+
     inline void emitJump(uint8_t opcode) {
         emit(opcode);
         emit(0);
@@ -1109,9 +1178,31 @@ private:
                 emit(dst);
                 emit(argRegs[0]); // size
             }
-        } else if (name == "panic" && argRegs.size() >= 1) {
+        } else if (name == "panic") {
+            // **空参也必须 panic**。Go 里 `panic()` 等价于 `panic(nil)`，仍然终止。
+            //
+            // 此前这里是 `name == "panic" && argRegs.size() >= 1`，于是 `panic()`
+            // 一路落到本 if-else 链末尾的「未知内置函数，生成 nil」。作为语句
+            // 那条 nil 什么都不做 —— 不报错、不终止、继续往下跑，静默得连
+            // 「出错了」这个信号都不给。
+            //
+            // 这与本文件下方 ekoMathArity 那段注释写明的原则**直接冲突**：
+            // 那里明确要求「实参个数不符必须报出来，不能静默降级成 nil，
+            // 因为错误要到几千行之后的某次比较才炸出来」。panic 静默比那更糟。
+            //
+            // 修法是补一个 nil 常量再 OP_PANIC，native 侧对应
+            // eko_panic(v = EkoValue::nil_())，两侧文案同为 `panic: nil`。
+            uint8_t v;
+            if (argRegs.empty()) {
+                v = allocReg();
+                emit(OP_LOAD_CONST);
+                emit(v);
+                emit(addConstant(Value::fromNil()));
+            } else {
+                v = argRegs[0];
+            }
             emit(OP_PANIC);
-            emit(argRegs[0]);
+            emit(v);
             return 0; // panic 不返回
         } else if (name == "recover") {
             // recover() 是**结构性死代码**，2026-09-29 起改为明确报错。
@@ -1382,6 +1473,9 @@ private:
             if (tok.kind == TokenKind::STAR || tok.kind == TokenKind::SLASH) {
                 uint8_t right = parseFactor();
                 uint8_t result = allocReg();
+                // `/` 要守卫，`*` 不要。守卫复用 result（它紧接着就是
+                // DIV_INT 的 dst，此刻还是死的），所以不额外占寄存器。
+                if (tok.kind == TokenKind::SLASH) emitDivZeroGuard(result, right);
                 emit(tok.kind == TokenKind::STAR ? OP_MUL_INT : OP_DIV_INT);
                 emit(result);
                 emit(left);
@@ -1390,6 +1484,7 @@ private:
             } else if (tok.kind == TokenKind::PERCENT) {
                 uint8_t right = parseFactor();
                 uint8_t result = allocReg();
+                emitDivZeroGuard(result, right);
                 emit(OP_MOD_INT);
                 emit(result);
                 emit(left);
@@ -2393,6 +2488,8 @@ private:
         loadName(name, cur);
         uint8_t rhs = parseExpression();
         uint8_t dst = allocReg();
+        if (compoundToOp(opKind, false) == OP_DIV_INT)
+            emitDivZeroGuard(dst, rhs);
         emit(compoundToOp(opKind, false)); emit(dst); emit(cur); emit(rhs);
         storeToName(name, dst);
     }
@@ -2444,6 +2541,8 @@ private:
             emit(OP_GET_ELEM); emit(cur); emit(base); emit(idxReg);
             uint8_t rhs = parseExpression();
             uint8_t dst = allocReg();
+            if (compoundToOp(opKind, false) == OP_DIV_INT)
+                emitDivZeroGuard(dst, rhs);
             emit(compoundToOp(opKind, false)); emit(dst); emit(cur); emit(rhs);
             val = dst;
         } else {
@@ -2544,6 +2643,8 @@ private:
             }
             uint8_t rhs = parseExpression();
             uint8_t dst = allocReg();
+            if (compoundToOp(opKind, false) == OP_DIV_INT)
+                emitDivZeroGuard(dst, rhs);
             emit(compoundToOp(opKind, false)); emit(dst); emit(curVal); emit(rhs);
             val = dst;
         } else {

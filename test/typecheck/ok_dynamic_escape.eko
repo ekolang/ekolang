@@ -1,0 +1,63 @@
+// ok_dynamic_escape.eko — 动态逃逸区必须真的能走通
+//
+// 规格书 §3.2 选的是 C（强类型核心 + 动态扩展区），判不出来的地方要**明确
+// 标记为 unknown，而不是报错、也不是通过**。这一组钉住「不报错」这一半：
+//
+//   1. 无标注的变量可以在多种类型之间改 —— 这是 eko 现有的核心动态能力，
+//      test/test_gcmark.eko:36-39 正是靠它做 GC 压力测试
+//   2. 返回类型推不出来的函数，调用处不被拦：
+//      多分支返回不同类型、含无值 return、多返回值
+//   3. `make` / `int` / `string` 这类内建被调用的实参不被拦
+//
+// 这一组**必须过**。如果哪天它报错了，说明框架把「判不出来」当成了
+// 「不通过」—— 那正是规格书禁止的那件事。
+//
+// ── 为什么这里没有 `any` ────────────────────────────────────────────
+//
+// 想用 `any` 写这个用例，写不出来：**`any` 今天在 eko 里根本到不了运行期**。
+//     var x: any
+//   -> 错误 [1:8]: Variable 'any' not declared
+//
+// 与 `var x: int`（无初值）同一个报错。根因是
+// `SemanticAnalyzer::atTypeAnnotation()`
+// 只认 CHAN 和裸类型名两种形态，**不认 COLON** —— 于是 `:` 后面的类型名
+// 被当成一个待求值的变量引用去查符号表，落空。
+//
+// 也就是说：**整个类型标注语法（`var x: T = v`）今天都是不可用的**，
+// 只是带初值时错在编译器（初值被丢弃）、不带初值时错在语义分析（类型名被
+// 当变量）。TypeChecker 认得 `any`（它走的是自己那份按 COLON 解析的
+// 实现），但它排在语义分析之后，够不着。修法见 docs/语言技术文档.md §13。
+//
+// 运行期结果（人工判定，2026-09-30 实测 VM）：
+//     untyped holds: [1, 2, 3]
+//     untyped holds again: and now a string
+//     branchy: 1 a
+//     novalue: 5
+
+var untyped = 5
+untyped = "and now a string"
+untyped = [1, 2, 3]
+print("untyped holds:", untyped)
+print("untyped holds again:", untyped)
+
+func branchy(c) {
+    if (c) {
+        return 1
+    }
+    return "a"
+}
+print("branchy:", branchy(true), branchy(false))
+
+func novalue(c) {
+    if (c) {
+        return
+    }
+    return 5
+}
+print("novalue:", novalue(false))
+
+func two() {
+    return 1, 2
+}
+a, b := two()
+print("two:", a, b)

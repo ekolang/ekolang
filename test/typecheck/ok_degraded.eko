@@ -1,0 +1,20 @@
+// ok_degraded.eko — 「查到了但不报错」的负例：四个全函数的内建
+//
+// 这一组**必须过**。它们在 docs/语言技术文档.md 534-536 里是写明的规格：
+//     len / cap  「对非容器返回 0 且不报错（与 len(42) 同款降级）」
+//     has        「作用于 slice 时规格未定义，两边现均返回 false」
+//     delete     「eko 的 delete 返回 bool，键不存在时返回 false」
+// 而且 test_cap_semantics.eko:52 / test_has.eko:43 / test_has_scope.eko:20-25
+// / test_delete.eko:157-161 逐条断言了这些返回值。
+//
+// 把它们改成编译错误不是加类型检查，是改语言语义。
+// 这一组的意义是**钉住那条界线**：TypeChecker 认得这些类型不匹配，
+// 并且统计在 degradedBuiltinCalls 里，但选择放行 —— 界线不能悄悄移动。
+//
+// 运行期结果（人工判定，2026-09-30 实测 VM）：
+//     len(42)=0  cap(42)=0  has([1,2],1)=false  has("ab","a")=false
+//     delete("abc",0)=false  len("abc")=3  has({"a":1},"a")=true
+print(len(42), cap(42))
+print(has([1, 2], 1), has("ab", "a"), has(nil, "a"))
+print(delete("abc", 0), delete([1, 2], 0))
+print(len("abc"), has({ "a": 1 }, "a"), delete({ "a": 1 }, "b"))

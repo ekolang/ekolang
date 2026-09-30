@@ -30,7 +30,10 @@ print(1 + nil)
 print(0 - arr)
 print(0 * arr)
 print(0 / arr)
-print(arr / 0)
+// 原本这里还有 `print(arr / 0)`：除数是**字面量 0**，P0-2 之后它在编译期就
+// 报错（错误位置就指在这个 0 上），整份文件因此编不过。上面 `0 / arr` 的
+// 除数是**非数值**，语义不变，仍然输出 0，保留。
+// 除数本身为 0 的完整语义见 test/verify_divzero.py。
 print(0 / nil)
 print(0 / true)
 

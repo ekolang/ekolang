@@ -11,6 +11,7 @@
 #include <fstream>
 #include <iostream>
 #include <cmath>
+#include <cstdlib>
 #include <memory>
 #include "compiler/Lexer.hpp"
 #include "parser/parser.hpp"
@@ -301,6 +302,14 @@ public:
             // 之前必须 drain，否则进程会在协程跑到一半时退出，表现为「输出
             // 少一半」。对应 VM 侧的 waitAllDone()。
             o << "    eko_join_all();\n";
+            o << "    } catch (const EkoPanic& p) {\n";
+            // 必须排在下面那个 catch(std::exception&) **之前**：EkoPanic 是它的
+            // 基类，反了就永远走不到。单独一个分支是为了退出码 ——
+            // panic 的正确退出码是 1（与 VM 的 main.cpp 错误分支一致），
+            // 而「方法找不到」那类运行期错误实测两端都是 0。
+            // p.what() 自带 `错误 [0:0]: panic: ` 前缀，与 VM 逐字节相同。
+            o << "        std::cerr << p.what() << std::endl;\n";
+            o << "        return 1;\n";
             o << "    } catch (const std::exception& ex) {\n";
             o << "        std::cerr << ex.what() << std::endl;\n";
             o << "    }\n";
@@ -1148,6 +1157,43 @@ private:
         return m;
     }
 
+    // ── P0-2：除数为字面量 0 的编译期拦截 ─────────────────────────────
+    //
+    // VM 侧这条检查在 SemanticAnalyzer 里，而 **native 不走 SemanticAnalyzer**
+    // （两条前端只共享 Lexer，见 语言技术文档 §1.2.1）。不在这里再拦一次的话，
+    // `1 / 0` 在 native 上只会变成运行期 panic —— 报错形态、退出码、是否带行列
+    // 都与 VM 不同，「两端一致」当场破掉。
+    //
+    // 判据与消息必须与 SemanticAnalyzer 里那份**逐字相同**：这是同一个规则的
+    // 两处实现（各自前端里唯一的一份），改一处必须同时改另一处。
+    //
+    // 位置取右操作数自己的 line/column —— 解析器给 LiteralExpr 填好了
+    // （parser.hpp primary()），所以报出来的行列与 VM 完全一致。
+    // `x /= 0` 由 parser 降级成 op 为 "/" 的 BinaryExpr，一并命中。
+    static void checkLiteralZeroDivisor(const ast::Expr* r) {
+        if (!r) return;
+        // 一元负号：`1 / -0` 同样是除零
+        if (const auto* u = dynamic_cast<const ast::UnaryExpr*>(r)) {
+            if (u->op == "-") { checkLiteralZeroDivisor(u->operand.get()); return; }
+        }
+        const auto* lit = dynamic_cast<const ast::LiteralExpr*>(r);
+        if (!lit) return;
+        bool zero = false;
+        if (lit->type == ast::LiteralExpr::Type::INT)
+            zero = std::strtoll(lit->value.c_str(), nullptr, 10) == 0;
+        else if (lit->type == ast::LiteralExpr::Type::FLOAT)
+            zero = std::strtod(lit->value.c_str(), nullptr) == 0.0;
+        if (!zero) return;
+        // LiteralExpr::clone() 不搬 line/column，被克隆过的节点这里读到 0。
+        // 那种情况下宁可退回 [行:0]，也不报 [0:0]。
+        const int ln = lit->line;
+        const int cl = lit->column;
+        throw std::runtime_error(
+            "错误 [" + std::to_string(ln) + ":" + std::to_string(cl) + "]: "
+            "除数是字面量 0：除零是错误，不能静默返回 0"
+            "（C++ 中整数除零是未定义行为）");
+    }
+
     // ─────────────────── 表达式生成（带类型标记）───────────────────
     EmitRes emitExprRaw(const ast::Expr& e) {
         if (auto* l = dynamic_cast<const ast::LiteralExpr*>(&e)) {
@@ -1206,6 +1252,11 @@ private:
                 }
                 static const std::map<std::string,std::string> fn = {
                     {"+","eko_add"},{"-","eko_sub"},{"*","eko_mul"},{"/","eko_div"},{"%","eko_mod"}};
+                // P0-2：除数是字面量 0 就在**发射前**拦下，别让它退化成运行期
+                // panic。放在这里而不是另写一趟 AST 遍历，是因为这个分支本来
+                // 就已经是 `/` 与 `%` 的唯一收口点。
+                if (b->op == "/" || b->op == "%")
+                    checkLiteralZeroDivisor(b->right.get());
                 // `%` 走 eko_mod 而不是 std::fmod：语言的 % 是「先各自向零截断成
                 // 整数再取余、结果恒为整数」—— 7.5 % 2 == 1 而 fmod(7.5,2)==1.5，
                 // -7.5 % 2 == -1 而 fmod 给 -1.5。这个折叠分支以前真的用过 fmod，
@@ -1325,6 +1376,14 @@ private:
                             "native backend: new() 的实参必须是 struct 类型名");
                     return { emitStructNew(nve->name), EmitRes::VALUE };
                 }
+                // panic(v)：P0-1。**必须映射** —— 名字原样吐进 C++ 就是
+                // `panic(...)`，而 eko_runtime.h 里没有全局 panic，g++ 报
+                // `'panic' was not declared in this scope`（这就是 P0-1 的成因）。
+                //
+                // 空参 `panic()` 也走这里：eko_panic 的 v 缺省为 nil，
+                // 与 VM 侧 Compiler.hpp 的 panic 分支一致（Go 里 `panic()`
+                // 等价于 panic(nil)，仍然终止）。两侧文案同为 `panic: nil`。
+                else if (name == "panic")   callee = "eko_panic";
                 // P()：struct 类型的零参构造
                 else if (structFields.count(name) && c->arguments.empty()) {
                     return { emitStructNew(name), EmitRes::VALUE };

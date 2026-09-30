@@ -97,6 +97,77 @@ struct SemanticError {
         : message(msg), line(ln), column(col) {}
 };
 
+// ===========================================================================
+// M4 类型检查的统计类型（规格书 §7.2）
+//
+// 为什么放在这里而不是 TypeChecker.hpp：`SemanticAnalyzer::tcStats_` 要用
+// 它们，而 TypeChecker.hpp 必须在**本文件末尾**才被 include（它要实现本类
+// 的成员函数）。定义跟着使用者走，是打破这个先后顺序的唯一办法。
+//
+// 只有一个使用者（TypeChecker），但统计是**接口的一部分**：外部要能读到
+// 「这一遍判了多少个点、其中多少判不出来」，否则「判不出来不等于通过」只是
+// 一句口号，没有可查的出口。
+// ===========================================================================
+
+// 「判不出来」的原因分类。
+//
+// 这一栏是方案 C（强类型核心 + 动态扩展区）的**唯一可审计出口**：
+// 想知道语言实际退化成什么样，就看这里哪一项占大头。
+enum class TyEscape : uint8_t {
+    NO_ANNOTATION = 0,    // 变量没有类型标注 —— 动态区的主体
+    DYNAMIC_EXPR,         // 表达式类型推不出来（用户函数返回值、复杂表达式…）
+    ANY,                  // 显式 any —— 规格书 §3.2 指定的逃逸出口
+    NIL,                  // nil 字面量，eko 里是动态的
+    ANNOT_UNPARSED,       // 标注 / 形参标注语法本轮认不出
+    UNSUPPORTED_TYPE,     // 标注里的类型名不在本轮支持集内（error / void）
+    BUILTIN_NO_SIG,       // 调用的内建本轮没有签名表（协程 / 网络 / libm…）
+    ESCAPE_COUNT,
+};
+
+inline const char* escapeName(TyEscape e) {
+    switch (e) {
+        case TyEscape::NO_ANNOTATION:    return "无标注";
+        case TyEscape::DYNAMIC_EXPR:     return "表达式动态";
+        case TyEscape::ANY:              return "显式 any";
+        case TyEscape::NIL:              return "nil";
+        case TyEscape::ANNOT_UNPARSED:   return "标注未解析";
+        case TyEscape::UNSUPPORTED_TYPE: return "不支持的类型名";
+        case TyEscape::BUILTIN_NO_SIG:   return "内建无签名";
+        default:                         return "?";
+    }
+}
+
+struct TypeCheckStats {
+    int slots = 0;      // 判定点总数（两侧都尝试定类型的次数）
+    int resolved = 0;   // 两侧都判出来且兼容
+    int mismatches = 0; // 两侧都判出来且冲突 —— 每一个都变成一条诊断
+    int unknown = 0;    // 判不出来。**不计入通过**，只计入 escapes
+
+    int escapes[int(TyEscape::ESCAPE_COUNT)] = {0};
+
+    // 覆盖率侧写（不参与 slots 统计，单独报）
+    int annotatedDecls = 0;   // 带类型标注的 var/const/字段声明数
+    int builtinArgSlots = 0;  // 内建实参检查点数
+    int funcSignatures = 0;   // 记录到的用户函数签名数
+    int userCallSites = 0;    // 用户函数调用点
+    int paramCallSites = 0;   // 其中形参类型可判的调用点（实测恒为 0）
+    int totalParams = 0;      // 所有用户函数的形参总数
+    int typedParams = 0;      // 其中带类型标注的（实测恒为 0）
+
+    // ── 「判为不匹配但**不报错**」的三类 ──────────────────────────────
+    //
+    // 这三项不是遗漏，是**查过证据之后决定不拦**的。理由逐条写在
+    // TypeChecker.hpp 对应位置。它们是方案 C 退化程度最直接的度量：
+    // 三个数除以 slots 就是「这份程序有多依赖动态行为」。
+    int assignTypeChanges = 0;       // 同一变量被改成另一种已知类型
+    int degradedBuiltinCalls = 0;    // len/has/delete/cap 收到非容器实参
+    int retTypeConflicts = 0;        // 函数返回值类型与赋值目标冲突
+
+    double unknownRatio() const {
+        return slots > 0 ? static_cast<double>(unknown) / slots : 0.0;
+    }
+};
+
 class SemanticAnalyzer {
 public:
     using ErrorCallback = std::function<void(const SemanticError&)>;
@@ -372,8 +443,52 @@ private:
 public:
     SemanticAnalyzer() : current_scope(nullptr), loop_depth(0) {}
 
+    // ── M4 类型检查的挂载点（规格书 §7.2）────────────────────────────
+    //
+    // 实现全部在 TypeChecker.hpp，这里只声明 —— 因为那个文件要在本头文件
+    // 末尾被 include（它要用到本类的 analyze() 上下文），顺序反过来会撞上
+    // include guard。这么分是为了让本文件与 TypeChecker.hpp 之间的依赖是
+    // 单向的：TypeChecker 依赖 SemanticAnalyzer，反之不依赖。
+    //
+    // 为什么不把检查直接写进 analyzeStatement 系列：那些函数正在被 M3-A 改。
+    // 独立一遍扫描 + 这里 3 行调用，冲突面最小。
+    void runTypeCheck(const std::vector<Token>& tokens);
+    const TypeCheckStats& getTypeCheckStats() const { return tcStats_; }
+
     void setErrorCallback(ErrorCallback cb) {
         error_callback = std::move(cb);
+    }
+
+    // 「从 pos 开始是否是一个字面量零」—— 是则返回那个数字 token 的下标，
+    // 否则返回 npos。这是 P0-2 除数判据的**唯一定义**，必须与
+    // NativeBackend::checkLiteralZeroDivisor 逐字对齐。
+    //
+    // 为什么要下钻括号：native 侧的 AST **不保留括号**（parser 的 primary()
+    // 命中 LPAREN 时直接返回内层表达式，不套任何节点），所以 `1 / (0)` 在
+    // native 上就是一个右操作数为 LiteralExpr(0) 的 BinaryExpr，会被判成
+    // 「除数是字面量 0」。如果 VM 这边只认紧邻的数字字面量，`1 / (0)` 就会
+    // 在 native 上编译期报错、在 VM 上放行到运行期 panic —— 又一处两端不一致。
+    //
+    // 括号内必须**只有**一个零字面量（零字面量后面紧跟 ')'），否则
+    // `1 / (0 + 1)` 会被误报，而真正的除数是 1。
+    static size_t zeroLiteralIndex(const std::vector<Token>& ts, size_t pos,
+                                   int depth = 0) {
+        // 深度上限只是防跑飞；正常表达式到不了 8 层括号。
+        if (depth > 8 || pos >= ts.size()) return std::string::npos;
+        if (ts[pos].kind == TokenKind::MINUS)
+            return zeroLiteralIndex(ts, pos + 1, depth + 1);
+        if (ts[pos].kind == TokenKind::LPAREN) {
+            size_t inner = zeroLiteralIndex(ts, pos + 1, depth + 1);
+            if (inner == std::string::npos) return std::string::npos;
+            size_t after = inner + 1;
+            if (after >= ts.size() || ts[after].kind != TokenKind::RPAREN)
+                return std::string::npos;      // 括号里不止一个零字面量
+            return inner;
+        }
+        const Token& v = ts[pos];
+        const bool zero = (v.kind == TokenKind::INT && v.inum == 0) ||
+                          (v.kind == TokenKind::FLOAT && v.number == 0.0);
+        return zero ? pos : std::string::npos;
     }
 
     bool analyze(const std::vector<Token>& tokens) {
@@ -403,6 +518,29 @@ public:
                 addError("'try/catch' 不受支持：eko 语言不提供异常捕获，"
                          "请用 error 返回值 + panic/recover", t.line, t.column);
                 return false;
+            }
+            // ---- P0-2：除数为字面量 0 ----
+            //
+            // 除零以前在两个后端都**静默返回 0**（VM 的 op_div_int/op_mod_int 与
+            // eko_runtime.h 的 eko_div/eko_mod 各自的 `divisor != 0 ? … : 0`），
+            // 两端逐字节相同，所以差分工具看不见 —— 而 `total / count` 在
+            // count==0 时把答案变成 0，与「真的等于 0」不可区分。
+            // C++ 里整数除零是 UB，迁移者第一天就会踩且没有任何提示。
+            //
+            // 放在**编译期**是因为除数是字面量：值在扫描 token 时就已知，
+            // 没有理由留到运行期。动态除数由 Compiler 发射运行期守卫兜底
+            // （Compiler.hpp emitDivZeroGuard），两侧共用同一条消息。
+            //
+            // 报在**除数**的位置而不是运算符上：要改的是那个 0。
+            if (t.kind == TokenKind::SLASH || t.kind == TokenKind::PERCENT ||
+                t.kind == TokenKind::SLASH_ASSIGN) {
+                const size_t d = zeroLiteralIndex(tokens, i + 1);
+                if (d != std::string::npos) {
+                    addError("除数是字面量 0：除零是错误，不能静默返回 0"
+                             "（C++ 中整数除零是未定义行为）",
+                             tokens[d].line, tokens[d].column);
+                    return false;
+                }
             }
         }
 
@@ -440,6 +578,10 @@ public:
                 break;
             }
         }
+
+        // M4：类型检查。放在语句分析之后 —— 前面的检查负责「名字/语法对不对」，
+        // 这一遍负责「类型对不对」，后者依赖前者不报错才有意义。
+        runTypeCheck(tokens);
 
         return errors.empty();
     }
@@ -1720,6 +1862,17 @@ public:
 
     const std::vector<SemanticError>& getErrors() const { return errors; }
     bool hasErrors() const { return !errors.empty(); }
+
+private:
+    // M4 类型检查的统计（由 TypeChecker.hpp 填充）。
+    // 单独 private 而不是放在 public 段后面，是为了让上面那些
+    // public 成员的位置不因本轮改动整体位移 —— M3-A 正在同一片区域动手。
+    TypeCheckStats tcStats_;
 };
+
+// TypeChecker.hpp 要用本类（runTypeCheck 是本类的成员函数），所以必须放在
+// 本头文件末尾。此时本类已完整定义，include guard 保证它内部
+// `#include "SemanticAnalyzer.hpp"` 不会递归。
+#include "TypeChecker.hpp"
 
 #endif

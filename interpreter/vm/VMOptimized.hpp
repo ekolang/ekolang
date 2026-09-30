@@ -1,4 +1,4 @@
-﻿#ifndef VM_OPTIMIZED_HPP
+#ifndef VM_OPTIMIZED_HPP
 #define VM_OPTIMIZED_HPP
 
 #include "VMBase.hpp"
@@ -95,7 +95,9 @@ private:
     // 共享部分（只读）留在 VM 上；可变部分（寄存器/栈/帧/pc）在每个协程里。
     eko::Scheduler* sched = nullptr;
 
-    GarbageCollector gc;
+    // GC 实例用具体类 HeapGC（成员要能构造），对外交互一律走 IGC 接口。
+    // 与 VM.hpp 保持一致 —— 这两个文件历史上分叉过一次（技术债 #2）。
+    HeapGC gc;
 
     // 9.4 每个全局变量名缓存一份 InlineCache，命中时直接返回缓存值
     //      （下标 = 全局名常量在常量表中的索引）。
@@ -476,25 +478,71 @@ public:
         cur = &root_task;
         // 8.1 寄存器 + 全局/常量 注册为 GC 根。
         // 寄存器/调用栈现在归各 EkoTask 所有，遍历所有存活任务来标记。
-        gc.setRootTracer([this](GarbageCollector& g) {
-            (void)g;
-            for (auto& kv : globals) gc.markValue(kv.second);
-            for (Value& v : constants) gc.markValue(v);
+        //
+        // ── 本回调依赖的 GC 契约（规格书 §5.3 耦合 1）────────────
+        //
+        // 权威契约写在 core/IGC.hpp 的 IGC::markValue 声明处，**这里不复述**
+        // —— 两份契约各写一遍，迟早有一份先过期，然后 VM 按着过期那份写、
+        // 编译器按着没过期那份判，错误还很难归因。改契约请改 IGC.hpp。
+        //
+        // 本回调**只用**契约里最弱的那一条：
+        //     markValue 把该标的登记下来；传递闭包由 GC 在 collect() 末尾
+        //     统一收敛。何时收敛、怎么收敛，不是 VM 关心的事。
+        //
+        // 明确**不**依赖的：「每调一次 markValue 就立刻把整张图走完」。
+        // 那是改造前的实现巧合，不是 GC 的普遍约定 —— 分代 GC 入队 young
+        // 而不立刻收敛才是常规做法。要是哪天发现这里又必须复刻那条语义，
+        // 说明耦合 1 退回去了。
+        //
+        // ⚠ 现状与契约**不一致**（与 VM.hpp 里那段注释是同一条，别只改一边）：
+        //     core/HeapGC.hpp:324 的 markValue() 里 drainMark() 还在，
+        //     注释自标「按解法 B 保留到语义说明里，**需要删**」——
+        //     即**文档是解法 A、实现还是解法 B**。HeapGC.hpp 归 GC 那条线
+        //     所有，本任务没动它。B 比契约**更强**（多排空一次，不会漏标），
+        //     所以不违反契约。实测删掉它切到 A：93 例 92 例逐字节相同、
+        //     1 例并发顺序抖动、0 例分歧（build/gcmark/compare.py）。
+        //
+        // 参数类型用 IGC&（接口）而非具体类别名，这是耦合 1 的最后一环：
+        // 回调只依赖接口，换任何 GC 实现都不用动这个函数体。
+        gc.setRootTracer([this](IGC& g) {
+            for (auto& kv : globals) g.markValue(kv.second);
+            for (Value& v : constants) g.markValue(v);
             // 本线程正在跑的任务：寄存器堆 + 局部栈
-            if (cur) markTaskValues(*cur);
+            if (cur) markTaskValues(*cur, g);
             // 其余存活任务：调度器持有全部任务的指针
             if (sched) {
                 for (eko::EkoTask* t : sched->liveTasks()) {
-                    if (t != cur) markTaskValues(*t);
+                    if (t != cur) markTaskValues(*t, g);
                 }
             }
         });
     }
 
     // 标记一个任务的寄存器堆 + 调用栈中的对象引用
-    void markTaskValues(eko::EkoTask& t) {
-        for (Value& v : t.reg_window) gc.markValue(v);
-        for (Value& v : t.loc_stack) gc.markValue(v);
+    //
+    // GC 引用由调用方传入（而不是在函数体里用成员 gc）—— 与上面的 tracer
+    // 保持同一个写法，回调体因此只依赖 IGC 接口，换实现不用动这里。
+    //
+    // 两条约束，缺一不可（§5.3，与 VM.hpp 里的那两条是同一条）：
+    //   1. 只调 markValue，不调 drainMark/collect，也不读任何对象的 marked
+    //      标记位 —— 标记位是 GC 的私有状态，VM 读它就等于又 coupling 了一次。
+    //   2. **不许在这里分配 GC 内存。** 若这个循环里触发了一次 collect()，
+    //      HeapGC::markAll() 开头的 mark_stack_.clear()（HeapGC.hpp:528）
+    //      会把已经入队、尚未展开的标记**静默丢弃** ——
+    //      漏标的对象会在 sweep 里被回收，表现为 use-after-free。
+    //      当前实现不会触发：遍历的都是已有容器的元素，不走分配路径。
+    //
+    // 「markValue 只能在标记阶段内调用」这条不变式，在本文件里靠结构保证：
+    //     全部 4 个 markValue 调用点 = tracer 回调内 2 处 + 本函数内 2 处，
+    //     而本函数**只**被上面那个 tracer 回调调用，没有别的入口。
+    // 实测：interpreter/vm 下 markValue 的调用点 grep 就是这 4 处，没有第 5 处。
+    //
+    // 注意：这两条约束在 VM.hpp 的同名回调里必须**一字不差**地成立。
+    //      两个 VM 历史上已经分叉过一次（技术债 #2，见规格书 §9），
+    //      改一边不改另一边会再分叉一次。
+    void markTaskValues(eko::EkoTask& t, IGC& g) {
+        for (Value& v : t.reg_window) g.markValue(v);
+        for (Value& v : t.loc_stack)  g.markValue(v);
     }
 
     ~VMOptimized() {
@@ -2855,8 +2903,11 @@ public:
     const std::string& getErrorMessage() const { return error_message; }
     void setMaxHeap(size_t maxBytes) { gc.setMaxHeap(maxBytes); }
 
-    GarbageCollector& getGC() { return gc; }
-    const GarbageCollector& getGC() const { return gc; }
+    // 返回 HeapGC& 而非 IGC&：Interpreter.hpp:807 有
+    //     GarbageCollector* g = &vmPtr->getGC();
+    // 收窄成 IGC& 需要那边一起改（那边不归本任务）。理由见 VM.hpp 同名函数。
+    HeapGC& getGC() { return gc; }
+    const HeapGC& getGC() const { return gc; }
 };
 
 // 从已 PUSH 好实参的调用栈上建帧并跳进函数体，返回新的 ip。

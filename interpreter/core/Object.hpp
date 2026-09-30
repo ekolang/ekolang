@@ -37,9 +37,20 @@ enum class ObjectType : uint8_t {
 // 「同时 include 两个头的那个 TU」里才炸，往往不是正在改的那个人跑到的。
 inline bool isHiddenKey(const char* k) { return k && k[0] == '_' && k[1] == '_'; }
 
-// 8.3 VM 对象接入 GC：工厂函数在传入 gc 时改用 gc->allocateRaw 并把对象挂入 GC 链。
-// 仅前向声明：方法体（调用 gc.mark/allocateRaw）在 Object.cpp 中定义，避免与 GC.hpp 循环包含。
-class GarbageCollector;
+// GC 接入点：**只**声明 IGC 前向，不 include 任何 GC 头，也不含任何 GC 实现。
+//
+// 为什么是接口 IGC 而不是 GC 的具体实现类（2026-09-30 改，GC 库化 M1）：
+//   原来这里前向声明的是 GC 的**具体类名**，于是「换 GC 实现」必须改本文件 ——
+//   而 Object.hpp 是最底层、被 include 最多、改一处炸一片的头。
+//   GC 要降级成可替换的库，本文件对 GC 的依赖就必须只剩接口。
+//   IGC 定义在 core/IGC.hpp（属于并行的实现线），这里只前向声明以避免循环包含。
+//
+// 三个带 gc 参数的 create 重载**只在这里声明**，实现在 core/ObjectFactory.hpp。
+// 分家的理由：Object.hpp 是纯值/对象定义，不该知道 GC 的存在；
+// ObjectFactory.hpp 是「对象创建」这一层的关注点，依赖 IGC 是合理的。
+// 旧注释说定义在 core/Object.cpp —— 那个文件**不存在**（定义当时在 vm/GC.hpp 尾部），
+// 2026-09-30 核实。
+class IGC;
 
 struct Object {
     ObjectType type;
@@ -76,9 +87,11 @@ struct StringObject : Object {
         return create(str, static_cast<uint32_t>(std::strlen(str)));
     }
 
-    // 8.3：走 GC 分配，对象被 GC 追踪与回收。定义见 core/Object.cpp（需完整 GarbageCollector 类型）。
-    static StringObject* create(const char* str, uint32_t len, GarbageCollector* gc);
-    static StringObject* create(const char* str, GarbageCollector* gc);
+    // 走 GC 分配：内存从 gc 拿，对象在返回前**已经挂进 GC 链表**。
+    // 实现在 core/ObjectFactory.hpp（含 IGC 完整定义）。
+    // 拿 IGC* 而不是 GC 具体类型 —— 见本文件顶部 IGC 前向声明处的说明。
+    static StringObject* create(const char* str, uint32_t len, IGC* gc);
+    static StringObject* create(const char* str, IGC* gc);
 
     const char* c_str() const { return chars; }
     std::string str() const { return std::string(chars, length); }
@@ -141,8 +154,8 @@ struct ArrayObject : Object {
         return obj;
     }
 
-    // 8.3：走 GC 分配（定义见 GC.hpp）。
-    static ArrayObject* create(uint32_t cap, GarbageCollector* gc);
+    // 走 GC 分配（实现在 core/ObjectFactory.hpp）。返回前已挂进 GC 链表。
+    static ArrayObject* create(uint32_t cap, IGC* gc);
 
     Value get(uint32_t index) const {
         if (index < length) return elements[index];
@@ -198,8 +211,8 @@ struct MapObject : Object {
         return obj;
     }
 
-    // 8.3：走 GC 分配（定义见 GC.hpp）。
-    static MapObject* create(uint32_t bucket_cap, GarbageCollector* gc);
+    // 走 GC 分配（实现在 core/ObjectFactory.hpp）。返回前已挂进 GC 链表。
+    static MapObject* create(uint32_t bucket_cap, IGC* gc);
 
     Value get(const char* key) const {
         uint32_t hash = 0;
