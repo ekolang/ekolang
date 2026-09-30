@@ -1,4 +1,4 @@
-#ifndef VM_OPTIMIZED_HPP
+﻿#ifndef VM_OPTIMIZED_HPP
 #define VM_OPTIMIZED_HPP
 
 #include "VMBase.hpp"
@@ -7,6 +7,11 @@
 #include "../core/Object.hpp"
 #include "GC.hpp"
 #include "../cache/InlineCache.hpp"
+// 运行时支撑：协程调度 + 可挂起 I/O + fd 注册表
+#include "../runtime/Hook.hpp"
+#include "../runtime/Scheduler.hpp"
+#include "../runtime/Syscall.hpp"
+#include "../runtime/Task.hpp"
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -18,34 +23,62 @@
 #include <mutex>
 #include <atomic>
 
+// ════════════════════════════════════════════════════════════════════════
+// 执行状态重定向到「当前协程」
+//
+// 解释循环里有 2000+ 处 `registers[i]` / `ip` / `frames` / `call_stack`
+// 访问。逐处改成 cur->xxx 既机械又易错，因此用一组宏把这些名字整体重定向
+// 到当前协程 EkoTask* cur 的等价成员：
+//
+//     registers[i]  ->  cur->regBase()[i]   寄存器堆 + 当前帧窗口基址
+//     ip            ->  cur->ip            每个协程有自己的 pc
+//     frames        ->  cur->frames        每个协程有自己的调用栈
+//     call_stack    ->  cur->stack         每个协程自己的局部栈
+//     running       ->  cur->is_running
+//
+// 这样同一个 computed-goto 解释循环就能驱动任意数量的协程：
+// 切换 cur 即切换执行上下文，所有 opcode 的语义保持不变。
+//
+// 宏必须定义在类体之前，因为类内的成员函数（readByte 等）也要用到 ip。
+// ════════════════════════════════════════════════════════════════════════
+#define registers   (cur->regBase())
+#define ip          (cur->pc)
+#define frames      (cur->call_frames)
+#define call_stack  (cur->loc_stack)
+#define running     (cur->is_running)
+#define panic_value (cur->panic_value)
+// 注：defer 状态**已经**按协程隔离了 —— 它在 EkoTask::defer_pending 上，
+//     不在这里。原因见类体里那段注释。
+
 class VMOptimized : public VMBase {
 public:
-    struct CallFrame {
-        uint8_t* return_ip;
-        size_t frame_pointer;
-        uint8_t dst_reg;
-        uint8_t nlocals;
-        struct ClosureObject* closure;
-        std::vector<Value> savedRegs;
-        std::vector<uint8_t> deferred_fns;
-    };
-
-    struct DeferState {
-        Value ret;
-        uint8_t* return_ip;
-        size_t call_stack_fp;
-        uint8_t dst_reg;
-        std::vector<Value> savedRegs;
-        std::vector<uint8_t> remaining;
-    };
+    // 帧结构直接复用 runtime/EkoFrame：它用 reg_base 做寄存器开窗，
+    // 取代了旧版 std::vector<Value> savedRegs 的全窗口快照。
+    using CallFrame = eko::EkoFrame;
 
     static constexpr int MAX_REGISTERS = 256;
-    static constexpr int MAX_FRAMES = 64;
+    // 兜底上限，防止真正的无限递归把内存吃光。
+    // 旧值是 64（正常程序都嫌小），这里放宽到 10000 层；
+    // 实际限制来自 EkoTask::regs 的内存占用（每帧 256 个 Value）。
+    static constexpr int MAX_FRAMES = 10000;
     static constexpr int MAX_CACHE_SIZE = 1024;
 
 private:
-    Value registers[MAX_REGISTERS];
-    uint8_t* ip;
+    // ── 执行状态重定向到「当前协程」 ──
+    // 下面的宏让整个解释循环里所有 registers[i] / ip / frames / call_stack
+    // 自动指向 cur 指向的 EkoTask。这是让一个解释循环驱动多个协程的关键：
+    // 不用逐行改写 2000+ 处寄存器访问，只需在切换协程时改 cur。
+    //
+    // 必须是 thread_local：调度器的工作线程池里多个线程会并发进入同一个
+    // VMOptimized 实例（共享字节码/常量/全局表），各自跑不同的 EkoTask。
+    // 若 cur 是普通成员，线程 A 刚设好 cur=A，线程 B 就改成 cur=B，
+    // 于是 A 接下来的寄存器访问全部落到 B 的寄存器堆上 —— 直接踩内存。
+    // （这个 bug 表现为 test_goroutine 输出正确后进程以 0xC0000005 崩溃。）
+    static inline thread_local eko::EkoTask* cur = nullptr;
+
+    // 根任务：程序入口（非 go 出来的那个），生命周期与 VM 相同
+    eko::EkoTask root_task;
+
     uint8_t* bytecode;
     size_t bytecode_size;
 
@@ -53,8 +86,11 @@ private:
     std::unordered_map<std::string, Value> globals;
 
     std::vector<VMBase::FunctionEntry> function_table;
-    std::vector<Value> call_stack;
-    std::vector<CallFrame> frames;
+
+    // ── 执行状态全部托管给 cur（当前协程）──
+    // 宏重定向见文件末尾 EKO_RUNTIME_REDIRECT 区块。
+    // 共享部分（只读）留在 VM 上；可变部分（寄存器/栈/帧/pc）在每个协程里。
+    eko::Scheduler* sched = nullptr;
 
     GarbageCollector gc;
 
@@ -66,21 +102,21 @@ private:
     // 9.1 对象字段访问内联缓存（GET_FIELD/SET_FIELD 共用）
     PropertyCache field_cache;
 
-    bool running;
     std::string error_message;
 
-    // Go 风格特性状态
-    Value panic_value;
-    struct DeferEntry {
-        uint8_t fnIdx;
-        uint8_t* ret_ip;
-    };
-    std::vector<DeferEntry> defer_stack;
-    std::unique_ptr<DeferState> defer_state;
-
-    // goroutine 支持
-    static std::mutex globals_mutex;
-    static std::atomic<int> active_goroutines;
+    // defer 的执行状态不在这里，而在 eko::EkoTask::defer_pending（见 Task.hpp）。
+    //
+    // 这一版之前这里有一个 VM 级的 std::unique_ptr<DeferState> defer_state，
+    // 外加一个 VM 级的 vector<DeferEntry> defer_stack；两者都从未真正接上：
+    //   - op_defer_push 写的是 frames.back().deferred_fns，而 op_return 读的是
+    //     defer_state->remaining，两者是**两个互不相干的容器**，
+    //     所以 `defer cleanup()` 一行日志都不打。
+    //   - defer_state 是整个 VM 共享的单个值，而 registers / ip / frames /
+    //     call_stack 早已按协程隔离。即使把上面那根线接上，两个协程各自 defer
+    //     也会互相覆盖对方，表现为「A 的 defer 在 B 的函数返回时被执行」，
+    //     且只在并发时偶发 —— 比「defer 不执行」更难查。
+    // 所以 defer 状态整个搬进 EkoTask：每协程一份挂起返回的栈。
+    // 顶层（函数外）的 defer 由编译器直接报错，见 Compiler::parseDefer。
 
     uint8_t readByte() { return *ip++; }
 
@@ -88,6 +124,62 @@ private:
         uint16_t val = *ip++;
         val |= (*ip++) << 8;
         return val;
+    }
+
+    // ---- 局部槽读写（唯一入口） ----
+    //
+    // 未装箱的槽直接读写 call_stack[frame_pointer + slot]；被闭包捕获过的槽
+    // 读写共享单元。所有 OP_LOAD_LOCAL / OP_STORE_LOCAL 都必须走这里 ——
+    // 只要有一处绕过，「装箱前写进去的值」和「闭包读到的值」就会分裂成两份，
+    // 症状是闭包明明捕获到了变量却读到 nil。
+    Value loadLocal(uint8_t slot) {
+        CallFrame& f = frames.back();
+        if (!f.cells.empty() && slot < f.cells.size() && f.cells[slot]) {
+            return f.cells[slot]->value;
+        }
+        return call_stack[f.frame_pointer + slot];
+    }
+
+    void storeLocal(uint8_t slot, const Value& v) {
+        CallFrame& f = frames.back();
+        if (!f.cells.empty() && slot < f.cells.size() && f.cells[slot]) {
+            f.cells[slot]->value = v;
+            return;
+        }
+        call_stack[f.frame_pointer + slot] = v;
+    }
+
+    // 取出 slot 号对应的共享单元，**没有就当场装箱**。
+    //
+    // 「当场」是语义要求，不是省事：捕获发生的这一刻，单元里的初值必须取自
+    // call_stack 里那个槽当时的值，之后该槽的读写就都改道走单元（loadLocal /
+    // storeLocal 认 cells[slot] 非空）。所以装箱必须发生在 OP_CLOSURE 里，
+    // 而不是提前把所有可能捕获的槽都装箱好。
+    //
+    // 表按需扩容到 slot+1，没用过闭包的函数 cells 始终是空 vector，
+    // 不会为每个调用帧多一次堆分配。
+    Upvalue* cellForSlot(uint8_t slot) {
+        CallFrame& f = frames.back();
+        if (f.cells.size() <= static_cast<size_t>(slot)) {
+            f.cells.resize(static_cast<size_t>(slot) + 1, nullptr);
+        }
+        if (!f.cells[slot]) {
+            // 初值来自栈槽。此刻 call_stack 里的值一定是权威的：装箱之前的
+            // 任何写入都只落在栈上。
+            const size_t idx = f.frame_pointer + static_cast<size_t>(slot);
+            const Value init = (idx < call_stack.size()) ? call_stack[idx]
+                                                         : Value::fromNil();
+            f.cells[slot] = new Upvalue(init);
+        }
+        return f.cells[slot];
+    }
+
+    // 所有 VMOptimized 实例共享一把输出锁。
+    // print 不是热路径，串行化整行的开销可以忽略；换来的是多协程并发
+    // 输出时不会串行交错。
+    static std::mutex& printMutex() {
+        static std::mutex m;
+        return m;
     }
 
     void printValue(const Value& val) {
@@ -113,7 +205,7 @@ private:
                 } else if (obj->type == ObjectType::ARRAY) {
                     ArrayObject* arr = static_cast<ArrayObject*>(obj);
                     std::cout << "[";
-                    for (uint32_t i = 0; i < arr->capacity; ++i) {
+                    for (uint32_t i = 0; i < arr->length; ++i) {
                         if (i > 0) std::cout << ", ";
                         printValue(arr->get(i));
                     }
@@ -140,6 +232,17 @@ private:
         }
     }
 
+    // 该值是不是字符串。`+` 的字符串重载判据用它（见 op_add_int）。
+    //
+    // 单独抽出来是因为 ObjectType 在字符串之外还有很多种，而 `+` 只关心
+    // 「是不是 STRING」：写成 `v.isObject() && type==STRING` 的话，
+    // 数组/字典在别的分支里就会被误判。
+    static bool isStringValue(const Value& v) {
+        if (!v.isObject()) return false;
+        Object* o = static_cast<Object*>(v.getObject());
+        return o && o->type == ObjectType::STRING;
+    }
+
     std::string valueToString(const Value& val) {
         if (val.isNil()) {
             return "nil";
@@ -160,6 +263,34 @@ private:
             if (obj && obj->type == ObjectType::STRING) {
                 return std::string(static_cast<StringObject*>(obj)->c_str());
             }
+            // 容器也要能字符串化：string(x) 与 print(x) 走的是两个不同的
+            // 格式化函数，这里原先漏了 ARRAY/MAP，导致 string([1,2]) 得到
+            // "<object>" 而 print([1,2]) 得到 "[1, 2]"——同一个值两种说法。
+            // 格式与 printValue 保持一致。
+            if (obj && obj->type == ObjectType::ARRAY) {
+                const ArrayObject* arr = static_cast<const ArrayObject*>(obj);
+                std::string s = "[";
+                for (uint32_t i = 0; i < arr->length; ++i) {
+                    if (i > 0) s += ", ";
+                    s += valueToString(arr->get(i));
+                }
+                return s + "]";
+            }
+            if (obj && obj->type == ObjectType::MAP) {
+                const MapObject* m = static_cast<const MapObject*>(obj);
+                std::string s = "{";
+                bool first = true;
+                for (uint32_t b = 0; b < m->bucket_count; ++b) {
+                    for (auto* e = m->buckets[b]; e; e = e->next) {
+                        if (!first) s += ", ";
+                        s += e->key;
+                        s += ": ";
+                        s += valueToString(e->value);
+                        first = false;
+                    }
+                }
+                return s + "}";
+            }
             return "<object>";
         }
         return "";
@@ -171,25 +302,190 @@ private:
         return 0.0;
     }
 
+    // ── 统一数值转换助手（修复数值指令类型分派不一致的核心）────────────
+    // Value 的 union 不可跨类型读取：getInt() 读一个 FLOAT 会拿到双精度
+    // 位模式、getFloat() 读一个 INT 会拿到无意义的尾数。因此所有数值
+    // opcode 必须经由这两个助手按 type 分派，不能直接调 getInt/getFloat。
+    static inline int64_t toInt(const Value& v) {
+        if (v.isInt()) return v.getInt();
+        if (v.isFloat()) return static_cast<int64_t>(v.getFloat());
+        return 0;
+    }
+
+    static inline bool isNumeric(const Value& v) {
+        return v.isInt() || v.isFloat();
+    }
+
+    // string(x) 里的 x 是 STRING 时的取文本；非 STRING 返回空串。
+    static inline const StringObject* asString(const Value& v) {
+        if (!v.isObject()) return nullptr;
+        Object* obj = static_cast<Object*>(v.getObject());
+        if (!obj || obj->type != ObjectType::STRING) return nullptr;
+        return static_cast<const StringObject*>(obj);
+    }
+
+    // int(x) / float64(x) 的显式类型转换。
+    //
+    // 与 toInt/toFloat 的区别：这两个接受**任意**类型，STRING 走字符串解析，
+    // 所以 int("7") 得 7 而不是 0。编译器对 int() 一律发射 OP_FLOAT_TO_INT、
+    // 对 float64() 一律发射 OP_INT_TO_FLOAT（见 Compiler.hpp 的 parseBuiltinCall），
+    // 它拿不到实参的静态类型，因此按 type 分派只能放在这里做。
+    //
+    // 解析失败返回 0，与 OP_STRING_TO_INT / OP_STRING_TO_FLOAT 的容错口径一致
+    // （语言没有 error 通道，转换失败不抛异常）。
+    static inline int64_t toIntConvert(const Value& v) {
+        if (const StringObject* s = asString(v)) {
+            try { return std::stoll(s->str()); } catch (...) { return 0; }
+        }
+        return toInt(v);
+    }
+
+    static inline double toFloatConvert(const Value& v) {
+        if (const StringObject* s = asString(v)) {
+            try { return std::stod(s->str()); } catch (...) { return 0.0; }
+        }
+        return toFloat(v);
+    }
+
+    // ── libm 数学内建：名字 → C 函数 ─────────────────────────────────────
+    // OP_NATIVE1 / OP_NATIVE2 里的名字来自常量池，opcode 本身不认识任何
+    // 具体函数，靠这两张表分发。表和 core/Builtins.hpp 的 ekoMathArity
+    // 必须一一对应：那边决定 arity 并据此发 1 参还是 2 参的操作码，这边
+    // 少一个名字的话 op_native1 会查不到、退化成 nil，而**不报错** ——
+    // 编译器已经查过 arity 了，它不知道还差一张表。
+    //
+    // 没有收录 abs/min/max/clamp/sign/floor/ceil/trunc/round：那些是
+    // core/Prelude.hpp 注入的 eko 源码函数，返回 int。收进这里会让
+    // isBuiltinName 抢先命中、把 prelude 版本架空，返回类型从 int 悄悄
+    // 变成 float（floor(-1.5) 会给 -1.0 而不是 -2）。
+    //
+    // `ln` 才是自然对数：`log` 是词法器里已有的 IO 关键字，不能占用。
+    using MathFn1 = double (*)(double);
+    using MathFn2 = double (*)(double, double);
+
+    static const std::unordered_map<std::string, MathFn1>& mathFn1Table() {
+        static const std::unordered_map<std::string, MathFn1> t = {
+            {"sqrt",  +[](double x) { return std::sqrt(x);  }},
+            {"exp",   +[](double x) { return std::exp(x);   }},
+            {"ln",    +[](double x) { return std::log(x);   }},
+            {"log2",  +[](double x) { return std::log2(x);  }},
+            {"log10", +[](double x) { return std::log10(x); }},
+            {"sin",   +[](double x) { return std::sin(x);   }},
+            {"cos",   +[](double x) { return std::cos(x);   }},
+            {"tan",   +[](double x) { return std::tan(x);   }},
+            {"asin",  +[](double x) { return std::asin(x);  }},
+            {"acos",  +[](double x) { return std::acos(x);  }},
+            {"atan",  +[](double x) { return std::atan(x);  }},
+            {"sinh",  +[](double x) { return std::sinh(x);  }},
+            {"cosh",  +[](double x) { return std::cosh(x);  }},
+            {"tanh",  +[](double x) { return std::tanh(x);  }},
+            {"cbrt",  +[](double x) { return std::cbrt(x);  }},
+        };
+        return t;
+    }
+
+    static const std::unordered_map<std::string, MathFn2>& mathFn2Table() {
+        static const std::unordered_map<std::string, MathFn2> t = {
+            {"pow",   +[](double a, double b) { return std::pow(a, b);   }},
+            {"atan2", +[](double a, double b) { return std::atan2(a, b); }},
+            {"hypot", +[](double a, double b) { return std::hypot(a, b); }},
+            // fmod 是真正的浮点取余（fmod(7.5,2)=1.5），和运算符 % 是两个
+            // 东西：% 恒为整数（7.5 % 2 == 1）。别拿 % 顶替。
+            // 除零返回 0，对齐 op_div_int / op_mod_int 的保护口径。
+            {"fmod",  +[](double a, double b) {
+                 return b != 0.0 ? std::fmod(a, b) : 0.0;
+             }},
+        };
+        return t;
+    }
+
+    // 从常量池取 OP_NATIVE* 的函数名。名字是 intern 过的字符串常量。
+    // 显式收 vector 而不是直接摸成员 constants：这里要能当 static 工具用，
+    // 而 constants 是实例成员。
+    static inline std::string nativeName(const std::vector<Value>& constants, uint8_t idx) {
+        if (idx >= constants.size()) return std::string();
+        const Value& c = constants[idx];
+        if (c.isObject()) {
+            if (const StringObject* s = static_cast<const StringObject*>(c.getObject()))
+                return s->str();
+        }
+        return std::string();
+    }
+
+    // 相等判定：两边都是数值时走数值比较（允许 INT/FLOAT 混比），
+    // 其余类型沿用 Value::operator== 的结构化比较。
+    // 修复前直接用 operator==，它先比 type，导致 153.0 == 153 恒为 false，
+    // 与走 toFloat 的 < > <= >= 语义不一致。
+    // == / != 的语义。数值走浮点混比；字符串按**内容**比。
+    //
+    // 为什么字符串要单独处理：Value::operator== 对 OBJECT 只比指针
+    // （Value.hpp: `case ValueType::OBJECT: return as_object == other.as_object;`），
+    // 于是内容相同但来源不同的字符串会被判为不等。字面量因为常量池去重
+    // 总是同一个对象，所以 `"a" == "a"` 碰巧成立；但运行期产生的字符串
+    // （recv() 的返回值、字符串拼接的结果）是新对象，于是
+    // `recv(conn) != ""` 在读到 EOF 时恒为 true，循环永远停不下来。
+    //
+    // 修在这里而不是 Value::operator==，是为了只影响 == / != 这两个 opcode
+    // —— 内联缓存等处仍依赖 operator== 的指针语义，不受牵连。
+    static inline bool valuesEqual(const Value& x, const Value& y) {
+        if (isNumeric(x) && isNumeric(y)) {
+            return toFloat(x) == toFloat(y);
+        }
+        if (x.type == ValueType::OBJECT && y.type == ValueType::OBJECT) {
+            const Object* sx = static_cast<const Object*>(x.getObject());
+            const Object* sy = static_cast<const Object*>(y.getObject());
+            if (sx && sy && sx->type == ObjectType::STRING &&
+                sy->type == ObjectType::STRING) {
+                return static_cast<const StringObject*>(sx)->str() ==
+                       static_cast<const StringObject*>(sy)->str();
+            }
+        }
+        return x == y;
+    }
+
+    // ────────────────────────────────────────────────────────────────────
+    // 执行状态重定向
+    //
+    // 解释循环里有 2000+ 处 `registers[i]` / `ip` / `frames` / `call_stack`
+    // 访问。逐处改成 cur->xxx 既是机械劳动又极易出错，因此用一组宏把
+    // 这些名字整体重定向到「当前协程」的等价成员：
+    //
+    //     registers[i]  ->  cur->regBase()[i]   // 寄存器堆 + 当前帧窗口基址
+    //     ip            ->  cur->ip            // 每个协程有自己的 pc
+    //     frames        ->  cur->frames        // 每个协程有自己的调用栈
+    //     call_stack    ->  cur->stack         // 每个协程自己的局部栈
+    //     running       ->  cur->is_running
+    //
+    // 这样同一个 computed-goto 解释循环就能驱动任意数量的协程：
+    // 切换 cur 即切换执行上下文，opcode 语义完全不变。
+    // ────────────────────────────────────────────────────────────────────
 public:
     VMOptimized()
-        : ip(nullptr)
-        , bytecode(nullptr)
-        , bytecode_size(0)
-        , running(false) {
-        for (int i = 0; i < MAX_REGISTERS; ++i) {
-            registers[i] = Value::fromNil();
-        }
-        // 8.1 寄存器 + 全局/调用栈/常量 注册为 GC 根
-        gc.addRootRange(registers, MAX_REGISTERS);
+        : bytecode(nullptr)
+        , bytecode_size(0) {
+        root_task.name = "main";
+        cur = &root_task;
+        // 8.1 寄存器 + 全局/常量 注册为 GC 根。
+        // 寄存器/调用栈现在归各 EkoTask 所有，遍历所有存活任务来标记。
         gc.setRootTracer([this](GarbageCollector& g) {
             (void)g;
             for (auto& kv : globals) gc.markValue(kv.second);
-            for (Value& v : call_stack) gc.markValue(v);
             for (Value& v : constants) gc.markValue(v);
-            for (auto& f : frames)
-                for (Value& v : f.savedRegs) gc.markValue(v);
+            // 本线程正在跑的任务：寄存器堆 + 局部栈
+            if (cur) markTaskValues(*cur);
+            // 其余存活任务：调度器持有全部任务的指针
+            if (sched) {
+                for (eko::EkoTask* t : sched->liveTasks()) {
+                    if (t != cur) markTaskValues(*t);
+                }
+            }
         });
+    }
+
+    // 标记一个任务的寄存器堆 + 调用栈中的对象引用
+    void markTaskValues(eko::EkoTask& t) {
+        for (Value& v : t.reg_window) gc.markValue(v);
+        for (Value& v : t.loc_stack) gc.markValue(v);
     }
 
     ~VMOptimized() {
@@ -252,11 +548,26 @@ public:
     }
 
     int run() override {
+        // 初始化根任务（程序入口），随后解释主流程。
+        // 协程共享本 VM 的字节码/常量/函数表/全局表，只隔离执行状态。
+        cur = &root_task;
+        cur->pc = bytecode;
+        cur->is_running = true;
+        cur->state = eko::TaskState::RUNNABLE;
+        error_message.clear();
+        return runTask(*cur);
+    }
+
+    // 真正跑一个任务的解释循环。
+    //
+    // 关键约定：本函数随时可能因为「协程挂起」而 return，返回后这个任务的
+    // 所有权交给 Scheduler（状态 = BLOCKED）。被唤醒时 Scheduler 会带着
+    // 完好的 cur->ip / 寄存器 / 栈再次调用本函数，从上次让出的位置续跑。
+    // 这就是 Go 里「goroutine 栈可保存可恢复」的等价机制。
+    int runTask(eko::EkoTask& task) {
+        cur = &task;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
-        running = true;
-        error_message.clear();
-
         try {
 #define DISPATCH() do { \
     uint8_t op = *ip++; \
@@ -316,6 +627,7 @@ public:
             set(Opcode::OP_SET_ELEM,       &&op_set_elem);
             set(Opcode::OP_LEN,            &&op_len);
             set(Opcode::OP_PRINT,          &&op_print);
+            set(Opcode::OP_PRINT_ARG,      &&op_print_arg);
             set(Opcode::OP_INPUT,          &&op_input);
             set(Opcode::OP_HALT,           &&op_halt);
             set(Opcode::OP_CONCAT,         &&op_concat);
@@ -355,6 +667,21 @@ public:
             set(Opcode::OP_LOAD_UPVALUE,    &&op_load_upvalue);
             set(Opcode::OP_STORE_UPVALUE,   &&op_store_upvalue);
             set(Opcode::OP_CALL_CLOSURE,    &&op_call_closure);
+            // 运行时支撑：可挂起的阻塞 I/O 与协程控制
+            set(Opcode::OP_SOCK_LISTEN,     &&op_sock_listen);
+            set(Opcode::OP_SOCK_DIAL,       &&op_sock_dial);
+            set(Opcode::OP_SOCK_ACCEPT,     &&op_sock_accept);
+            set(Opcode::OP_SOCK_READ,       &&op_sock_read);
+            set(Opcode::OP_SOCK_WRITE,      &&op_sock_write);
+            set(Opcode::OP_SOCK_CLOSE,      &&op_sock_close);
+            set(Opcode::OP_SOCK_PORT,       &&op_sock_port);
+            set(Opcode::OP_TASK_SPAWN,      &&op_task_spawn);
+            set(Opcode::OP_TASK_YIELD,      &&op_task_yield);
+            set(Opcode::OP_TASK_COUNT,      &&op_task_count);
+            set(Opcode::OP_TASK_JOIN,       &&op_task_join);
+            // libm 数学内建（名字在常量池里，opcode 本身不认识具体函数）
+            set(Opcode::OP_NATIVE1,        &&op_native1);
+            set(Opcode::OP_NATIVE2,        &&op_native2);
             table_ready = true;
         }
 
@@ -411,25 +738,42 @@ public:
         uint8_t dst = readByte();
         uint8_t a = readByte();
         uint8_t b = readByte();
-        if (registers[a].isObject() && registers[b].isObject()) {
-            Object* oa = static_cast<Object*>(registers[a].getObject());
-            Object* ob = static_cast<Object*>(registers[b].getObject());
-            if (oa->type == ObjectType::STRING || ob->type == ObjectType::STRING) {
-                std::string sa = (oa->type == ObjectType::STRING)
-                    ? static_cast<StringObject*>(oa)->c_str() : "?";
-                std::string sb = (ob->type == ObjectType::STRING)
-                    ? static_cast<StringObject*>(ob)->c_str() : "?";
-                StringObject* result = StringObject::create((sa + sb).c_str());
-                registers[dst] = Value::fromObject(result);
-                DISPATCH();
-            }
+        // 任一操作数是字符串就走拼接。判据必须是「任一」，不能要求「两者
+        // 都是 object」——
+        //
+        //   原来的写法：if (a.isObject() && b.isObject()) { ... }
+        //   `"str" + 1` 的右边是 INT 不是 object，整条拼接路径都进不去，
+        //   直接掉到下面那个 `a.getInt() + b.getInt()`，从 StringObject 的
+        //   指针里当整数读 —— 实测 `print("a=1" + 1)` 打出 `1450808379729`
+        //   这种地址样的大整数，而 `"str" + "str"` 一切正常。症状只出现在
+        //   混合类型上，纯字符串路径能跑通，所以很难联想到判据写错了。
+        //
+        // 原来那个分支里还有第二个问题：非字符串的一侧被硬编码成字面量
+        // `"?"`，于是 `"x" + [1,2]` 得到的是 `x?` 而不是 `x[1, 2]`。
+        // 改用 valueToString 统一字符串化，顺带跟 print/string() 对上，
+        // 也跟 native 侧 eko_add 的「任一为字符串就 eko_to_string 后相加」
+        // 语义一致。
+        if (isStringValue(registers[a]) || isStringValue(registers[b])) {
+            std::string sa = valueToString(registers[a]);
+            std::string sb = valueToString(registers[b]);
+            StringObject* result = StringObject::create((sa + sb).c_str(), &gc);
+            registers[dst] = Value::fromObject(result);
+            DISPATCH();
         }
         if (registers[a].isFloat() || registers[b].isFloat()) {
             registers[dst] = Value::fromFloat(
                 toFloat(registers[a]) + toFloat(registers[b]));
         } else {
+            // 必须走 toInt() 而不是 getInt()。上面刚排除了 FLOAT，剩下这条
+            // 路径上 a/b **仍然可能是 OBJECT / NIL / BOOL** —— Value 是 union，
+            // 拿一个 Object* 的位模式去当 int64 读，读到的是堆地址本身：
+            //     var q = [1, 2]
+            //     print(0 + q)     曾输出 2694666244416（每次跑都不同）
+            //     print([1] + 2)   同理
+            // toInt() 对非数值显式给 0，与 native 侧 eko_add 的行为一致。
+            // op_neg_int 本来就是这么写的，这里是补齐同一类漏网。
             registers[dst] = Value::fromInt(
-                registers[a].getInt() + registers[b].getInt());
+                toInt(registers[a]) + toInt(registers[b]));
         }
         DISPATCH();
     }
@@ -442,8 +786,8 @@ public:
             registers[dst] = Value::fromFloat(
                 toFloat(registers[a]) - toFloat(registers[b]));
         } else {
-            registers[dst] = Value::fromInt(
-                registers[a].getInt() - registers[b].getInt());
+            registers[dst] = Value::fromInt(        // toInt：同 op_add_int 的理由
+                toInt(registers[a]) - toInt(registers[b]));
         }
         DISPATCH();
     }
@@ -456,8 +800,8 @@ public:
             registers[dst] = Value::fromFloat(
                 toFloat(registers[a]) * toFloat(registers[b]));
         } else {
-            registers[dst] = Value::fromInt(
-                registers[a].getInt() * registers[b].getInt());
+            registers[dst] = Value::fromInt(        // toInt：同 op_add_int 的理由
+                toInt(registers[a]) * toInt(registers[b]));
         }
         DISPATCH();
     }
@@ -471,9 +815,12 @@ public:
             registers[dst] = Value::fromFloat(
                 divisor != 0.0 ? toFloat(registers[a]) / divisor : 0.0);
         } else {
-            int64_t divisor = registers[b].getInt();
+            // toInt：同 op_add_int 的理由。这里除数尤其要小心 —— 拿 Object*
+            // 的位模式当除数，除零保护 `divisor != 0` 会被一个随机非零堆地址
+            // 骗过去，于是 `0 / [1]` 变成真正的整数除零（0xC0000094）而不是 0。
+            int64_t divisor = toInt(registers[b]);
             registers[dst] = Value::fromInt(
-                divisor != 0 ? registers[a].getInt() / divisor : 0);
+                divisor != 0 ? toInt(registers[a]) / divisor : 0);
         }
         DISPATCH();
     }
@@ -481,7 +828,14 @@ public:
     op_neg_int: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        registers[dst] = Value::fromInt(-registers[src].getInt());
+        // 类型分派：FLOAT 求负仍是 FLOAT。原为无条件 fromInt(-toInt(...))，
+        // 那会把 -7.0 截成 INT -7（改用本指令发射一元负号后才暴露）。
+        // 补上分派前还曾直接 -getInt()，对 FLOAT 会按整型读位模式。
+        if (registers[src].isFloat()) {
+            registers[dst] = Value::fromFloat(-toFloat(registers[src]));
+        } else {
+            registers[dst] = Value::fromInt(-toInt(registers[src]));
+        }
         DISPATCH();
     }
 
@@ -489,18 +843,20 @@ public:
         uint8_t dst = readByte();
         uint8_t a = readByte();
         uint8_t b = readByte();
-        if (registers[a].isObject() && registers[b].isObject()) {
-            Object* oa = static_cast<Object*>(registers[a].getObject());
-            Object* ob = static_cast<Object*>(registers[b].getObject());
-            if (oa->type == ObjectType::STRING || ob->type == ObjectType::STRING) {
-                std::string sa = (oa->type == ObjectType::STRING)
-                    ? static_cast<StringObject*>(oa)->c_str() : "?";
-                std::string sb = (ob->type == ObjectType::STRING)
-                    ? static_cast<StringObject*>(ob)->c_str() : "?";
-                StringObject* result = StringObject::create((sa + sb).c_str());
-                registers[dst] = Value::fromObject(result);
-                DISPATCH();
-            }
+        // 字符串重载与 op_add_int 保持一致（判据「任一为字符串」+ valueToString）。
+        //
+        // 注意：Compiler 目前**从不发射 OP_ADD_FLOAT** —— `+` 一律发
+        // OP_ADD_INT，int/float 的区分在 op_add_int 里用 isFloat 分支就地
+        // 提升。所以这段在当前版本是死代码。仍然按正确语义写，是因为它
+        // 注册在 dispatch_table 上：一份语义不同的死代码留在分发表里，
+        // 等哪天有人为了性能真的发射它时，会静默给出和 op_add_int 不同的
+        // 结果，而这种分歧只在混类型的 `+` 上出现，测试很难覆盖到。
+        if (isStringValue(registers[a]) || isStringValue(registers[b])) {
+            std::string sa = valueToString(registers[a]);
+            std::string sb = valueToString(registers[b]);
+            StringObject* result = StringObject::create((sa + sb).c_str(), &gc);
+            registers[dst] = Value::fromObject(result);
+            DISPATCH();
         }
         registers[dst] = Value::fromFloat(
             toFloat(registers[a]) + toFloat(registers[b]));
@@ -546,7 +902,9 @@ public:
         uint8_t dst = readByte();
         uint8_t a = readByte();
         uint8_t b = readByte();
-        registers[dst] = Value::fromBool(registers[a] == registers[b]);
+        // 原为 registers[a] == registers[b]，Value::operator== 先比 type，
+        // 使 153.0 == 153 恒 false。改为数值混比。
+        registers[dst] = Value::fromBool(valuesEqual(registers[a], registers[b]));
         DISPATCH();
     }
 
@@ -554,7 +912,7 @@ public:
         uint8_t dst = readByte();
         uint8_t a = readByte();
         uint8_t b = readByte();
-        registers[dst] = Value::fromBool(registers[a] != registers[b]);
+        registers[dst] = Value::fromBool(!valuesEqual(registers[a], registers[b]));
         DISPATCH();
     }
 
@@ -663,16 +1021,19 @@ public:
     op_load_local: {
         // 与参考 VM 保持一致的调用约定：局部变量按绝对槽位
         // call_stack[frame_pointer + slot] 读取（frame_pointer 为 OP_CALL 时固定）。
+        //
+        // 例外是被闭包捕获过的槽：那个值已经装箱进共享单元，读单元而不是读栈槽
+        // —— 否则「装箱前后的值」会分裂成两份。见 loadLocal/storeLocal。
         uint8_t dst = readByte();
         uint8_t slot = readByte();
-        registers[dst] = call_stack[frames.back().frame_pointer + slot];
+        registers[dst] = loadLocal(slot);
         DISPATCH();
     }
 
     op_store_local: {
         uint8_t src = readByte();
         uint8_t slot = readByte();
-        call_stack[frames.back().frame_pointer + slot] = registers[src];
+        storeLocal(slot, registers[src]);
         DISPATCH();
     }
 
@@ -704,16 +1065,21 @@ public:
         }
 
         {
+            // 记录调用者窗口（必须在 enterFrame 切换之前）
+            const size_t caller_reg_base = cur->reg_base;
+            size_t depth = frames.size() + 1;   // 新帧所在深度
+            // 开窗并清零本帧寄存器。旧实现要把 256 个寄存器全量拷进
+            // frame.savedRegs，现在只需在寄存器堆上开一个新窗口：O(1)，
+            // 且调用者的窗口天然不受影响，无需快照/恢复。
+            cur->enterFrame(depth);
+
             CallFrame frame;
             frame.return_ip = ip;
             frame.frame_pointer = call_stack.size() - argc;
             frame.dst_reg = dst;
             frame.nlocals = fn.nlocals;
-
-            // 保存调用者寄存器窗口并清零本帧寄存器（与 VM::OP_CALL 一致），
-            // 否则被调用者会覆盖调用者寄存器，导致跨调用存活的临时值错乱。
-            frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
-            std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
+            frame.reg_base = depth * eko::EkoTask::WINDOW;
+            frame.caller_reg_base = caller_reg_base;
 
             for (uint8_t i = argc; i < fn.nlocals; ++i) {
                 call_stack.push_back(Value::fromNil());
@@ -753,14 +1119,17 @@ public:
         const VMBase::FunctionEntry& fn = function_table[fnIdx];
 
         {
+            const size_t caller_reg_base = cur->reg_base;
+            size_t depth = frames.size() + 1;
+            cur->enterFrame(depth);
+
             CallFrame frame;
             frame.return_ip = ip;
             frame.frame_pointer = call_stack.size() - argc;
             frame.dst_reg = dst;
             frame.nlocals = fn.nlocals;
-
-            frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
-            std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
+            frame.reg_base = depth * eko::EkoTask::WINDOW;
+            frame.caller_reg_base = caller_reg_base;
 
             for (uint8_t i = argc; i < fn.nlocals; ++i) {
                 call_stack.push_back(Value::fromNil());
@@ -782,31 +1151,113 @@ public:
         uint8_t src = readByte();
         Value ret = registers[src];
 
-        if (frames.empty() && defer_state) {
-            while (!defer_state->remaining.empty()) {
-                uint8_t fnIdx = defer_state->remaining.back();
-                defer_state->remaining.pop_back();
-                if (fnIdx < function_table.size()) {
-                    const VMBase::FunctionEntry& fn = function_table[fnIdx];
-                    CallFrame dframe;
-                    dframe.return_ip = nullptr;
-                    dframe.frame_pointer = call_stack.size();
-                    dframe.dst_reg = 0;
-                    dframe.nlocals = fn.nlocals;
-                    dframe.closure = nullptr;
-                    dframe.savedRegs.assign(registers, registers + MAX_REGISTERS);
-                    std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
-                    for (uint8_t i = 0; i < fn.nlocals; ++i) {
-                        call_stack.push_back(Value::fromNil());
-                    }
-                    frames.push_back(dframe);
-                    ip = bytecode + fn.entry;
-                    DISPATCH();
-                }
+        // 本块要区分两种「OP_RETURN」，它们的取指上一模一样，只能靠状态区分：
+        //
+        //   A. 这是某个 **defer 调用自己**的返回 —— 判据是 defer_pending 非空。
+        //      defer_pending 里压着当初被挂起的那次「真返回」，等 defer 链跑完
+        //      再兑现。
+        //   B. 这是**源码里真正的 return**。若本帧注册过 defer，先把这次返回
+        //      挂起来（存进 defer_pending），把帧弹掉退回调用者窗口，再去跑 defer。
+        //
+        // 情形 B 是 defer 从「压了栈但从不执行」变成真能执行的关键：
+        // op_defer_push 把函数索引压进 frames.back().deferred_fns，而此前
+        // 全文件没有任何地方读它 —— 表现为 `defer cleanup()` 一行日志都不打。
+        bool from_defer_call = !cur->defer_pending.empty();
+
+        if (!from_defer_call && !frames.empty() && !frames.back().deferred_fns.empty()) {
+            CallFrame f = frames.back();
+            eko::PendingDeferReturn pd;
+            pd.ret = ret;
+            pd.return_ip = f.return_ip;
+            pd.frame_pointer = f.frame_pointer;
+            pd.dst_reg = f.dst_reg;
+            pd.caller_reg_base = f.caller_reg_base;
+            // 存的是**注册顺序**，后面从末尾取 → 执行顺序是 LIFO（与 Go 一致：
+            // 后注册的先执行）。
+            pd.remaining = std::move(frames.back().deferred_fns);
+            frames.back().deferred_fns.clear();
+            cur->defer_pending.push_back(std::move(pd));
+
+            // 弹掉本帧并退回调用者窗口 —— 这一步与「正常返回」的收尾完全一致，
+            // 所以之后补跑的 defer 是在调用者的上下文里跑的，与 Go 的
+            // 「defer 在函数退出时执行」一致。
+            frames.pop_back();
+            if (f.frame_pointer <= call_stack.size()) {
+                call_stack.resize(f.frame_pointer);
+            } else {
+                call_stack.clear();
             }
-            registers[0] = defer_state->ret;
-            running = false;
-            return 0;
+            cur->leaveFrameBase(f.caller_reg_base);
+            from_defer_call = true;
+        }
+
+        if (from_defer_call) {
+            eko::PendingDeferReturn& pd = cur->defer_pending.back();
+
+            // 补跑该链里剩下的 defer（倒序 = LIFO）。
+            while (!pd.remaining.empty()) {
+                eko::EkoFrame::DeferredCall dc = std::move(pd.remaining.back());
+                pd.remaining.pop_back();
+                if (dc.fn_idx >= function_table.size()) {
+                    std::cerr << "OP_RETURN: defer unknown function #"
+                              << (int)dc.fn_idx << std::endl;
+                    continue;
+                }
+                const VMBase::FunctionEntry& fn = function_table[dc.fn_idx];
+                size_t depth = frames.size() + 1;
+                cur->enterFrame(depth);
+                CallFrame dframe;
+                // return_ip 留 nullptr：defer 自己的返回不该被当成「跳回调用者」，
+                // 它下一次 OP_RETURN 会先命中 from_defer_call 分支。
+                dframe.return_ip = nullptr;
+                dframe.frame_pointer = call_stack.size();
+                dframe.dst_reg = 0;
+                dframe.nlocals = fn.nlocals;
+                dframe.closure = nullptr;
+                dframe.reg_base = depth * eko::EkoTask::WINDOW;
+                dframe.caller_reg_base = pd.caller_reg_base;
+                // 形参槽先填实参（已在 defer 语句处求值并保存），其余补 nil。
+                // 实参个数可能被调用点写多，与 op_call 同样截到 nlocals —— 少了
+                // 就在末尾补 nil，多了直接忽略，不能越界写 call_stack。
+                const size_t na = dc.args.size();
+                for (size_t i = 0; i < fn.nlocals; ++i) {
+                    call_stack.push_back(i < na ? dc.args[i] : Value::fromNil());
+                }
+                frames.push_back(dframe);
+                cur->defer_depth++;
+                ip = bytecode + fn.entry;
+                DISPATCH();
+            }
+
+            // 链跑完 → 兑现当初挂起的那次返回。
+            eko::PendingDeferReturn done = std::move(pd);
+            cur->defer_pending.pop_back();
+            cur->defer_depth--;
+
+            // 弹掉顶部那一帧并退回一层窗口。两种情形下顶部都恰好是需要弹的那一帧：
+            //   情形 A：顶部是刚跑完的 defer 帧，其 frame_pointer / caller_reg_base
+            //            正是建它时写进去的「退回去」信息，天然对称；
+            //   情形 B：defer 帧已被弹过一次（见上），这里退的是那一层。
+            if (!frames.empty()) {
+                CallFrame f = frames.back();
+                frames.pop_back();
+                if (f.frame_pointer <= call_stack.size()) {
+                    call_stack.resize(f.frame_pointer);
+                } else {
+                    call_stack.clear();
+                }
+                cur->leaveFrameBase(f.caller_reg_base);
+            }
+
+            // 原本就是主程序 / 协程根帧的末尾返回 → 本任务结束。
+            if (done.return_ip == nullptr) {
+                registers[0] = done.ret;
+                running = false;
+                return 0;
+            }
+            registers[done.dst_reg] = done.ret;
+            ip = done.return_ip;
+            DISPATCH();
         }
 
         if (frames.empty()) {
@@ -818,48 +1269,32 @@ public:
         CallFrame frame = frames.back();
         frames.pop_back();
 
-        if (frame.return_ip == nullptr && defer_state) {
-            if (!defer_state->remaining.empty()) {
-                uint8_t fnIdx = defer_state->remaining.back();
-                defer_state->remaining.pop_back();
-                if (fnIdx < function_table.size()) {
-                    const VMBase::FunctionEntry& fn = function_table[fnIdx];
-                    CallFrame dframe;
-                    dframe.return_ip = nullptr;
-                    dframe.frame_pointer = call_stack.size();
-                    dframe.dst_reg = 0;
-                    dframe.nlocals = fn.nlocals;
-                    dframe.closure = nullptr;
-                    dframe.savedRegs.assign(registers, registers + MAX_REGISTERS);
-                    std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
-                    for (uint8_t i = 0; i < fn.nlocals; ++i) {
-                        call_stack.push_back(Value::fromNil());
-                    }
-                    frames.push_back(dframe);
-                    ip = bytecode + fn.entry;
-                    DISPATCH();
-                }
-            }
-
-            if (defer_state->call_stack_fp <= call_stack.size()) {
-                call_stack.resize(defer_state->call_stack_fp);
-            } else {
-                call_stack.clear();
-            }
-            std::copy(defer_state->savedRegs.begin(), defer_state->savedRegs.end(), registers);
-            registers[defer_state->dst_reg] = defer_state->ret;
-            ip = defer_state->return_ip;
-            defer_state.reset();
-            DISPATCH();
-        }
-
         if (frame.frame_pointer <= call_stack.size()) {
             call_stack.resize(frame.frame_pointer);
         } else {
             call_stack.clear();
         }
 
-        std::copy(frame.savedRegs.begin(), frame.savedRegs.end(), registers);
+        // 协程根帧出栈 => 本任务结束。
+        //
+        // 判据必须是 return_ip == nullptr，而不是「弹栈后 frames 为空」：
+        // 主程序本身没有根帧，它最外层那个函数返回时弹栈同样会让 frames 变空，
+        // 但那是一次完全正常的返回（后面还有主流程要继续执行）。
+        // 只有 go 出来的协程，其 Scheduler::spawn 压入的根帧 return_ip 才为
+        // nullptr；照常跳转会取指空指针，表现为 0xC0000005 崩溃。
+        if (frame.return_ip == nullptr) {
+            registers[0] = ret;
+            running = false;
+            return 0;
+        }
+
+        // 回到调用者的寄存器窗口。调用者的值一直好好地待在寄存器堆里没被动过，
+        // 所以这一步只是 O(1) 的指针切换，而非旧版 256 个值的拷贝+恢复。
+        //
+        // 用调用者自己记录的基址，而不是「reg_base/WINDOW - 1」这种帧深算术：
+        // 主程序没有根帧（首层调用拿窗口 1、回退到 0），而协程有根帧（自身占
+        // 窗口 0、其内首层调用拿窗口 2），两种布局没法用同一个算式表达。
+        cur->leaveFrameBase(frame.caller_reg_base);
         registers[frame.dst_reg] = ret;
         ip = frame.return_ip;
         DISPATCH();
@@ -867,8 +1302,33 @@ public:
 
     op_print: {
         uint8_t src = readByte();
-        printValue(registers[src]);
-        std::cout << std::endl;
+        {
+            // 整行输出必须是原子的。
+            //
+            // printValue 是一连串 `std::cout << ...`，最后再单独
+            // `<< std::endl`。多协程并发时，别的协程会插进这两个操作之间，
+            // 产出 "99" 这种两个数字挤在一行、被挤走的换行变成空行的输出。
+            // （这不是丢数据，但足以让「输出行数」这种断言随机失败。）
+            // print 不是热路径，直接用一把互斥锁把「值 + 换行」整体包住。
+            std::lock_guard<std::mutex> lk(printMutex());
+            printValue(registers[src]);
+            std::cout << std::endl;
+        }
+        DISPATCH();
+    }
+
+    // print 的非末位实参：值 + 一个空格，不换行。
+    //
+    // 与 op_print 一样在锁内输出，保证「值 + 空格」这一段不会与别的协程交错；
+    // 整条 print(a, b, c) 的原子性由编译器保证——它只在这条语句不使用
+    // 协程让出点（print 不涉及任何挂起），故实际不会出现跨实参交错。
+    op_print_arg: {
+        uint8_t src = readByte();
+        {
+            std::lock_guard<std::mutex> lk(printMutex());
+            printValue(registers[src]);
+            std::cout << ' ';
+        }
         DISPATCH();
     }
 
@@ -876,9 +1336,11 @@ public:
         uint8_t dst = readByte();
         uint8_t a = readByte();
         uint8_t b = readByte();
-        int64_t divisor = registers[b].getInt();
+        // 原为 registers[b].getInt()，对 FLOAT 操作数会按位模式重读 union：
+        // `var c = 152; c = c - 0; c % 10` 得 8 而非 2。改走 toInt 按 type 分派。
+        int64_t divisor = toInt(registers[b]);
         registers[dst] = Value::fromInt(
-            divisor != 0 ? registers[a].getInt() % divisor : 0);
+            divisor != 0 ? toInt(registers[a]) % divisor : 0);
         DISPATCH();
     }
 
@@ -931,7 +1393,7 @@ public:
     op_new_array: {
         uint8_t dst = readByte();
         uint8_t capReg = readByte();
-        int64_t cap = registers[capReg].getInt();
+        int64_t cap = toInt(registers[capReg]);
         if (cap < 0) cap = 0;
         ArrayObject* obj = ArrayObject::create(
             static_cast<uint32_t>(cap), &gc);
@@ -947,9 +1409,33 @@ public:
         if (val.isObject()) {
             Object* obj = static_cast<Object*>(val.getObject());
             if (obj->type == ObjectType::ARRAY) {
-                int64_t idx = registers[idxReg].getInt();
+                int64_t idx = toInt(registers[idxReg]);
                 registers[dst] = static_cast<ArrayObject*>(obj)->get(
                     static_cast<uint32_t>(idx));
+                DISPATCH();
+            }
+            if (obj->type == ObjectType::STRING) {
+                // 字符串下标：以前这里直接掉到末尾的 nil，于是 `s[0]` 恒为
+                // nil —— 字符串虽然是语言里最基础的类型，却完全没法按下标取字。
+                //
+                // 语义：下标是**字节**下标（与 len(s) 返回的字节数一致），
+                // 但取到的是从该字节起的**完整 UTF-8 码点**；落在后续字节
+                // （0b10xxxxxx）上则返回 nil。纯 ASCII 下就是逐字符，等同于
+                // 直觉上的「取第 i 个字符」；对中文/emoji 既保证不吐出非法
+                // UTF-8，又不会把一个字符劈成两半。
+                StringObject* str = static_cast<StringObject*>(obj);
+                int64_t idx = toInt(registers[idxReg]);
+                int64_t n = 0;
+                if (idx >= 0 && idx < static_cast<int64_t>(str->length)) {
+                    n = StringObject::seqLenAt(str->chars, str->length,
+                                               static_cast<uint32_t>(idx));
+                }
+                if (n > 0) {
+                    registers[dst] = Value::fromObject(
+                        StringObject::create(str->chars + idx, static_cast<uint32_t>(n), &gc));
+                } else {
+                    registers[dst] = Value::fromNil();
+                }
                 DISPATCH();
             }
         }
@@ -965,10 +1451,28 @@ public:
         if (val.isObject()) {
             Object* obj = static_cast<Object*>(val.getObject());
             if (obj->type == ObjectType::ARRAY) {
-                int64_t idx = registers[idxReg].getInt();
-                static_cast<ArrayObject*>(obj)->set(
-                    static_cast<uint32_t>(idx), registers[valReg]);
+                int64_t idx = toInt(registers[idxReg]);
+                ArrayObject* arr = static_cast<ArrayObject*>(obj);
+                if (idx >= 0) {
+                    uint32_t u = static_cast<uint32_t>(idx);
+                    if (!arr->set(u, registers[valReg])) {
+                        // 下标超出已分配槽位（ArrayObject 预留的 length*2+4
+                        // 余量不够）。换一个新对象并写回 arrReg，编译器随后会
+                        // 用 storeToName 存回变量。走到这里说明下标远超数组
+                        // 规模，别名看不到这次写入 —— 见 ArrayObject::length
+                        // 处关于「为什么不能每次都换对象」的说明。
+                        ArrayObject* grown = ArrayObject::create(u + 1, &gc);
+                        for (uint32_t i = 0; i < arr->length; ++i) {
+                            grown->set(i, arr->get(i));
+                        }
+                        grown->set(u, registers[valReg]);
+                        registers[arrReg] = Value::fromObject(static_cast<void*>(grown));
+                    }
+                }
+                // idx < 0：负下标无处安放，保持原样不动（不做无提示的转换）
             }
+            // 注意：映射的键写入走 OP_SET_FIELD（字符串键），本指令只管
+            // 「数组 + 整数下标」，所以这里没有 MAP 分支。
         }
         DISPATCH();
     }
@@ -980,13 +1484,20 @@ public:
         if (val.isObject()) {
             Object* obj = static_cast<Object*>(val.getObject());
             if (obj->type == ObjectType::ARRAY) {
+                // length 才是逻辑长度；capacity 现在含预分配余量，返回它会让
+                // len() 在 append / 下标写入之后莫名变大
                 registers[dst] = Value::fromInt(
                     static_cast<int64_t>(
-                        static_cast<ArrayObject*>(obj)->capacity));
+                        static_cast<ArrayObject*>(obj)->length));
             } else if (obj->type == ObjectType::STRING) {
                 registers[dst] = Value::fromInt(
                     static_cast<int64_t>(
                         static_cast<StringObject*>(obj)->length));
+            } else if (obj->type == ObjectType::MAP) {
+                // 映射：以前没有这一支，len(m) 一律掉进 else 返回 0
+                registers[dst] = Value::fromInt(
+                    static_cast<int64_t>(
+                        static_cast<MapObject*>(obj)->entry_count));
             } else {
                 registers[dst] = Value::fromInt(0);
             }
@@ -1028,7 +1539,7 @@ public:
         if (val.isObject()) {
             Object* obj = static_cast<Object*>(val.getObject());
             if (obj->type == ObjectType::ARRAY) {
-                int64_t idx = registers[idxReg].getInt();
+                int64_t idx = toInt(registers[idxReg]);
                 registers[dst] = static_cast<ArrayObject*>(obj)->get(
                     static_cast<uint32_t>(idx));
                 DISPATCH();
@@ -1039,20 +1550,31 @@ public:
     }
 
     op_has: {
+        // OP_HAS dst objReg keyReg —— 三个操作数，**无条件全读**。
+        //
+        // 此前的实现有两个致命问题：
+        //   1) 第三个操作数被当成**常量池下标**（constants[keyIdx]），
+        //      而 Compiler 根本没发这个字节 => 读到垃圾下标 =>
+        //      constants[越界].getObject() 拿回垃圾 => key->c_str() 访问冲突 0xC0000005。
+        //   2) 非 map 路径靠 `readByte(); // consume unused keyIdx` 吃掉第三个字节，
+        //      但字节根本不存在 => **吞掉下一条指令的首字节**，指令流从此错位。
+        //
+        // 正确语义以 VM.hpp:963 的影子实现为准：key 是**寄存器**，
+        // 用 valueToString 取出。关键是无条件读满 3 个字节，
+        // 任何分支都不会让 ip 落到错误位置。
         uint8_t dst = readByte();
         uint8_t objReg = readByte();
+        uint8_t keyReg = readByte();
         Value val = registers[objReg];
+        bool found = false;
         if (val.isObject()) {
             Object* obj = static_cast<Object*>(val.getObject());
             if (obj->type == ObjectType::MAP) {
-                uint8_t keyIdx = readByte();
-                StringObject* key = static_cast<StringObject*>(constants[keyIdx].getObject());
-                registers[dst] = Value::fromBool(static_cast<MapObject*>(obj)->has(key->c_str()));
-                DISPATCH();
+                std::string key = valueToString(registers[keyReg]);
+                found = static_cast<MapObject*>(obj)->has(key.c_str());
             }
         }
-        readByte(); // consume unused keyIdx
-        registers[dst] = Value::fromBool(false);
+        registers[dst] = Value::fromBool(found);
         DISPATCH();
     }
 
@@ -1063,12 +1585,16 @@ public:
         Value val = registers[src];
         std::string msg = "panic: " + valueToString(val);
         error_message = msg;
-        // 执行 defer 栈
-        while (!defer_stack.empty()) {
-            auto fn = defer_stack.back();
-            defer_stack.pop_back();
-            // 简化实现：记录 defer 函数名，实际应调用
-        }
+        // ⚠ panic **不执行** defer，这与 Go 不同（Go 的 panic 会沿调用栈展开
+        // 并逐层跑 defer）。原实现在这里遍历一个 defer 栈，但循环体是空的
+        // （注释写着「简化实现：记录 defer 函数名，实际应调用」），所以那次遍历
+        // 唯一的效果就是把栈清空 —— 给人「已经处理过了」的错觉。
+        //
+        // 补齐它需要真正的栈展开：panic 发生在第 k 层时，要把 k..1 层的 defer
+        // 全部按 LIFO 跑完，而不是像正常返回那样只跑第 k 层的。也就是每个
+        // CallFrame 都要有「正在展开」的标记，op_return 要能区分「正常返回」
+        // 和「被 panic 展开」。这是独立的一笔工作量，不在 defer 这次修复里，
+        // 故此处留空并写明差距，而不是放一个假循环。
         running = false;
         return 1;
     }
@@ -1086,11 +1612,36 @@ public:
 
     op_defer_push: {
         uint8_t fnIdx = readByte();
-        if (!frames.empty()) {
-            frames.back().deferred_fns.push_back(fnIdx);
-        } else {
-            defer_stack.push_back({fnIdx, nullptr});
+        uint8_t argc = readByte();
+        if (frames.empty()) {
+            // frames 为空 = 不在任何函数体内，即顶层 defer。
+            //
+            // 原实现在这里把函数索引塞进一个 VM 级 defer_stack，而那个栈除了
+            // 被 op_panic 的空循环清空之外没人读 —— 顶层 defer 等于静默丢弃。
+            // 现在 Compiler::parseDefer 已在编译期拒绝（与 Go 一致：defer 必须
+            // 在函数内），正常不会走到这里；保留这个兜底是因为字节码缓存可能
+            // 来自别的实现，跑到这里应当响亮地失败而不是悄悄不执行。
+            //
+            // 实参仍要从栈上取走，否则会留在 call_stack 里被后面的帧踩到。
+            for (uint8_t i = 0; i < argc && !call_stack.empty(); ++i) {
+                call_stack.pop_back();
+            }
+            std::cerr << "OP_DEFER_PUSH: defer outside of a function body" << std::endl;
+            error_message = "defer 只能出现在函数体内";
+            running = false;
+            return 1;
         }
+        // 实参由编译器在 defer 语句处压栈，这里取走存进记录。
+        // **从末尾往前取**：编译器按源码顺序压栈，栈顶是最后一个实参。
+        eko::EkoFrame::DeferredCall dc;
+        dc.fn_idx = fnIdx;
+        for (uint8_t i = 0; i < argc; ++i) {
+            dc.args.push_back(call_stack.empty() ? Value::fromNil()
+                                                 : call_stack.back());
+            if (!call_stack.empty()) call_stack.pop_back();
+        }
+        std::reverse(dc.args.begin(), dc.args.end());
+        frames.back().deferred_fns.push_back(std::move(dc));
         DISPATCH();
     }
 
@@ -1100,70 +1651,53 @@ public:
     }
 
     op_go: {
+        // 旧实现：深拷贝整份字节码 + 常量池 + 函数表 + 全局表，开一个
+        // std::thread，在那个线程上新建一个 VMOptimized 实例跑。
+        // 三个问题：
+        //   1) 每个协程复制整套程序镜像，内存与时间都是 O(程序大小)；
+        //   2) 全局表是复制的 —— 协程里的写回不到主协程，语义完全错；
+        //   3) 真正的 OS 线程（默认 8MB 栈），几千个协程就崩。
+        //
+        // 现在：只创建一份 EkoTask（几 KB 的执行状态），共享程序镜像与全局表，
+        // 扔进 Scheduler 队列，由工作线程池里的任一线程用同一个解释循环执行。
         uint8_t fnIdx = readByte();
         uint8_t argc = readByte();
-        if (fnIdx < function_table.size()) {
-            const VMBase::FunctionEntry& fn = function_table[fnIdx];
-
-            std::vector<Value> goArgs;
-            for (uint8_t i = 0; i < argc; ++i) {
-                if (!call_stack.empty()) {
-                    goArgs.push_back(call_stack.back());
-                    call_stack.pop_back();
-                } else {
-                    goArgs.push_back(Value::fromNil());
-                }
-            }
-
-            std::vector<uint8_t> codeCopy(bytecode, bytecode + bytecode_size);
-            std::vector<Value> constsCopy = constants;
-            std::vector<VMBase::FunctionEntry> fnsCopy = function_table;
-            auto globsCopy = std::make_shared<std::unordered_map<std::string, Value>>();
-            {
-                std::lock_guard<std::mutex> lock(globals_mutex);
-                *globsCopy = globals;
-            }
-            size_t entry = fn.entry;
-            uint8_t nlocals = fn.nlocals;
-            active_goroutines++;
-
-            std::thread([codeCopy, constsCopy, fnsCopy, globsCopy, goArgs = std::move(goArgs),
-                         entry, nlocals]() mutable {
-                VMOptimized vm;
-                vm.load(codeCopy);
-                vm.setFunctions(fnsCopy);
-                for (auto& v : constsCopy) vm.addConstant(v);
-                for (auto& kv : *globsCopy) vm.setGlobal(kv.first, kv.second);
-
-                size_t argCount = goArgs.size();
-                for (auto& arg : goArgs) {
-                    vm.call_stack.push_back(arg);
-                }
-                for (uint8_t i = static_cast<uint8_t>(argCount); i < nlocals; ++i) {
-                    vm.call_stack.push_back(Value::fromNil());
-                }
-
-                CallFrame frame;
-                frame.frame_pointer = vm.call_stack.size() - argCount;
-                frame.return_ip = nullptr;
-                frame.dst_reg = 0;
-                frame.nlocals = nlocals;
-                frame.closure = nullptr;
-                frame.savedRegs.resize(MAX_REGISTERS, Value::fromNil());
-                vm.frames.push_back(frame);
-
-                vm.setEntryPoint(entry);
-                vm.run();
-                active_goroutines--;
-            }).detach();
+        if (fnIdx >= function_table.size()) {
+            std::cerr << "OP_GO: unknown function #" << (int)fnIdx << std::endl;
+            DISPATCH();
         }
+        if (!sched) {
+            std::cerr << "OP_GO: scheduler not enabled" << std::endl;
+            running = false;
+            return 0;
+        }
+
+        // 实参已由编译器压入 call_stack（OP_PUSH），这里取出来传给新协程。
+        //
+        // 顺序要反过来取：编译器按**源码顺序**压栈（arg1 先压、argN 后压），
+        // 所以栈顶是最后一个实参。直接 back()/pop_back() 依次取出来的顺序是
+        // [argN, ..., arg1] —— 实参整个倒过来了。
+        //
+        // 实测：`func two(a, b) { print("a="+a); print("b="+b) }`，
+        //   two("A","B")     → a=A  b=B   （正常调用走 op_call，取栈时处理了顺序）
+        //   go two("C","D")   → a=D  b=C   （反了）
+        // 单参数看不出来（自己就是自己），所以这个 bug 在 `go` 上特别难发现。
+        std::vector<Value> goArgs;
+        for (uint8_t i = 0; i < argc; ++i) {
+            goArgs.push_back(call_stack.empty() ? Value::fromNil() : call_stack.back());
+            if (!call_stack.empty()) call_stack.pop_back();
+        }
+        std::reverse(goArgs.begin(), goArgs.end());
+
+        auto task = sched->spawn("goroutine", fnIdx, std::move(goArgs), 0);
+        sched->track(task);
         DISPATCH();
     }
 
     op_chan_make: {
         uint8_t dst = readByte();
         uint8_t sizeReg = readByte();
-        int64_t size = registers[sizeReg].getInt();
+        int64_t size = toInt(registers[sizeReg]);
         if (size < 0) size = 0;
         ChannelObject* chan = ChannelObject::create(static_cast<size_t>(size));
         registers[dst] = Value::fromObject(chan);
@@ -1174,40 +1708,77 @@ public:
         uint8_t chanReg = readByte();
         uint8_t valReg = readByte();
         Value chanVal = registers[chanReg];
-        if (chanVal.isObject()) {
-            Object* obj = static_cast<Object*>(chanVal.getObject());
-            if (obj->type == ObjectType::CHANNEL) {
-                ChannelObject* chan = static_cast<ChannelObject*>(obj);
-                chan->send(registers[valReg]);
-            }
+        if (!chanVal.isObject()) { DISPATCH(); }
+        Object* obj = static_cast<Object*>(chanVal.getObject());
+        if (!obj || obj->type != ObjectType::CHANNEL) { DISPATCH(); }
+        ChannelObject* chan = static_cast<ChannelObject*>(obj);
+
+        // 缓冲区有空间就发
+        if (chan->send(registers[valReg])) {
+            // 唤醒挂在这个 channel 上的接收方（如果有）
+            if (sched) wakeChannelWaiter(chan, true);
+            DISPATCH();
         }
-        DISPATCH();
+
+        if (chan->isClosed()) { DISPATCH(); }
+
+        if (!sched) {
+            chan->send(registers[valReg]);
+            DISPATCH();
+        }
+
+        // channel 满了 -> 挂起等可写。等价于 Go 的阻塞发送。
+        cur->wait_chan = chan;
+        cur->wait_chan_recv = false;
+        cur->park();
+        cur->pc -= 3;   // 恢复后重试本指令
+        return 0;
     }
 
     op_chan_recv: {
         uint8_t dst = readByte();
         uint8_t chanReg = readByte();
         Value chanVal = registers[chanReg];
-        if (chanVal.isObject()) {
-            Object* obj = static_cast<Object*>(chanVal.getObject());
-            if (obj->type == ObjectType::CHANNEL) {
-                ChannelObject* chan = static_cast<ChannelObject*>(obj);
-                Value val;
-                // 非阻塞尝试，如果为空则短暂等待
-                for (int retry = 0; retry < 1000000; ++retry) {
-                    if (chan->recv(val)) {
-                        registers[dst] = val;
-                        DISPATCH();
-                    }
-                    if (chan->isClosed()) break;
-                    std::this_thread::yield();
-                }
-                registers[dst] = Value::fromNil();
-                DISPATCH();
-            }
+        if (!chanVal.isObject()) {
+            registers[dst] = Value::fromNil();
+            DISPATCH();
         }
-        registers[dst] = Value::fromNil();
-        DISPATCH();
+        Object* obj = static_cast<Object*>(chanVal.getObject());
+        if (!obj || obj->type != ObjectType::CHANNEL) {
+            registers[dst] = Value::fromNil();
+            DISPATCH();
+        }
+        ChannelObject* chan = static_cast<ChannelObject*>(obj);
+
+        // 旧实现是自旋：最多 yield() 一百万次等 channel 出现数据。
+        // 那是纯烧 CPU，一个接收方能把一个核心占满，而且慢得离谱。
+        // 改成「快速路径 + 挂起」：有数据直接拿，没数据把协程挂起，
+        // 由 send 的一方唤醒 —— 零 CPU 占用，且语义和 Go 的 <-ch 一致。
+        Value val;
+        if (chan->recv(val)) {
+            registers[dst] = val;
+            DISPATCH();
+        }
+        if (chan->isClosed()) {
+            registers[dst] = Value::fromNil();
+            DISPATCH();
+        }
+
+        if (!sched) {
+            // 无调度器时退化为阻塞接收（占用当前线程）
+            if (chan->blockingRecv(val)) {
+                registers[dst] = val;
+            } else {
+                registers[dst] = Value::fromNil();
+            }
+            DISPATCH();
+        }
+
+        // 挂起：记下等的是哪个 channel 的接收，恢复后从这里继续
+        cur->wait_chan = chan;
+        cur->wait_chan_recv = true;
+        cur->park();
+        return 0;   // 必须退出解释循环并交还 OS 线程
     }
 
     op_chan_close: {
@@ -1223,8 +1794,21 @@ public:
     }
 
     op_select: {
-        // 简化实现：select 暂不支持
-        DISPATCH();
+        // 未实现：select 语句 2026-09-29 起被明确标注为「不支持」。
+        //
+        // Compiler 不会发射这个操作码（遇到 `select` 关键字直接报编译错误），
+        // 所以这段代码**不可达**，保留只是因为 OP_SELECT 在 Opcode.hpp 里占着号。
+        //
+        // 原本这里是裸的 `DISPATCH()`，静默跳过、不读任何操作数。
+        //
+        // 注意：这里的「未实现」指**语言的 select 语句**（多路等待 channel），
+        // 与 I/O 层的 select/poll 无关 —— 后者是 socket 就绪事件通知，两码事。
+        //
+        // 若将来要实现，前置条件：ast.hpp 补 channel 收发节点（现在连 SelectStmt
+        // 都没有），且 native 后端同步补 —— 它目前完全不认识 chan。
+        std::cerr << "OP_SELECT: 内部错误 —— Compiler 不应发射 select 操作码" << std::endl;
+        running = false;
+        return 1;
     }
 
     op_multi_return: {
@@ -1240,11 +1824,26 @@ public:
                 vals.insert(vals.begin(), Value::fromNil());
             }
         }
-        ArrayObject* arr = ArrayObject::create(static_cast<int>(vals.size()), &gc);
+        // 注意：**不要**在这里再调 gc.registerObject(arr)。
+        //
+        // ArrayObject::create(cap, &gc)（GC.hpp:301）内部已经
+        //   1) 用 gc->allocateRaw 分配（走 GC 的字节账）
+        //   2) 末尾 gc->registerObject(obj) 把对象挂进 objects_head 链表
+        // 这里再调一次是**重复注册**，而 registerObject（GC.hpp:270）是头插：
+        //     obj->next = objects_head;  objects_head = obj;
+        // 同一个对象被插两次，链表变成 arr -> arr -> ... 的**自环**。
+        // 后果是 GC sweep（GC.hpp:220）遍历时对同一块内存 delete[] 两次，
+        // 堆损坏 0xC0000374。
+        //
+        // 症状很有迷惑性：打印已经输出正确的 "1 2" 才崩 —— 因为崩溃发生在
+        // 后续某次 GC 回收这个数组时，而不是多返回值本身。
+        //
+        // 对照：op_new_array（:1387）与 op_slice_make（:1932）都只调 create 不调
+        // registerObject，只有这里多画了一笔。
+        ArrayObject* arr = ArrayObject::create(static_cast<uint32_t>(vals.size()), &gc);
         for (size_t i = 0; i < vals.size(); ++i) {
             arr->elements[i] = vals[i];
         }
-        gc.registerObject(static_cast<Object*>(arr));
         registers[dst] = Value::fromObject(static_cast<void*>(arr));
         DISPATCH();
     }
@@ -1331,7 +1930,7 @@ public:
         uint8_t dst = readByte();
         uint8_t src = readByte();
         // 简化：从模拟地址取值
-        int64_t addr = registers[src].getInt();
+        int64_t addr = toInt(registers[src]);
         Value* ptr = reinterpret_cast<Value*>(addr);
         if (ptr >= registers && ptr < registers + MAX_REGISTERS) {
             registers[dst] = *ptr;
@@ -1352,12 +1951,13 @@ public:
             Object* obj = static_cast<Object*>(sliceVal.getObject());
             if (obj->type == ObjectType::ARRAY) {
                 ArrayObject* arr = static_cast<ArrayObject*>(obj);
-                // 创建新数组，容量+1
-                ArrayObject* newArr = ArrayObject::create(arr->capacity + 1, &gc);
-                for (uint32_t i = 0; i < arr->capacity; ++i) {
+                // 按 length（逻辑长度）复制，不是 capacity —— capacity 现在含
+                // 预分配余量，照抄会把一堆 nil 槽位当成元素搬进新数组
+                ArrayObject* newArr = ArrayObject::create(arr->length + 1, &gc);
+                for (uint32_t i = 0; i < arr->length; ++i) {
                     newArr->set(i, arr->get(i));
                 }
-                newArr->set(arr->capacity, elemVal);
+                newArr->set(arr->length, elemVal);
                 registers[dst] = Value::fromObject(static_cast<void*>(newArr));
                 DISPATCH();
             }
@@ -1375,8 +1975,8 @@ public:
         uint8_t dst = readByte();
         uint8_t lenReg = readByte();
         uint8_t capReg = readByte();
-        int64_t len = registers[lenReg].getInt();
-        int64_t cap = capReg < 255 ? registers[capReg].getInt() : len;
+        int64_t len = toInt(registers[lenReg]);
+        int64_t cap = capReg < 255 ? toInt(registers[capReg]) : len;
         if (len < 0) len = 0;
         if (cap < len) cap = len;
         ArrayObject* arr = ArrayObject::create(static_cast<uint32_t>(cap), &gc);
@@ -1390,15 +1990,17 @@ public:
         uint8_t lowReg = readByte();
         uint8_t highReg = readByte();
         Value srcVal = registers[srcReg];
-        int64_t low = registers[lowReg].getInt();
-        int64_t high = registers[highReg].getInt();
+        int64_t low = toInt(registers[lowReg]);
+        int64_t high = toInt(registers[highReg]);
 
         if (srcVal.isObject()) {
             Object* obj = static_cast<Object*>(srcVal.getObject());
             if (obj->type == ObjectType::ARRAY) {
                 ArrayObject* arr = static_cast<ArrayObject*>(obj);
                 if (low < 0) low = 0;
-                if (high > static_cast<int64_t>(arr->capacity)) high = arr->capacity;
+                // 切片的右界按逻辑长度夹紧，不能按 capacity —— 后者含预分配
+                // 余量，会切出一堆 nil
+                if (high > static_cast<int64_t>(arr->length)) high = arr->length;
                 if (low > high) high = low;
                 int64_t newLen = high - low;
                 ArrayObject* newArr = ArrayObject::create(static_cast<uint32_t>(newLen), &gc);
@@ -1440,7 +2042,7 @@ public:
     op_int_to_string: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        std::string s = std::to_string(registers[src].getInt());
+        std::string s = valueToString(registers[src]);
         StringObject* obj = StringObject::create(s.c_str(), &gc);
         registers[dst] = Value::fromObject(static_cast<void*>(obj));
         DISPATCH();
@@ -1449,9 +2051,13 @@ public:
     op_float_to_string: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        std::ostringstream os;
-        os << registers[src].getFloat();
-        StringObject* obj = StringObject::create(os.str().c_str(), &gc);
+        // 编译器对 string(x) 恒发射本指令（不区分 x 是什么类型），
+        // 因此这里必须做全类型字符串化：早先只走 toFloat()，而 toFloat 对
+        // 非数值回退 0，导致 string(true)、string(false)、string("s")、
+        // string([1,2]) 全部静默变成 "0"。改用与 print / + 拼接一致的
+        // valueToString()，顺带天然按 type 分派，不再需要 toInt/toFloat。
+        std::string s = valueToString(registers[src]);
+        StringObject* obj = StringObject::create(s.c_str(), &gc);
         registers[dst] = Value::fromObject(static_cast<void*>(obj));
         DISPATCH();
     }
@@ -1459,14 +2065,20 @@ public:
     op_int_to_float: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        registers[dst] = Value::fromFloat(static_cast<double>(registers[src].getInt()));
+        // 原为 getInt()，float64(153.0) 会按整型读 FLOAT —— 位模式不兼容，
+        // 读出来是 0。改走按 type 分派的转换助手，顺带支持
+        // float64("1.5")。编译器对 float64() 恒发射本指令。
+        registers[dst] = Value::fromFloat(toFloatConvert(registers[src]));
         DISPATCH();
     }
 
     op_float_to_int: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        registers[dst] = Value::fromInt(static_cast<int64_t>(registers[src].getFloat()));
+        // 原为 getFloat()，int(153) 会按浮点读 INT —— 位模式不兼容，读出 0。
+        // 改走 toIntConvert：它对 INT 直接返回原值（不经 double 中转），
+        // 对 FLOAT 截断，对 STRING 解析文本。编译器对 int() 恒发射本指令。
+        registers[dst] = Value::fromInt(toIntConvert(registers[src]));
         DISPATCH();
     }
 
@@ -1492,7 +2104,7 @@ public:
                 uint8_t counterSlot = iterReg + 1;
                 int64_t idx = registers[counterSlot].isInt() ? registers[counterSlot].getInt() : -1;
                 idx++;
-                if (static_cast<uint32_t>(idx) < arr->capacity) {
+                if (static_cast<uint32_t>(idx) < arr->length) {
                     registers[valReg] = arr->get(static_cast<uint32_t>(idx));
                     registers[counterSlot] = Value::fromInt(idx);
                     DISPATCH();
@@ -1558,7 +2170,7 @@ public:
                 uint8_t counterSlot = iterReg + 1;
                 int64_t idx = registers[counterSlot].isInt() ? registers[counterSlot].getInt() : -1;
                 idx++;
-                if (static_cast<uint32_t>(idx) < arr->capacity) {
+                if (static_cast<uint32_t>(idx) < arr->length) {
                     registers[keyReg] = Value::fromInt(idx);
                     registers[valReg] = arr->get(static_cast<uint32_t>(idx));
                     registers[counterSlot] = Value::fromInt(idx);
@@ -1578,24 +2190,37 @@ public:
         uint8_t dst = readByte();
         uint8_t fnIdx = readByte();
         uint8_t uvCount = readByte();
-        if (fnIdx < function_table.size()) {
+        // 操作数是**外层帧的局部槽号**，不是寄存器号。
+        //
+        // 原来发的是寄存器号：编译器先 OP_LOAD_LOCAL 把外层变量的当前值搬进
+        // 一个临时寄存器，闭包再把那几格的值拷一份存进自己的 Value[]。拷出来的
+        // 是**快照**，之后闭包里的写回不回外层、两个闭包之间也不共享：
+        //     n := 0
+        //     func inc() { n = n + 1 }   func dec() { n = n - 1 }
+        //     inc(); inc()
+        //     print(n)          // 实际 0
+        //
+        // 现在直接传槽号，由这里 cellForSlot 拿到（或当场建出）那个共享单元，
+        // 闭包与外层帧指向同一个存储位置。顺带少掉每个 upvalue 两次寄存器分配。
+        uint8_t slots[256];
+        for (uint8_t i = 0; i < uvCount; ++i) slots[i] = readByte();
+
+        if (fnIdx < function_table.size() && !frames.empty()) {
             const VMBase::FunctionEntry& fn = function_table[fnIdx];
             // 创建 FunctionObject
             FunctionObject* funcObj = FunctionObject::create("<closure>", fn.arity);
             gc.registerObject(static_cast<Object*>(funcObj));
-            // 从后续寄存器读取 upvalue 值
-            Value* upvalues = nullptr;
+            Upvalue** cells = nullptr;
             if (uvCount > 0) {
-                upvalues = new Value[uvCount];
+                cells = new Upvalue*[uvCount];
                 for (uint8_t i = 0; i < uvCount; ++i) {
-                    uint8_t srcReg = readByte();
-                    upvalues[i] = registers[srcReg];
+                    cells[i] = cellForSlot(slots[i]);
                 }
             }
-            ClosureObject* clo = ClosureObject::create(funcObj, upvalues, uvCount);
+            ClosureObject* clo = ClosureObject::create(funcObj, cells, uvCount);
             clo->fnIdx = fnIdx;
             gc.registerObject(static_cast<Object*>(clo));
-            if (upvalues) delete[] upvalues;
+            if (cells) delete[] cells;
             registers[dst] = Value::fromObject(static_cast<void*>(clo));
         } else {
             registers[dst] = Value::fromNil();
@@ -1606,11 +2231,12 @@ public:
     op_load_upvalue: {
         uint8_t dst = readByte();
         uint8_t uvIdx = readByte();
-        // 从当前闭包的 upvalue 数组中加载
+        // 从当前闭包持有的**共享单元**里读。单元与外层帧共用，所以这里读到的
+        // 就是外层那个变量此刻的值。
         if (!frames.empty() && frames.back().closure) {
             ClosureObject* clo = frames.back().closure;
-            if (uvIdx < clo->upvalue_count && clo->upvalues) {
-                registers[dst] = clo->upvalues[uvIdx];
+            if (uvIdx < clo->upvalue_count && clo->upvalues && clo->upvalues[uvIdx]) {
+                registers[dst] = clo->upvalues[uvIdx]->value;
                 DISPATCH();
             }
         }
@@ -1621,11 +2247,12 @@ public:
     op_store_upvalue: {
         uint8_t uvIdx = readByte();
         uint8_t src = readByte();
-        // 存储到当前闭包的 upvalue 数组中
+        // 写进共享单元 = 写外层那个变量。闭包间共享同一个单元，所以一个闭包里
+        // 的写对另一个闭包和对外层都立即可见。
         if (!frames.empty() && frames.back().closure) {
             ClosureObject* clo = frames.back().closure;
-            if (uvIdx < clo->upvalue_count && clo->upvalues) {
-                clo->upvalues[uvIdx] = registers[src];
+            if (uvIdx < clo->upvalue_count && clo->upvalues && clo->upvalues[uvIdx]) {
+                clo->upvalues[uvIdx]->value = registers[src];
             }
         }
         DISPATCH();
@@ -1643,14 +2270,18 @@ public:
                 // 使用 fnIdx 查找 function_table
                 if (clo->fnIdx < function_table.size()) {
                     const VMBase::FunctionEntry& fn = function_table[clo->fnIdx];
+                    const size_t caller_reg_base = cur->reg_base;
+                    size_t depth = frames.size() + 1;   // 新帧所在深度
+                    cur->enterFrame(depth);            // 开窗 + 清零（O(1)，无快照）
+
                     CallFrame frame;
                     frame.return_ip = ip;
                     frame.frame_pointer = call_stack.size() - argc;
                     frame.dst_reg = dst;
                     frame.nlocals = fn.nlocals;
                     frame.closure = clo;
-                    frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
-                    std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
+                    frame.reg_base = depth * eko::EkoTask::WINDOW;
+                    frame.caller_reg_base = caller_reg_base;
                     for (uint8_t i = argc; i < fn.nlocals; ++i) {
                         call_stack.push_back(Value::fromNil());
                     }
@@ -1670,6 +2301,221 @@ public:
         return 0;
     }
 
+    // ════════════════════════════════════════════════════════════════════
+    // 运行时 opcode：可挂起的阻塞 I/O
+    //
+    // 共同模式：
+    //   1) 先做一次非阻塞尝试，拿到结果就 DISPATCH 继续（热路径零开销）
+    //   2) 数据没准备好则 park() 挂起，并 `return` 退出解释循环
+    //   3) 被唤醒后 Scheduler 再次进入 runTask()，从 cur->ip 原地续跑
+    //
+    // 注意 opcode 的操作数在挂起前已全部读完（readByte 已消费），
+    // 所以恢复时不需要重新取指 —— cur->ip 正好指向下一条指令。
+    // ════════════════════════════════════════════════════════════════════
+
+    op_sock_listen: {
+        uint8_t dst = readByte();
+        uint8_t hostReg = readByte();
+        uint8_t portReg = readByte();
+        std::string host = eko::valueToEkoString(registers[hostReg]);
+        int port = static_cast<int>(toInt(registers[portReg]));
+        eko::IoResult r;
+        eko::SocketObject* s = eko::netListen(host, port, &r);
+        registers[dst] = s ? eko::objectToValue(s) : Value::fromNil();
+        DISPATCH();
+    }
+
+    op_sock_dial: {
+        uint8_t dst = readByte();
+        uint8_t hostReg = readByte();
+        uint8_t portReg = readByte();
+        std::string host = eko::valueToEkoString(registers[hostReg]);
+        int port = static_cast<int>(toInt(registers[portReg]));
+        eko::IoResult r;
+        eko::SocketObject* s = eko::netDial(host, port, &r);
+        registers[dst] = s ? eko::objectToValue(s) : Value::fromNil();
+        DISPATCH();
+    }
+
+    op_sock_accept: {
+        uint8_t dst = readByte();
+        uint8_t sockReg = readByte();
+        eko::SocketObject* s = eko::asSocket(registers[sockReg]);
+        eko::SocketObject* conn = nullptr;
+        eko::IoResult r = eko::sockAccept(s, &conn);
+        if (r == eko::IoResult::PARK) {
+            // 挂起。恢复后需要重试 accept，因此把 ip 回退到本 opcode 开头。
+            cur->pc -= 3;
+            return 0;
+        }
+        registers[dst] = (r == eko::IoResult::DONE && conn)
+                             ? eko::objectToValue(conn) : Value::fromNil();
+        DISPATCH();
+    }
+
+    op_sock_read: {
+        uint8_t dst = readByte();
+        uint8_t sockReg = readByte();
+        eko::SocketObject* s = eko::asSocket(registers[sockReg]);
+        std::string data;
+        eko::IoResult r = eko::sockRead(s, data);
+        if (r == eko::IoResult::PARK) {
+            cur->pc -= 3;   // 恢复后重试本指令
+            return 0;
+        }
+        if (r == eko::IoResult::DONE) {
+            registers[dst] = eko::makeEkoString(data);
+        } else {
+            registers[dst] = Value::fromNil();
+        }
+        DISPATCH();
+    }
+
+    op_sock_write: {
+        uint8_t dst = readByte();
+        uint8_t sockReg = readByte();
+        uint8_t dataReg = readByte();
+        eko::SocketObject* s = eko::asSocket(registers[sockReg]);
+        std::string data = eko::valueToEkoString(registers[dataReg]);
+        eko::IoResult r = eko::sockWrite(s, data);
+        if (r == eko::IoResult::PARK) {
+            cur->pc -= 4;   // 恢复后重试本指令（3 个操作数）
+            return 0;
+        }
+        registers[dst] = Value::fromInt(r == eko::IoResult::DONE
+                                            ? static_cast<int64_t>(data.size()) : -1);
+        DISPATCH();
+    }
+
+    op_sock_close: {
+        uint8_t sockReg = readByte();
+        eko::SocketObject* s = eko::asSocket(registers[sockReg]);
+        eko::sockClose(s);
+        DISPATCH();
+    }
+
+    op_sock_port: {
+        uint8_t dst = readByte();
+        uint8_t sockReg = readByte();
+        eko::SocketObject* s = eko::asSocket(registers[sockReg]);
+        registers[dst] = s ? Value::fromInt(s->port) : Value::fromInt(-1);
+        DISPATCH();
+    }
+
+    op_task_spawn: {
+        // OP_GO 的显式形式：保留一个 Task 句柄，便于后续 join
+        uint8_t dst = readByte();
+        uint8_t fnIdx = readByte();
+        uint8_t argc = readByte();
+        if (!sched || fnIdx >= function_table.size()) {
+            registers[dst] = Value::fromNil();
+            DISPATCH();
+        }
+        std::vector<Value> args;
+        for (uint8_t i = 0; i < argc; ++i) {
+            if (!call_stack.empty()) {
+                args.push_back(call_stack.back());
+                call_stack.pop_back();
+            } else {
+                args.push_back(Value::fromNil());
+            }
+        }
+        auto task = sched->spawn("task", fnIdx, std::move(args), 0);
+        sched->track(task);
+        registers[dst] = eko::objectToValue(eko::TaskObject::create(task));
+        DISPATCH();
+    }
+
+    op_task_yield: {
+        // 协作式让出：把当前任务放回队尾，让别的任务先跑。
+        // 对应 Go 的 runtime.Gosched()。
+        if (sched) {
+            sched->yieldCurrent();
+            return 0;   // 退出循环，调度器会挑别的任务，恢复后从这里续跑
+        }
+        DISPATCH();
+    }
+
+    op_task_count: {
+        uint8_t dst = readByte();
+        int n = 0;
+        if (sched) {
+            for (eko::EkoTask* t : sched->liveTasks()) {
+                if (t->state != eko::TaskState::DONE) ++n;
+            }
+        }
+        registers[dst] = Value::fromInt(n);
+        DISPATCH();
+    }
+
+    op_task_join: {
+        uint8_t dst = readByte();
+        uint8_t taskReg = readByte();
+        eko::TaskObject* to = eko::asTask(registers[taskReg]);
+        if (!to || !to->task) {
+            registers[dst] = Value::fromNil();
+            DISPATCH();
+        }
+        if (to->task->state == eko::TaskState::DONE) {
+            registers[dst] = Value::fromBool(true);
+            DISPATCH();
+        }
+        if (!sched) {
+            registers[dst] = Value::fromBool(false);
+            DISPATCH();
+        }
+        // 挂起等待目标协程结束。Scheduler 在任务转 DONE 时会唤醒 joiner。
+        cur->join_target = to->task.get();
+        cur->park();
+        cur->pc -= 3;
+        return 0;
+    }
+
+    // ── libm 数学内建 ───────────────────────────────────────────────────
+    // 两条指令的操作数都是**固定宽度、无条件**读完的（2 个 / 3 个 + 1 个
+    // nameIdx），和 Compiler.hpp 的 emit 严格对称。少读或多读一个字节，
+    // 下一个字节就会被 DISPATCH 当成 opcode 取指分发 —— 症状是跳进垃圾
+    // 地址、进程 0xC0000005，而不是一条像样的错误信息。
+    //
+    // 结果一律 fromFloat（T::FLOAT），不做「整数值 double 降级成 INT」：
+    // 2.0 和 2 的类型身份在语言里有语义（int/int 截断除、float 参与不截断），
+    // 降级会让 sqrt(4) / 1 之类从 2.0 变成 2。打印上看不出来，因为
+    // valueToString 对整值浮点会去掉 .0。
+    op_native1: {
+        uint8_t dst = readByte();
+        uint8_t arg0 = readByte();
+        uint8_t nameIdx = readByte();
+        std::string name = nativeName(constants, nameIdx);
+        const auto& t1 = mathFn1Table();
+        auto it = t1.find(name);
+        if (it == t1.end()) {
+            // 名字进了表但分发表里没有 —— 编译器与运行时的清单漂移了。
+            // 这里给 NaN 而不是 nil：nil 会一路流到打印或比较才暴露，
+            // NaN 则至少让「这是个数值」这件事保持成立。
+            registers[dst] = Value::fromFloat(std::nan(""));
+            DISPATCH();
+        }
+        registers[dst] = Value::fromFloat(it->second(toFloat(registers[arg0])));
+        DISPATCH();
+    }
+
+    op_native2: {
+        uint8_t dst = readByte();
+        uint8_t arg0 = readByte();
+        uint8_t arg1 = readByte();
+        uint8_t nameIdx = readByte();
+        std::string name = nativeName(constants, nameIdx);
+        const auto& t2 = mathFn2Table();
+        auto it = t2.find(name);
+        if (it == t2.end()) {
+            registers[dst] = Value::fromFloat(std::nan(""));
+            DISPATCH();
+        }
+        registers[dst] = Value::fromFloat(
+            it->second(toFloat(registers[arg0]), toFloat(registers[arg1])));
+        DISPATCH();
+    }
+
     op_halt:
         running = false;
         return 0;
@@ -1678,17 +2524,60 @@ public:
         } catch (const OutOfMemoryError& e) {
             // 8.2 受控 OOM
             error_message = std::string("RE_RUNTIME: ") + e.what();
-            running = false;
+            cur->is_running = false;
             return 1;
         } catch (const std::bad_alloc&) {
             error_message = "RE_RUNTIME: std::bad_alloc (out of memory)";
-            running = false;
+            cur->is_running = false;
             return 1;
         }
 #pragma GCC diagnostic pop
     }
 
-    void stop() override { running = false; }
+    void stop() override { cur->is_running = false; }
+
+    // ---- 协程运行时接入 ----
+
+    // 启动调度器：所有协程的解释都由本 VM 的 runTask 驱动。
+    // 共享程序镜像，全局表以指针共享（一个协程的写入对其他协程可见）。
+    void enableScheduler(int worker_count = 0) {
+        if (sched) return;
+        sched = &eko::Scheduler::instance();
+
+        eko::Program* prog = new eko::Program();
+        prog->bytecode.assign(bytecode, bytecode + bytecode_size);
+        prog->constants = constants;
+        prog->functions = function_table;
+        prog->globals = &globals;      // 共享，不复制
+
+        VMOptimized* self = this;
+        sched->start(prog, [self](eko::EkoTask& t) { self->runTask(t); },
+                     worker_count);
+    }
+
+    void disableScheduler() {
+        if (sched) { sched->stop(); sched = nullptr; }
+    }
+
+    eko::Scheduler* scheduler() { return sched; }
+
+    // 唤醒挂在某个 channel 上的第一个等待者（send/close 时调用）。
+    // 逐个唤醒直到找到目标，避免一次把所有等待者都吵醒（惊群）。
+    void wakeChannelWaiter(ChannelObject* chan, bool recv_side) {
+        if (!chan) return;
+        std::vector<eko::EkoTask*> candidates;
+        for (eko::EkoTask* t : sched->liveTasks()) {
+            if (t->state == eko::TaskState::BLOCKED &&
+                t->wait_chan == chan &&
+                t->wait_chan_recv == recv_side) {
+                candidates.push_back(t);
+            }
+        }
+        if (candidates.empty()) return;
+        eko::EkoTask* t = candidates.front();
+        t->wait_chan = nullptr;
+        sched->makeRunnable(t);
+    }
 
     bool hasError() const { return !error_message.empty(); }
     const std::string& getErrorMessage() const { return error_message; }
@@ -1698,7 +2587,15 @@ public:
     const GarbageCollector& getGC() const { return gc; }
 };
 
-inline std::mutex VMOptimized::globals_mutex;
-inline std::atomic<int> VMOptimized::active_goroutines{0};
+// 收尾：解除对全局名字的重定向。
+// 必须做 —— ip / frames / running / registers 都是极常见的标识符，
+// 不解除就会污染之后 include 的所有头文件（parser.hpp、Interpreter.hpp
+// 都会因 `const int ip = ...` 之类而编译失败）。
+#undef registers
+#undef ip
+#undef frames
+#undef call_stack
+#undef running
+#undef panic_value
 
 #endif

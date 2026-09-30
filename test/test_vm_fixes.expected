@@ -1,0 +1,22 @@
+--t1--
+body x=2
+show 1
+a2
+a1
+--t1early--
+before return
+a1
+--t2--
+n after 2 inc = 2
+n after 3 dec = -1
+--t3--
+a c=1
+b c=101
+--t4--
+a=1
+1a
+s=2.5
+n=nil
+t0=0
+arr=[1, 2]
+--end--

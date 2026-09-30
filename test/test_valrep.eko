@@ -1,0 +1,245 @@
+// 值表示层（EkoValue）的语义钉子。
+//
+// 存在的理由：eko_runtime.h 里 EkoValue 曾从 80 字节（type+inum+num+boolean
+// +std::string+vecPtr+mapPtr）压成 16 字节的 tagged value，payload 收进一个
+// union，靠 tag 区分读哪个成员。这个形状有**两类**回归风险，而且都极隐蔽：
+//
+//   (1) union 误读：非数值类型被当 double/long long 读出。旧结构里 `num` 对
+//       BOOL/STR/NIL/OBJECT 恒为 0（成员默认初始化），新结构里同一位置装的是
+//       bool 或指针的位模式 —— asNum() 会返回垃圾而不是 0。
+//       `print` 完全看不出区别，只有比较和数学函数会暴露。
+//   (2) INT/NUM 标签合并：两个类型一旦分不开，`2.0 + 1` 就变成 int 3，
+//       `(2.0+1)/2` 从 1.5 变 1。eko_print_impl 会去掉整值浮点的 `.0`，
+//       所以 `print(2.0)` 在任何测试里都看不出错 —— **必须测除法**。
+//       VMOptimized.hpp:1159 记着上一次 union 方案的真实翻车：
+//       var c = 152; c = c - 0; c % 10 得 8 而非 2。
+//
+// 所以本文件里凡是「两个值看起来一样」的地方，一律再除一次 2 把类型逼出来。
+
+print("=== 1. 容器是别名，赋值穿透可见 ===")
+var a = [1, 2, 3]
+var b = a
+a[0] = 99
+print(b[0])
+print(a[0])
+var m1 = {"k": 1}
+var m2 = m1
+m1["k"] = 7
+print(m2["k"])
+func bump(x) { x[0] = 42 }
+var c3 = [1]
+bump(c3)
+print(c3[0])
+
+print("=== 2. append 返回新数组，不改原数组 ===")
+var s1 = [1, 2]
+var s2 = append(s1, 3)
+print(s1)
+print(s2)
+s1[0] = 100
+print(s2[0])
+
+print("=== 3. 字符串不可变 ===")
+var u = "ab"
+var v = u + "c"
+print(u)
+print(v)
+print(u + "z" == "abz")
+var i1 = u[0]
+var i2 = u[0]
+print(i1)
+print(i2)
+print(i1 == i2)
+// 变量重绑定不影响旧字符串
+var w = u
+w = w + "Q"
+print(u)
+print(w)
+
+print("=== 4. INT/NUM 穿过各种搬运 ===")
+func passthru(x) { return x }
+var gi = 7
+var gf = 7.0
+print(passthru(gi) / 2)
+print(passthru(gf) / 2)
+var arr_mixed = [3, 3.0]
+print(arr_mixed[0] / 2)
+print(arr_mixed[1] / 2)
+var map_mixed = {"i": 4, "f": 4.0}
+print(map_mixed["i"] / 2)
+print(map_mixed["f"] / 2)
+var sum_i = 2.0 + 1
+print(sum_i / 2)
+var sum_i2 = 2 + 1
+print(sum_i2 / 2)
+// 经过容器再取出
+var boxed = [2.0]
+boxed[0] = boxed[0] + 1
+print(boxed[0] / 2)
+boxed[0] = boxed[0] + 1.0
+print(boxed[0] / 2)
+// 一元负号不改变 int 身份
+print((-7) / 2)
+print((-7.0) / 2)
+// 自增不改变身份
+var inc = 5
+inc++
+print(inc / 2)
+var incf = 5.0
+incf++
+print(incf / 2)
+
+print("=== 5. 非数值的 asNum() 必须是 0 ===")
+print(nil < 1)
+print(nil > 1)
+print(nil <= 1)
+print(nil >= 1)
+print("abc" < 1)
+print("abc" > 1)
+print(true < 1)
+print(false > 1)
+print([] < 1)
+print({} < 1)
+print(nil == nil)
+print(nil != nil)
+print(true == true)
+print(false == false)
+print(true == false)
+print("a" == "a")
+print("a" == "b")
+print("a" != "b")
+
+print("=== 6. 非数值的 asInt() 必须是 0 ===")
+print(int(nil))
+print(int(true))
+print(int(false))
+print(int([]))
+print(int({}))
+print(nil % 5)
+print(true % 5)
+print("abc" % 5)
+print(5 % nil)
+print(5 % true)
+
+print("=== 7. isTrue 覆盖全部类型 ===")
+if (nil) { print("bad-nil") } else { print("ok-nil") }
+if (0) { print("bad-0") } else { print("ok-0") }
+if (0.0) { print("bad-0.0") } else { print("ok-0.0") }
+if (1) { print("ok-1") } else { print("bad-1") }
+if ("") { print("bad-empty") } else { print("ok-empty") }
+if ("x") { print("ok-str") } else { print("bad-str") }
+if (true) { print("ok-true") } else { print("bad-true") }
+if ([]) { print("ok-vec") } else { print("bad-vec") }
+if ({}) { print("ok-map") } else { print("bad-map") }
+
+print("=== 8. len 覆盖全部类型 ===")
+print(len("abc"))
+print(len(""))
+print(len([1, 2]))
+print(len([]))
+print(len({"a": 1}))
+print(len({}))
+print(len(5))
+print(len(nil))
+print(len(true))
+
+print("=== 9. 数值跨 int/float 混比 ===")
+print(2 == 2.0)
+print(2.0 == 2)
+print(2 < 2.5)
+print(2.5 < 3)
+print(1 / 1)
+print(1.0 / 1)
+
+print("=== 10. 除零与负数截断 ===")
+print(1 / 0)
+print(1.0 / 0)
+print(0 / 0)
+print(-7 / 2)
+print(7 / -2)
+print(-7 / -2)
+print(-7 % 2)
+print(7.5 % 2)
+
+print("=== 11. 打印：整值浮点去 .0 ===")
+print(2.0)
+print(2.5)
+print(-2.0)
+print(1e15)
+print(1e16)
+print(0.0)
+print(-0.0)
+print(1.0 / 3.0)
+
+print("=== 12. 索引越界 / 负下标 / 非数值下标 ===")
+var ia = [10, 20]
+print(ia[5])
+print(ia[-1])
+print(ia["x"])
+print(ia[1.9])
+print("abc"[0])
+print("abc"[9])
+print("abc"[-1])
+print("abc"[1.9])
+var im = {"k": 1}
+print(im["nope"])
+print(im[1])
+
+print("=== 13. 容器的 == 比指针，不比内容 ===")
+// VM 的 valuesEqual（VMOptimized.hpp:387）对两个 OBJECT 只有 STRING 走内容
+// 比较，其余一律回落 Value::operator==，也就是 as_object == other.as_object。
+// 所以别名数组 == 自己为 true，两个内容相同但不同一的数组为 false。
+var ea = [1, 2]
+var eb = ea
+print(ea == eb)
+var ec = [1, 2]
+print(ea == ec)
+print(ea == ea)
+ea[0] = 99
+print(ea == eb)
+var ma = {"k": 1}
+var mb = ma
+print(ma == mb)
+print(ma == {"k": 1})
+print("x" == "x")
+print("x" == "y")
+print([1] == nil)
+print(nil == [1])
+
+print("=== 14. 除法与 native 的数值特化交界 ===")
+// NativeBackend 会把推断为 int/float 的局部量特化成 long long / double。
+// 以前它还把字面量的 / % 折叠成裸 C++ 运算符（(1LL)/(0LL)），绕开
+// eko_div 的除零保护 → 硬件整数除零，native 直接被 SIGFPE 打死。
+// 现在 / % 一律回装箱路径，于是「特化成 long long 的变量」右边接一个
+// 返回 EkoValue 的表达式，这条交界就成了编译期最脆弱的地方 —— 重复声明
+// 同名的 long long 和 EkoValue 会直接让 g++ 报错。
+var qa = 10
+var qb = 3
+print(qa / qb)
+print(qa % qb)
+qa = qa / qb
+print(qa)
+qa = qa % 2
+print(qa)
+var qc = 6
+qc = qc / 4
+print(qc)
+var qd = 1
+qd = qd / 2
+print(qd)
+qd = 10 / 4
+print(qd)
+var qe = 7.5
+print(qe / 2)
+qe = qe / 2
+print(qe)
+for qi := 0; qi < 3; qi = qi + 1 {
+    print(qi / 2)
+}
+
+print("=== 15. 大整数不走 double ===")
+var big = 9007199254740993
+print(big)
+print(int(big) / 2)
+print(big + 1)
+print(big / 2)

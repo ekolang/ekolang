@@ -123,6 +123,90 @@ struct IndexExpr : Expr {
     }
 };
 
+// channel 接收：`<-ch`。
+//
+// 为什么是「表达式」而不是「语句」：接收必须能嵌在表达式里，
+// 这是它和发送最根本的区别。VM 侧同样把它放在一元运算符的位置
+// （Compiler.hpp 的 parseNot），所以 AST 这边也放在一元层。
+//
+// 形状对齐 UnaryExpr —— `<-ch` 就是「前缀运算符 + 单个操作数」，
+// 没有理由自造一套。
+//
+// 2026-09-30 新增。**本节点只负责「能解析」，还不能执行**：
+//   - native 后端还没有 emitExpr 分支，也没有 EkoChan 运行时
+//     （eko_runtime.h 里 channel 函数数为 0）
+//   - 造 channel 的 `make(chan T, N)` 也还解析不了 —— AST 缺整套类型语法，
+//     `make([]int, 3)` 同样失败。详见 docs/tech/14-channel-ast-change-surface.md
+//
+// 也就是说：`ch <- 1` 能进 AST 了，但 `make(chan int, 1)` 还进不来，
+// 所以**端到端的 channel 仍然跑不通**。这是分步实施的预期中间态。
+struct RecvExpr : Expr {
+    std::unique_ptr<Expr> channel; // 接收操作数（应求值为 channel）
+    explicit RecvExpr(std::unique_ptr<Expr> c) : channel(std::move(c)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"ChanRecv\", \"channel\": ";
+        if (channel) channel->toJson(os, indent); else os << "null";
+        os << "}";
+    }
+    std::unique_ptr<Expr> clone() const override {
+        return std::make_unique<RecvExpr>(channel ? channel->clone() : nullptr);
+    }
+};
+
+// 切片：`a[low:high]`。任一端可以省略（`a[:2]` / `a[1:]` / `a[:]`），
+// 省略的那一端在构造时存 nullptr，由各后端解释成「开头」/「结尾」。
+//
+// 为什么单独一个节点而不是给 IndexExpr 加两个字段：索引的语义是
+// 「取一个元素」，切片是「造一个新容器」，两者在类型检查、赋值目标
+// 判定（`a[0] = v` 合法、`a[1:2] = v` 不合法）、常量折叠上都不一样。
+// 挤进一个节点的话，每个后端都要到处判「这次到底是哪种」，漏判了就是
+// 静默走错分支。
+struct SliceExpr : Expr {
+    std::unique_ptr<Expr> object;
+    std::unique_ptr<Expr> low;   // nullptr = 从头
+    std::unique_ptr<Expr> high;  // nullptr = 到尾
+    SliceExpr(std::unique_ptr<Expr> o, std::unique_ptr<Expr> l,
+              std::unique_ptr<Expr> h)
+        : object(std::move(o)), low(std::move(l)), high(std::move(h)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Slice\", \"object\": ";
+        object->toJson(os, indent);
+        os << ", \"low\": ";
+        if (low) low->toJson(os, indent); else os << "null";
+        os << ", \"high\": ";
+        if (high) high->toJson(os, indent); else os << "null";
+        os << "}";
+    }
+    std::unique_ptr<Expr> clone() const override {
+        return std::make_unique<SliceExpr>(
+            object->clone(), low ? low->clone() : nullptr,
+            high ? high->clone() : nullptr);
+    }
+};
+
+// 后缀自增/自减 `x++` / `x--`。语义取「自增前的值」（与 VM 的
+// parsePostfix 一致：先取旧值入表达式，再自增目标变量）。
+struct IncDecrExpr : Expr {
+    std::string op; // "++" / "--"
+    std::unique_ptr<Expr> target;
+    IncDecrExpr(std::string o, std::unique_ptr<Expr> t)
+        : op(std::move(o)), target(std::move(t)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"IncDecr\", \"op\": \"" << jsonEscape(op) << "\", \"target\": ";
+        target->toJson(os, indent);
+        os << "}";
+    }
+    std::unique_ptr<Expr> clone() const override {
+        return std::make_unique<IncDecrExpr>(op, target->clone());
+    }
+};
+
 struct UnaryExpr : Expr {
     std::string op; // "not" / "-" / "!"
     std::unique_ptr<Expr> operand;
@@ -348,11 +432,19 @@ struct ClassStmt : Stmt {
 };
 
 struct IfStmt : Stmt {
+    // `if x := f(); x > 0 { ... }` 的初始化子句，可空。
+    // 有了它 `if data, err := f(); err != nil` 才能表达 —— 条件表达式本身
+    // 装不下这条赋值。
+    std::unique_ptr<Stmt> init;
     std::unique_ptr<Expr> condition;
     std::unique_ptr<Stmt> thenBranch;
     std::unique_ptr<Stmt> elseBranch; // 可空
     IfStmt(std::unique_ptr<Expr> c, std::unique_ptr<Stmt> t, std::unique_ptr<Stmt> e)
         : condition(std::move(c)), thenBranch(std::move(t)), elseBranch(std::move(e)) {}
+    IfStmt(std::unique_ptr<Stmt> i, std::unique_ptr<Expr> c,
+           std::unique_ptr<Stmt> t, std::unique_ptr<Stmt> e)
+        : init(std::move(i)), condition(std::move(c)),
+          thenBranch(std::move(t)), elseBranch(std::move(e)) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
@@ -405,6 +497,101 @@ struct ForStmt : Stmt {
         if (increment) increment->toJson(os, indent); else os << "null";
         os << ", \"body\": ";
         body->toJson(os, indent);
+        os << "}";
+    }
+};
+
+// `a := 1` 与 `a, b := f()`。名字与右侧表达式数量可以不等（f 返回多值时
+// 右侧只有一个表达式），由各后端按「右边给几个就用几个」处理。
+struct ShortVarDeclStmt : Stmt {
+    std::vector<std::string> names;
+    std::vector<std::unique_ptr<Expr>> values;
+    ShortVarDeclStmt(std::vector<std::string> n, std::vector<std::unique_ptr<Expr>> v)
+        : names(std::move(n)), values(std::move(v)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"ShortVarDecl\", \"names\": [";
+        for (size_t i = 0; i < names.size(); ++i) { if (i) os << ", "; os << "\"" << names[i] << "\""; }
+        os << "], \"values\": [";
+        for (size_t i = 0; i < values.size(); ++i) { if (i) os << ", "; values[i]->toJson(os); }
+        os << "]}";
+    }
+};
+
+// `for k, v := range coll`。keyVar/valueVar 为空表示该位置未命名。
+// 注意语义与 Go 相反：本语言的 for-range 默认产出**值**，只有写了 key 变量
+// 才产出 (下标, 值) —— 见 Compiler.hpp 的 parseRange。
+struct RangeStmt : Stmt {
+    std::string keyVar, valueVar;
+    std::unique_ptr<Expr> collection;
+    std::unique_ptr<Stmt>  body;
+    RangeStmt(std::string k, std::string v, std::unique_ptr<Expr> c, std::unique_ptr<Stmt> b)
+        : keyVar(std::move(k)), valueVar(std::move(v)),
+          collection(std::move(c)), body(std::move(b)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Range\", \"key\": \"" << keyVar
+           << "\", \"value\": \"" << valueVar << "\", \"collection\": ";
+        collection->toJson(os);
+        os << ", \"body\": ";
+        body->toJson(os);
+        os << "}";
+    }
+};
+
+// `go f(x)` / `defer f(x)`。body 存被调用的表达式（通常是 CallExpr）。
+struct GoStmt : Stmt {
+    std::unique_ptr<Expr> call;
+    explicit GoStmt(std::unique_ptr<Expr> c) : call(std::move(c)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Go\", \"call\": ";
+        call->toJson(os);
+        os << "}";
+    }
+};
+
+struct DeferStmt : Stmt {
+    std::unique_ptr<Expr> call;
+    explicit DeferStmt(std::unique_ptr<Expr> c) : call(std::move(c)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Defer\", \"call\": ";
+        call->toJson(os);
+        os << "}";
+    }
+};
+
+// channel 发送：`ch <- v`。
+//
+// 为什么是「语句」而不是「表达式」：发送是有副作用的动作，
+// 它的值没有意义（VM 侧也只在语句层处理，Compiler.hpp 的 CHAN_RECEIVE 分支）。
+// 接收则是表达式（见 RecvExpr）—— 一收一发，位置不同。
+//
+// 形状对齐 GoStmt / DeferStmt：「动词 + 表达式」，三者是一类。
+//
+// channel 字段存操作数本身（通常是 VariableExpr），而不是把它摊平成
+// 「channel 名字字符串」。这样 `arr[i] <- v` 这种将来可能的形态
+// 不用改节点结构。
+//
+// 2026-09-30 新增。限制同 RecvExpr：**只负责能解析，还不能执行**
+// （native 侧无 emitStmt 分支、无 EkoChan 运行时）。
+struct SendStmt : Stmt {
+    std::unique_ptr<Expr> channel; // 左值：应求值为 channel
+    std::unique_ptr<Expr> value;   // 右值：要发出去的东西
+    SendStmt(std::unique_ptr<Expr> c, std::unique_ptr<Expr> v)
+        : channel(std::move(c)), value(std::move(v)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"ChanSend\", \"channel\": ";
+        if (channel) channel->toJson(os, indent); else os << "null";
+        os << ", \"value\": ";
+        if (value) value->toJson(os, indent); else os << "null";
         os << "}";
     }
 };
@@ -475,6 +662,17 @@ struct ImportStmt : Stmt {
     }
 };
 
+struct ExportStmt : Stmt {
+    std::string name;          // 被导出的顶层名（`export add;` → "add"）
+    std::vector<std::string> members;  // `export mod.a, mod.b;` 形式（可选）
+    explicit ExportStmt(std::string n) : name(std::move(n)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Export\", \"name\": \"" << jsonEscape(name) << "\"}";
+    }
+};
+
 struct ConsoleStmt : Stmt {
     std::string command; // print/input/read/write/clear/prompt
     std::vector<std::unique_ptr<Expr>> arguments;
@@ -506,6 +704,10 @@ struct TryStmt : Stmt {
         os << "}";
     }
 };
+// 注：catch 的**异常绑定没有被保存** —— parser.hpp 的 tryStatement() 里
+//     `if (check(TokenKind::IDENTIFIER)) advance();` 直接把绑定名吃掉了，
+//     所以 `catch e { print(e) }` 会生成 C++ "'e' was not declared"。
+//     这是 2026-09-29 实测发现的，见 docs/tech/13 第 10 节。
 
 struct Program {
     std::vector<std::unique_ptr<Stmt>> statements;

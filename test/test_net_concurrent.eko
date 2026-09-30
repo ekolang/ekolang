@@ -1,0 +1,42 @@
+// test_net_concurrent.eko — 冒烟测试：一条监听套接字上 8 个 accept 协程 +
+// 8 个 client 协程，共 16 个协程，绝大多数时刻处于挂起状态。
+//
+// 挂起不占 OS 线程：如果实现是「一个挂起的协程占一个线程」，这 16 个协程
+// 在 Windows 上就要 16 份线程栈预留（默认每线程 2MB reserve），且
+// 8 个协程同时 accept 同一个 listener 会有 7 个被唤醒后再次挂起。
+//
+// 输出是 8 行 "9"，但**顺序不确定**（协程并发写 stdout），所以本文件
+// 刻意不配 .expected，不进精确比对的回归套件；由 run_net_concurrent.ps1
+// 单独校验「退出码 0 + 恰好 8 行」。
+
+func handle(conn) {
+    var data = recv(conn)
+    if data != "" {
+        send(conn, data)
+        handle(conn)
+    } else {
+        close(conn)
+    }
+}
+
+func serve(listener) {
+    var conn = accept(listener)
+    handle(conn)
+}
+
+func client(port) {
+    var conn = dial("127.0.0.1", port)
+    send(conn, "hello-eko")
+    print(len(recv(conn)))
+    close(conn)
+}
+
+var l = listen("127.0.0.1", 0)
+var p = port(l)
+
+var i = 0
+while (i < 8) {
+    go serve(l)
+    go client(p)
+    i = i + 1
+}

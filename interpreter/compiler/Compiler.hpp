@@ -1,9 +1,11 @@
 #ifndef COMPILER_HPP
 #define COMPILER_HPP
 
+#include "../core/Builtins.hpp"
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
 #include <functional>
 #include <cstdint>
 #include <iostream>
@@ -25,7 +27,10 @@ private:
     // ---- 函数表（5.2）----
     struct FunctionInfo {
         std::string name;
-        uint8_t entry;      // 函数首条指令在 bytecode 中的偏移
+        // 函数首条指令在 bytecode 中的偏移。必须是 uint16_t：曾经是 uint8_t，
+        // 于是字节码一过 255 就静默回绕（250+13=263 → 7），函数跳进别的函数体
+        // 执行。见 VMBase::FunctionEntry::entry 的详细说明。
+        uint16_t entry;
         uint8_t arity;      // 形参个数
         uint8_t nlocals;    // 局部变量槽数量（含形参）
         uint8_t upvalueCount; // upvalue 数量
@@ -54,6 +59,18 @@ private:
     std::vector<Token> tokens;
     size_t pos;
 
+    // 顶层（函数之外）声明过的变量名。
+    //
+    // 全局变量在 VM 里是以字符串为键存放的，而函数体内的 storeToName 没法判断
+    // 「这个名字到底是不是全局」—— 它只会 declareLocal 造一个同名局部把全局
+    // 遮蔽掉。于是 `var cnt = 0; func f() { cnt = 1 }` 里的赋值对全局毫无影响
+    // （函数内自洽，函数外看不到），这让「函数修改全局状态」这种最基本的能力
+    // 整个不可用。
+    //
+    // 由 prescanGlobals() 在编译任何语句**之前**预先扫出，不能边编译边登记：
+    // `func f() { cnt = 1 }` 完全可能写在 `var cnt = 0` 之前。
+    std::unordered_set<std::string> globalNames_;
+
     // ---- 错误报告 ----
     struct CompileError {
         size_t line;
@@ -65,9 +82,21 @@ private:
 
     // ---- 循环 break/continue 支持 ----
     struct LoopInfo {
-        size_t loopStart;      // 循环体开始位置（用于 continue）
+        size_t loopStart;      // 循环回边目标（while / range-for 的条件或迭代头）
         size_t exitJumpPatch;  // 需要 patch 的 JUMP_IF_FALSE 偏移（用于 break）
-        std::vector<size_t> breakPatches; // break 跳转的 patch 位置列表
+        std::vector<size_t> breakPatches;    // break 跳转的 patch 位置列表
+        // continue 跳转的 patch 位置列表。continue 的目标在编译循环体时
+        // **还定不下来**：
+        //   - while / range-for：目标是 loopStart（绝对偏移）
+        //   - 三段式 for：update 表达式被从循环体前面摘除、append 到循环体
+        //     **后面**（见 parseFor 的 updateStart / updateCode），所以目标是
+        //     「循环体结束处」，而那要等循环体编完才知道。
+        // 早先这里直接按 loopStart 算 offset，而且用的是只能后退的 OP_LOOP：
+        // 三段式 for 里的 continue 于是跳到条件、跳过 update，条件永不改变，
+        // 循环挂死；即使目标算对了，前向跳转用 OP_LOOP 也会算出负 offset。
+        // 现在统一发一条 OP_JUMP（绝对偏移，前向/后向都行）占位，循环收尾时
+        // 再统一 patch。
+        std::vector<size_t> continuePatches;
     };
     std::vector<LoopInfo> loopStack_;
 
@@ -120,6 +149,17 @@ private:
 
     inline void emit(uint8_t b) { bytecode.push_back(b); }
 
+    // 把一个 int64 常量装进一个新寄存器。切片那侧需要用它来发「缺省端」的
+    // 哨兵值（`a[:]` 的 high = INT64_MAX、`a[:n]` 的 low = 0），那两端没有
+    // 对应的 token 可以走正常的字面量路径。
+    inline uint8_t emitIntConst(int64_t v) {
+        uint8_t reg = allocReg();
+        emit(OP_LOAD_CONST);
+        emit(reg);
+        emit(addConstant(Value::fromInt(v)));
+        return reg;
+    }
+
     inline void emitJump(uint8_t opcode) {
         emit(opcode);
         emit(0);
@@ -132,6 +172,16 @@ private:
         size_t jump = bytecode.size();
         bytecode[jumpPos] = jump & 0xFF;
         bytecode[jumpPos + 1] = (jump >> 8) & 0xFF;
+    }
+
+    // 把若干条 continue 的占位 OP_JUMP 全部指向绝对位置 target。
+    // target 可以落在这些跳转之前（while / range-for）也可以之后（三段式 for
+    // 的 update 段），因为 OP_JUMP 用的是绝对偏移而非相对位移。
+    inline void patchContinues(const std::vector<size_t>& patches, size_t target) {
+        for (size_t cp : patches) {
+            bytecode[cp] = target & 0xFF;
+            bytecode[cp + 1] = (target >> 8) & 0xFF;
+        }
     }
 
     inline uint8_t addConstant(const Value& v) {
@@ -241,17 +291,36 @@ private:
         emit(0);
         emit(0);
         size_t jumpPos = bytecode.size() - 2;
-        uint8_t entry = static_cast<uint8_t>(bytecode.size()); // 函数体真实起点
+        uint16_t entry = static_cast<uint16_t>(bytecode.size()); // 函数体真实起点
 
-        // 提前注册函数，使递归调用（函数体内引用自身）在编译函数体时可见
-        uint8_t idx = static_cast<uint8_t>(functions.size());
+        // 提前注册函数，使递归调用（函数体内引用自身）在编译函数体时可见。
+        //
+        // prescanGlobals 可能已经给这个函数**预留**过槽位（为了让前面定义的
+        // 函数能调它，互相递归要靠这个）。那就复用那个下标，不能再 push ——
+        // 再 push 会让下标错位，前面那些调用打到别的函数上，而且不报错，
+        // 只是结果变得莫名其妙。
+        auto reserved = functionIndex.find(nameTok.text);
+        const bool hasReserved = reserved != functionIndex.end() &&
+                                 reserved->second < functions.size() &&
+                                 functions[reserved->second].entry == 0 &&
+                                 functions[reserved->second].name == nameTok.text;
+        uint8_t idx;
         FunctionInfo info;
         info.name = nameTok.text;
         info.entry = entry;
         info.arity = static_cast<uint8_t>(params.size());
-        functions.push_back(info);
-        functionIndex[nameTok.text] = idx;
-        functionUpvalues.push_back({}); // 为新函数初始化 upvalue 列表
+        if (hasReserved) {
+            idx = reserved->second;
+            functions[idx].entry  = entry;   // 回填真实偏移
+            functions[idx].arity  = info.arity;  // 以实际解析出的形参为准
+            functions[idx].name   = nameTok.text;
+            info = functions[idx];
+        } else {
+            idx = static_cast<uint8_t>(functions.size());
+            functions.push_back(info);
+            functionIndex[nameTok.text] = idx;
+            functionUpvalues.push_back({}); // 为新函数初始化 upvalue 列表
+        }
 
         // 进入新作用域，形参占前 arity 个槽
         Scope saved = scope;
@@ -282,23 +351,24 @@ private:
 
         // 如果在函数体内定义，创建闭包并存为局部变量
         if (scope.inFunction) {
-            uint8_t cloReg = allocReg();
-            // 先加载被捕获的外层变量到连续寄存器
-            std::vector<uint8_t> uvRegs;
+            // 操作数是**外层帧的局部槽号**（不是寄存器号）。VM 侧 op_closure
+            // 拿槽号去取共享单元，装箱初值取自 call_stack 里那个槽当时的值。
+            //
+            // 原来这里先 OP_LOAD_LOCAL 把外层变量的当前值搬进临时寄存器，闭包再
+            // 拷一份存起来 —— 拷的是**快照**，闭包里的写回不到外层，同一个变量的
+            // 两个闭包之间也不共享：
+            //     n := 0
+            //     func inc() { n = n + 1 }   func dec() { n = n - 1 }
+            //     inc(); inc()
+            //     print(n)          // 实测 0，应为 2
             auto& uvs = functionUpvalues[idx];
-            for (uint8_t i = 0; i < uvs.size(); ++i) {
-                uint8_t uvReg = allocReg();
-                uvRegs.push_back(uvReg);
-                emit(OP_LOAD_LOCAL);
-                emit(uvReg);
-                emit(uvs[i].slot);
-            }
+            uint8_t cloReg = allocReg();
             emit(OP_CLOSURE);
             emit(cloReg);
             emit(idx);
             emit(static_cast<uint8_t>(uvs.size()));
-            for (uint8_t reg : uvRegs) {
-                emit(reg); // 源寄存器索引
+            for (size_t i = 0; i < uvs.size(); ++i) {
+                emit(uvs[i].slot);   // 外层帧的局部槽号
             }
             declareLocal(nameTok.text);
             emit(OP_STORE_LOCAL); emit(cloReg); emit(scope.locals[nameTok.text]);
@@ -336,7 +406,7 @@ private:
         emit(0);
         emit(0);
         size_t jumpPos = bytecode.size() - 2;
-        uint8_t entry = static_cast<uint8_t>(bytecode.size());
+        uint16_t entry = static_cast<uint16_t>(bytecode.size());
 
         std::string fullName = className + "." + nameTok.text;
         uint8_t idx = static_cast<uint8_t>(functions.size());
@@ -397,7 +467,7 @@ private:
         if (tok.kind == TokenKind::MINUS) {
             uint8_t v = parseFactor();
             uint8_t dst = allocReg();
-            emit(OP_NEG_FLOAT);
+            emit(OP_NEG_INT);
             emit(dst);
             emit(v);
             return parseIndexPostfix(dst);
@@ -411,7 +481,9 @@ private:
             uint8_t reg = allocReg();
             emit(OP_LOAD_CONST);
             emit(reg);
-            emit(addConstant(Value::fromInt(static_cast<int64_t>(tok.number))));
+            // 用 tok.inum 而不是 static_cast<int64_t>(tok.number)：后者经 double
+            // 中转，超过 2^53 的整数字面量会被舍入（native 后端无此问题）。
+            emit(addConstant(Value::fromInt(tok.inum)));
             return parseIndexPostfix(reg);
         }
         if (tok.kind == TokenKind::FLOAT) {
@@ -459,10 +531,7 @@ private:
             size_t sp = savePos();
             Token peek = nextToken();
             if (peek.kind == TokenKind::LPAREN) {
-                if (tok.text == "len" || tok.text == "has" || tok.text == "append" ||
-                    tok.text == "make" || tok.text == "panic" || tok.text == "recover" ||
-                    tok.text == "new" || tok.text == "delete" || tok.text == "cap" ||
-                    tok.text == "int" || tok.text == "float64" || tok.text == "string") {
+                if (isBuiltinName(tok.text)) {
                     return parseIndexPostfix(parseBuiltinCall(tok.text));
                 }
                 int fn = lookupFunction(tok.text);
@@ -557,6 +626,19 @@ private:
             return parseMapLiteral();
         }
 
+        // 走到这里 = 这个 token 根本不能起一个表达式（`;` `)` `}` `,` `=`
+        // 二元运算符、END 之类）。
+        //
+        // 原实现直接 `return 0`，**不消费、不报错**。于是
+        //     var x = ;
+        // 会被当成 `var x = <寄存器 0 的残留值>`，实测打出 `x=nil` 并继续正常
+        // 运行 —— 少写一个右值，程序却安静地跑起来了，谁也看不出少了东西。
+        // native 侧走的是另一个前端（parser/ast），它对同一段代码会老实报
+        // 「期望表达式」，于是同一个文件两个后端一个通过一个报错。
+        //
+        // 报出来也让 parseStatement 那些「靠 pos 回退来回退」的分支有了终止
+        // 条件：它们最怕的就是解析器既不前进也不报错。
+        reportError("期望表达式（遇到 '" + lexer.kindToString(tok.kind) + "'）");
         return 0;
     }
 
@@ -605,6 +687,40 @@ private:
                 emit(static_cast<uint8_t>(keyIdx));
                 base = dst;
             } else {
+                // `a[low:high]` 切片。OP_SLICE_EXPR 一直存在于 Opcode.hpp 和
+                // VMOptimized 的 dispatch 表里，但**从来没有被发射过** ——
+                // 也没有 AST 节点、没有 parser 产出，所以那条实现是死代码。
+                //
+                // 现在要判断「这是不是切片」，不能像原来那样无条件先
+                // parseExpression()：切片的 low 可以省略，`a[:2]` 会直接在
+                // ':' 上炸。所以先看第一个 token 是不是 ':'。
+                if (peek().kind == TokenKind::COLON) {
+                    nextToken(); // 消费 ':'
+                    uint8_t highReg;
+                    if (peek().kind == TokenKind::RBRACKET) {
+                        // `a[:]` —— high 缺省。给一个「长度足够大」的值，
+                        // VM 侧会再夹到实际长度（`if (high > arr->length) high =
+                        // arr->length`），所以这里传什么都行，但传一个有
+                        // 明确含义的哨兵比传 0 好 —— 传 0 会让 `a[:]` 变成空切片。
+                        //
+                        // 用 INT64_MAX：它同时表达「没上限」且不会溢出。
+                        highReg = emitIntConst(INT64_MAX);
+                    } else {
+                        highReg = parseExpression();
+                    }
+                    if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
+                    // `a[1:]` 的 low 是 1，走不到这里；low 缺省只在 `a[:n]`
+                    // 出现，那种情况第一个 token 就是 ':'，low 取 0。
+                    uint8_t lowReg = emitIntConst(0);
+                    uint8_t dst = allocReg();
+                    emit(OP_SLICE_EXPR);
+                    emit(dst);
+                    emit(base);
+                    emit(lowReg);
+                    emit(highReg);
+                    base = dst;
+                    continue;
+                }
                 uint8_t idxReg = parseExpression();
                 if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
                 uint8_t dst = allocReg();
@@ -624,7 +740,18 @@ private:
         if (peek().kind != TokenKind::RBRACKET) {
             for (;;) {
                 elems.push_back(parseExpression());
-                if (peek().kind == TokenKind::COMMA) { nextToken(); continue; }
+                if (peek().kind == TokenKind::COMMA) {
+                    nextToken();
+                    // 允许尾逗号：[1, 2, 3,] 与 [1, 2, 3] 等价。
+                    //
+                    // 这里必须停下。否则会对 ']' 再跑一次 parseExpression()，
+                    // 那次调用会把 ']' 吃掉，接着下面的收尾 nextToken() 又吞掉
+                    // 下一条语句的首 token，解析就此错位——症状是「数组后面那条
+                    // 语句报 unexpected token '('」，错误行号指向完全无关的地方；
+                    // 当元素本身是数组（嵌套）时错位会打转成挂死、无任何输出。
+                    if (peek().kind == TokenKind::RBRACKET) break;
+                    continue;
+                }
                 break;
             }
         }
@@ -663,7 +790,11 @@ private:
                     // 容错：跳过非字符串键
                     nextToken();
                     if (peek().kind == TokenKind::COLON) nextToken();
-                    if (peek().kind == TokenKind::COMMA) { nextToken(); continue; }
+                    if (peek().kind == TokenKind::COMMA) {
+                        nextToken();
+                        if (peek().kind == TokenKind::RBRACE) break;  // 尾逗号
+                        continue;
+                    }
                     break;
                 }
                 std::string key = nextToken().text;
@@ -674,13 +805,21 @@ private:
                 emit(map);
                 emit(static_cast<uint8_t>(keyIdx));
                 emit(val);
-                if (peek().kind == TokenKind::COMMA) { nextToken(); continue; }
+                if (peek().kind == TokenKind::COMMA) {
+                    nextToken();
+                    if (peek().kind == TokenKind::RBRACE) break;  // 允许尾逗号
+                    continue;
+                }
                 break;
             }
         }
         if (nextToken().kind != TokenKind::RBRACE) { /* 容错 */ }
         return map;
     }
+
+    // 内置函数名表。编译器（是否走 parseBuiltinCall）与语义分析器
+    // （是否报 "not declared"）共用 Builtins.hpp 里的唯一一份清单。
+    static bool isBuiltinName(const std::string& n) { return ekoIsBuiltin(n); }
 
     inline uint8_t parseBuiltinCall(const std::string& name) {
         // 特殊处理 make(chan T, size)
@@ -722,11 +861,20 @@ private:
             emit(dst);
             emit(argRegs[0]);
         } else if (name == "has" && argRegs.size() >= 2) {
+            // OP_HAS dst objReg keyReg —— 三个操作数，key 是**寄存器**。
+            //
+            // 此前这里只发了两个操作数，第三个（key）根本没发：
+            //   - VMOptimized 的 op_has 把缺失的字节当成下一条指令读 => 指令流错位
+            //   - 对 map 它把该字节当**常量池下标**用 constants[keyIdx].getObject()
+            //     => 拿到垃圾再 key->c_str() => 0xC0000005 访问冲突
+            //
+            // 正确语义见 VM.hpp:963 的影子实现：key 是寄存器，
+            // 用 valueToString(registers[keyReg]) 取字符串。
+            // 本表 operandCount(0x90) 早就写的是 3，编译器是唯一对不上的一处。
             emit(OP_HAS);
             emit(dst);
             emit(argRegs[0]);
-            // 第二个参数是 key，但 OP_HAS 需要从 constants 取
-            // 简化：直接用第二个参数
+            emit(argRegs[1]);
         } else if (name == "append" && argRegs.size() >= 2) {
             emit(OP_APPEND);
             emit(dst);
@@ -765,8 +913,21 @@ private:
             emit(argRegs[0]);
             return 0; // panic 不返回
         } else if (name == "recover") {
-            emit(OP_RECOVER);
+            // recover() 是**结构性死代码**，2026-09-29 起改为明确报错。
+            //
+            // 原因：op_recover（VMOptimized.hpp）读的 panic_value **全仓库从未被赋值** ——
+            // 只有 op_recover 自己读它和清零。即便 op_panic 记了值也没用，因为
+            // op_panic 的注释自己承认：panic 时 defer 栈**不执行**，直接
+            // `running = false; return 1` 程序就终止了。而 recover 只在 defer 里才拿得到值。
+            //
+            // 所以在补上「panic 时执行 defer 栈 + 栈展开」之前，
+            // recover() 永远只能返回 nil —— 静默给用户一个假象。
+            // 这里改成编译期明确报错，用户至少能拿到信号。
+            reportError("recover() 尚不可用：panic 目前直接终止程序，"
+                        "不支持 defer 栈展开，因此取不到 panic 值");
+            emit(OP_LOAD_CONST);
             emit(dst);
+            emit(addConstant(Value::fromNil()));
         } else if (name == "new") {
             // new(Type) - 创建零值对象
             emit(OP_STRUCT_NEW);
@@ -795,6 +956,88 @@ private:
             emit(OP_FLOAT_TO_STRING);
             emit(dst);
             emit(argRegs[0]);
+        } else if (name == "listen" && argRegs.size() >= 2) {
+            // listen(host, port) -> Socket（监听套接字）
+            emit(OP_SOCK_LISTEN);
+            emit(dst);
+            emit(argRegs[0]);   // host
+            emit(argRegs[1]);   // port
+        } else if (name == "dial" && argRegs.size() >= 2) {
+            // dial(host, port) -> Socket（已连接的客户端套接字）
+            emit(OP_SOCK_DIAL);
+            emit(dst);
+            emit(argRegs[0]);
+            emit(argRegs[1]);
+        } else if (name == "accept" && argRegs.size() >= 1) {
+            // accept(listener) -> Socket。**可挂起**：没有连接时交还 OS 线程，
+            // 由 NetPoller 在 fd 就绪时唤醒该协程。
+            emit(OP_SOCK_ACCEPT);
+            emit(dst);
+            emit(argRegs[0]);
+        } else if (name == "recv" && argRegs.size() >= 1) {
+            // recv(conn) -> String（对端关闭时返回空串）。**可挂起**
+            emit(OP_SOCK_READ);
+            emit(dst);
+            emit(argRegs[0]);
+        } else if (name == "send" && argRegs.size() >= 2) {
+            // send(conn, data) -> int（写入字节数）。缓冲区满时**可挂起**
+            emit(OP_SOCK_WRITE);
+            emit(dst);
+            emit(argRegs[0]);
+            emit(argRegs[1]);
+        } else if (name == "close" && argRegs.size() >= 1) {
+            // close(sock) 无返回值，所以只发 1 个操作数。
+            //
+            // 这里曾经多发了一个 dst 占位 0，而 op_sock_close 只读 1 个操作数：
+            // 多出来的那个字节会被下一轮 DISPATCH 当成 opcode 取指分发，
+            // 症状是解释循环跳进垃圾地址、进程 0xC0000005 崩溃。
+            // 手写 opcode 时务必保证「发射的操作数个数 == 处理函数 readByte 次数」。
+            emit(OP_SOCK_CLOSE);
+            emit(argRegs[0]);
+        } else if (name == "port" && argRegs.size() >= 1) {
+            // port(sock) -> int（实际绑定的端口，port=0 时由系统分配）
+            emit(OP_SOCK_PORT);
+            emit(dst);
+            emit(argRegs[0]);
+        } else if (name == "yield") {
+            // yield() 协作式让出 CPU（对应 Go 的 runtime.Gosched）
+            emit(OP_TASK_YIELD);
+        } else if (name == "tasks" && argRegs.empty()) {
+            // tasks() -> int 当前活跃协程数（调试用）
+            emit(OP_TASK_COUNT);
+            emit(dst);
+        } else if (int want = ekoMathArity(name)) {
+            // libm 数学内建。发 OP_NATIVE1 / OP_NATIVE2，函数名作为字符串常量
+            // 进常量池，由 VM 侧的 op_native1/op_native2 查表分发。
+            //
+            // 这里**必须**校验实参个数，不能像上面 `cap` 那样静默降级成别的
+            // 内建：mathArity 从 Builtins.hpp 拿，和 ekoIsBuiltin 同源，所以
+            // 一旦名字在这张表里而 arity 不符，那是真 bug 或者用户写错了，
+            // 两条都得报出来。静默发一个 nil 会让 sqrt(x, y) 变成「返回 nil」，
+            // 错误要到几千行之后的某次比较才炸出来。
+            if (static_cast<int>(argRegs.size()) != want) {
+                reportError("'" + name + "' expects " + std::to_string(want) +
+                            " argument(s), got " + std::to_string(argRegs.size()));
+                emit(OP_LOAD_CONST);
+                emit(dst);
+                emit(addConstant(Value::fromNil()));
+                return dst;
+            }
+            // 操作数个数是**固定**的：OP_NATIVE1 恒 2 个（arg0 + nameIdx），
+            // OP_NATIVE2 恒 3 个。VMOptimized 侧无条件 readByte 同样多次，
+            // 少发一个就会让下一个字节被当 opcode 分发 —— 见上面 close 的注释。
+            uint8_t nameIdx = addStringConstant(name);
+            if (want == 1) {
+                emit(OP_NATIVE1);
+                emit(dst);
+                emit(argRegs[0]);
+            } else {
+                emit(OP_NATIVE2);
+                emit(dst);
+                emit(argRegs[0]);
+                emit(argRegs[1]);
+            }
+            emit(nameIdx);
         } else {
             // 未知内置函数，生成 nil
             emit(OP_LOAD_CONST);
@@ -804,7 +1047,17 @@ private:
         return dst;
     }
 
-    inline uint8_t parseCall(const std::string& /*calleeName*/, uint8_t calleeFn) {
+    // 形参/实参个数一致性检查。报错而不是静默补齐或截断 ——
+    // 理由见 parseCall 里那段注释。
+    inline void checkArity(const std::string& name, uint8_t fnIdx, size_t argc) {
+        if (fnIdx >= functions.size()) return;
+        size_t want = functions[fnIdx].arity;
+        if (argc == want) return;
+        reportError("函数 '" + name + "' 需要 " + std::to_string(want) +
+                    " 个参数，但传入了 " + std::to_string(argc) + " 个");
+    }
+
+    inline uint8_t parseCall(const std::string& calleeName, uint8_t calleeFn) {
         // 已读取 '('，解析实参列表
         std::vector<uint8_t> argRegs;
         Token t = nextToken();
@@ -818,6 +1071,24 @@ private:
                 if (sep.kind != TokenKind::COMMA) break;
             }
         }
+
+        // 实参个数必须和形参一致，在**编译期**报，不要拖到运行时。
+        //
+        // 原来这里什么都不查，于是：
+        //     func one(a) { return a }
+        //     print(one(1, 2, 3))     实测打印 1 —— 多出来的实参被静默丢弃
+        // 多丢的那个既不报错也不参与运算，看起来像「函数真的收到了三个参数」，
+        // 写错了参数个数却完全无声，这类 bug 往往要到线上数据不对才发现。
+        //
+        // 少传更糟：VM 侧 op_call 的 call_cache 路径在 arity 不符时报
+        // "arity mismatch (expected 3, got 0)" 然后**返回 0**，也就是
+        // 把「程序出错」当成「程序正常结束」，进程退出码还是 0。
+        // native 那边则是 g++ 报 too many/few arguments，编译期就失败。
+        // 两边一个静默吞、一个编译失败，是差分测试里最难解释的一类分歧。
+        //
+        // calleeFn 可能是 prescanGlobals 预留的空槽（entry==0，函数体还没编），
+        // 那种槽位的 arity 也是 prescan 按形参个数数出来的，可信，照查。
+        checkArity(calleeName, calleeFn, argRegs.size());
 
         // 按从左到右顺序压栈（被调者按 LIFO 弹出，得到正确顺序）
         for (size_t i = 0; i < argRegs.size(); i++) {
@@ -870,7 +1141,7 @@ private:
             if (tok.kind == TokenKind::STAR || tok.kind == TokenKind::SLASH) {
                 uint8_t right = parseFactor();
                 uint8_t result = allocReg();
-                emit(tok.kind == TokenKind::STAR ? OP_MUL_FLOAT : OP_DIV_FLOAT);
+                emit(tok.kind == TokenKind::STAR ? OP_MUL_INT : OP_DIV_INT);
                 emit(result);
                 emit(left);
                 emit(right);
@@ -928,7 +1199,7 @@ private:
             if (tok.kind == TokenKind::PLUS || tok.kind == TokenKind::MINUS) {
                 uint8_t right = parseTerm();
                 uint8_t result = allocReg();
-                emit(tok.kind == TokenKind::PLUS ? OP_ADD_FLOAT : OP_SUB_FLOAT);
+                emit(tok.kind == TokenKind::PLUS ? OP_ADD_INT : OP_SUB_INT);
                 emit(result);
                 emit(left);
                 emit(right);
@@ -973,35 +1244,45 @@ private:
 
     inline uint8_t parseOr() {
         uint8_t left = parseAnd();
-        size_t sp = savePos();
-        Token tok = nextToken();
-        if (tok.kind == TokenKind::OR) {
+        // 必须是循环而不是「只看一次」：曾经只处理一个 || 就 restorePos 返回，
+        // 于是 `a || b || c` 解析完 `a || b` 便把 `|| c` 留在 token 流里，
+        // 报 "unexpected token '||' at statement level"。|| / && 都是左结合。
+        for (;;) {
+            size_t sp = savePos();
+            Token tok = nextToken();
+            if (tok.kind != TokenKind::OR) {
+                restorePos(sp);
+                break;
+            }
             uint8_t right = parseAnd();
             uint8_t result = allocReg();
             emit(OP_OR);
             emit(result);
             emit(left);
             emit(right);
-            return result;
+            left = result;
         }
-        restorePos(sp);
         return left;
     }
 
     inline uint8_t parseAnd() {
         uint8_t left = parseNot();
-        size_t sp = savePos();
-        Token tok = nextToken();
-        if (tok.kind == TokenKind::AND) {
+        // 同 parseOr：左结合的循环，理由见上。
+        for (;;) {
+            size_t sp = savePos();
+            Token tok = nextToken();
+            if (tok.kind != TokenKind::AND) {
+                restorePos(sp);
+                break;
+            }
             uint8_t right = parseNot();
             uint8_t result = allocReg();
             emit(OP_AND);
             emit(result);
             emit(left);
             emit(right);
-            return result;
+            left = result;
         }
-        restorePos(sp);
         return left;
     }
 
@@ -1030,19 +1311,41 @@ private:
     // ---- 语句解析 ----
 
     inline void parsePrint() {
-        // 兼容 print expr; 与 print(expr); 两种写法
+        // 兼容三种写法：
+        //   print expr;      无括号
+        //   print(expr);     单个实参
+        //   print(a, b, c);  多实参，同行输出、实参间一个空格
+        //
+        // 多实参靠「末位走 OP_PRINT（带换行）、其余走 OP_PRINT_ARG
+        // （带空格不换行）」实现，所以 print(1, 2, 3) 输出 "1 2 3\n"。
+        // 尾逗号 print(a, b,) 也接受。
         Token t = nextToken();
-        if (t.kind != TokenKind::LPAREN) {
+        bool hadParen = (t.kind == TokenKind::LPAREN);
+        if (!hadParen) {
             pos--; // 回退，表达式从当前 token 开始（无括号形式）
         }
-        uint8_t reg = parseExpression();
-        emit(OP_PRINT);
-        emit(reg);
-        Token after = nextToken();
-        if (after.kind == TokenKind::RPAREN) {
-            // 带括号形式：消费可选的 )
-        } else {
-            pos--;
+
+        for (;;) {
+            uint8_t reg = parseExpression();
+            bool isLast = true;
+            if (peek().kind == TokenKind::COMMA) {
+                nextToken();
+                // 尾逗号：吃掉逗号后若紧跟 ')'，则本实参仍是末位
+                // （print(1, 2, 3,) 的 3 仍要正常输出）。
+                isLast = (peek().kind == TokenKind::RPAREN);
+            }
+            if (isLast) {
+                emit(OP_PRINT);   // 末位：换行收尾
+                emit(reg);
+                break;
+            }
+            emit(OP_PRINT_ARG);   // 非末位：空格分隔，继续
+            emit(reg);
+        }
+
+        // 消费收尾括号
+        if (hadParen) {
+            if (nextToken().kind != TokenKind::RPAREN) { /* 容错 */ }
         }
         if (nextToken().kind != TokenKind::SEMICOLON) pos--;
     }
@@ -1115,6 +1418,16 @@ private:
 
     // Go 风格 defer 语句
     inline void parseDefer() {
+        // defer 只能出现在函数体内。Go 同样禁止顶层 defer（一个「函数体」
+        // 在 Go 里是包级的 init/正文，不属于任何函数，defer 无处可挂）。
+        //
+        // 原实现在这里不报错：编译器照发 OP_DEFER_PUSH，VM 侧发现 frames 为空
+        // 就把函数索引塞进一个没人读的 VM 级 defer_stack，于是顶层 defer
+        // **静默不执行** —— 写的人以为它会在程序结束前跑一次。
+        // 与其静默丢弃，不如在编译期说清楚。
+        if (!scope.inFunction) {
+            reportError("'defer' 只能出现在函数体内");
+        }
         // defer 后跟函数调用
         Token tok = nextToken();
         if (tok.kind == TokenKind::IDENTIFIER) {
@@ -1122,17 +1435,27 @@ private:
             if (peekTk.kind == TokenKind::LPAREN) {
                 int fn = lookupFunction(tok.text);
                 if (fn >= 0) {
-                    // 解析参数列表并逐个 PUSH
+                    // 解析参数列表并逐个 PUSH。
+                    //
+                    // 实参**在 defer 语句处求值**（Go 语义），所以这里 PUSH
+                    // 出来的值会被 OP_DEFER_POP 收进 defer 记录，而不是丢掉。
+                    // 原实现 PUSH 完就再没人碰那些槽：defer 调用按 argc=0 建帧，
+                    // 于是 `defer close(fd)` 里的 fd 恒为 nil。压上去的值会一直
+                    // 留在 call_stack 上直到函数返回被 resize 掉 —— 不会破坏帧，
+                    // 但参数丢失是实打实的。
+                    uint8_t argc = 0;
                     Token p = peek();
                     while (p.kind != TokenKind::RPAREN && p.kind != TokenKind::END) {
                         uint8_t argReg = parseExpression();
                         emit(OP_PUSH); emit(argReg);
+                        argc++;
                         p = peek();
                         if (p.kind == TokenKind::COMMA) { nextToken(); p = peek(); }
                     }
                     if (p.kind == TokenKind::RPAREN) nextToken(); // consume ')'
                     emit(OP_DEFER_PUSH);
                     emit(static_cast<uint8_t>(fn));
+                    emit(argc);
                 } else {
                     // 未识别的函数，跳过参数列表
                     int depth = 1;
@@ -1170,10 +1493,28 @@ private:
         uint8_t idx = static_cast<uint8_t>(functions.size());
         FunctionInfo info;
         info.name = fullName;
-        info.entry = static_cast<uint8_t>(bytecode.size());
         info.arity = 0;
         functions.push_back(info);
         functionIndex[nameTok.text] = idx;
+
+        // 关键：先把整个 struct 体**跳过去**，再发射它。
+        //
+        // 此前这里是无条件内联发射，而体里带着一句 OP_RETURN ——
+        // 于是这句 OP_RETURN 把**外层函数**提前返回了：
+        //
+        //     print(1)
+        //     struct P { x int }
+        //     print(2)      <- 静默消失，无报错无警告
+        //
+        // 顶层时它结束 main，函数里时它结束那个函数。是「静默的死代码」，
+        // 没有任何信号，比崩溃更难查。实测见 13 步文档 §4.3。
+        //
+        // 现在：entry 仍然指向 OP_STRUCT_NEW（万一将来有人真的调它也还对），
+        // 但正常执行流会从 struct 体上跳过去，语句不再被截断。
+        emitJump(OP_JUMP);
+        size_t jumpOverStruct = bytecode.size() - 2;
+
+        info.entry = static_cast<uint16_t>(bytecode.size());
 
         // 生成 struct_new 指令
         emit(OP_STRUCT_NEW);
@@ -1187,6 +1528,9 @@ private:
 
         info.nlocals = 0;
         functions[idx] = info;
+
+        // 跳过整个 struct 体，落到下一条语句
+        patchJump(jumpOverStruct);
     }
 
     // Go 风格 type 定义（简化为类型别名）
@@ -1303,22 +1647,8 @@ private:
         if (nextToken().kind != TokenKind::ASSIGN) return;
         uint8_t valReg = parseExpression();
 
-        int local = lookupLocal(name.text);
-        if (scope.inFunction && local >= 0) {
-            emit(OP_STORE_LOCAL);
-            emit(valReg);
-            emit(static_cast<uint8_t>(local));
-        } else if (scope.inFunction) {
-            // 函数内未声明为形参的 var：作为新局部变量
-            uint8_t slot = declareLocal(name.text);
-            emit(OP_STORE_LOCAL);
-            emit(valReg);
-            emit(slot);
-        } else {
-            emit(OP_STORE_GLOBAL);
-            emit(valReg);
-            emit(addStringConstant(name.text));
-        }
+        if (!scope.inFunction) globalNames_.insert(name.text);
+        storeToName(name.text, valReg);
         if (nextToken().kind != TokenKind::SEMICOLON) pos--;
     }
 
@@ -1419,10 +1749,13 @@ private:
         emit(0);
         size_t exitJump = bytecode.size() - 2;
 
-        loopStack_.push_back({loopStart, exitJump, {}});
+        loopStack_.push_back({loopStart, exitJump, {}, {}});
         parseBlockOrStatement(); // 循环体
         LoopInfo li = loopStack_.back();
         loopStack_.pop_back();
+
+        // continue 目标 = 循环头（重新求值条件）
+        patchContinues(li.continuePatches, loopStart);
 
         emitJump(OP_LOOP);
         size_t loopJump = bytecode.size() - 2;
@@ -1432,11 +1765,7 @@ private:
 
         patchJump(exitJump);
         // patch 所有 break 跳转到 exit 之后
-        for (size_t bp : li.breakPatches) {
-            size_t target = bytecode.size();
-            bytecode[bp] = target & 0xFF;
-            bytecode[bp + 1] = (target >> 8) & 0xFF;
-        }
+        patchContinues(li.breakPatches, bytecode.size());
     }
 
     inline void parseFor() {
@@ -1493,10 +1822,14 @@ private:
         emit(0);
         emit(0);
         size_t exitJump = bytecode.size() - 2;
-        loopStack_.push_back({loopStart, exitJump, {}});
+        loopStack_.push_back({loopStart, exitJump, {}, {}});
         parseBlockOrStatement();                             // body
         LoopInfo li = loopStack_.back();
         loopStack_.pop_back();
+        // continue 目标 = updateCode 的落点。updateCode 是 append 到末尾的
+        // （不是放回 updateStart），所以它的位置就是「循环体刚结束处」，也就是
+        // 此刻的 bytecode.size()。continue 必须先跑 update 再回条件。
+        patchContinues(li.continuePatches, bytecode.size());
         bytecode.insert(bytecode.end(), updateCode.begin(), updateCode.end());
         emitJump(OP_LOOP);
         size_t loopJump = bytecode.size() - 2;
@@ -1505,16 +1838,18 @@ private:
         bytecode[loopJump + 1] = (loopDist >> 8) & 0xFF;
         patchJump(exitJump);
         // patch 所有 break 跳转
-        for (size_t bp : li.breakPatches) {
-            size_t target = bytecode.size();
-            bytecode[bp] = target & 0xFF;
-            bytecode[bp + 1] = (target >> 8) & 0xFF;
-        }
+        patchContinues(li.breakPatches, bytecode.size());
     }
 
     inline void parseForRangeGo(const std::string& firstVar, const std::vector<std::string>& extraVars) {
         // Already consumed: firstVar := range
         uint8_t collectionReg = parseExpression();
+        // 「{」在这里被消费掉了，所以下面必须直接调 parseBlock()。曾经错调
+        // parseBlockOrStatement()，它会再取一个 token 发现不是「{」就只解析
+        // 一条语句就返回，于是花括号里的其余语句和结尾的「}」全部泄漏到外层
+        // 报 "unexpected token '}' at statement level" —— 也就是说整个
+        // `for x := range c { ... }` 语法从来没通过编译（仓库自带的
+        // test_range.eko 就编译不过，只因它没有 .expected 而从未被跑到）。
         if (nextToken().kind != TokenKind::LBRACE) return;
 
         // Allocate iterator register pair: iterReg + counterSlot
@@ -1539,11 +1874,13 @@ private:
             // Store key and value
             storeToName(firstVar, keyReg);
             storeToName(extraVars[0], valReg);
-            // Body
-            loopStack_.push_back({loopStart, endJump, {}});
-            parseBlockOrStatement();
+            // Body（「{」已在上方消费，故用 parseBlock）
+            loopStack_.push_back({loopStart, endJump, {}, {}});
+            parseBlock();
             LoopInfo li = loopStack_.back();
             loopStack_.pop_back();
+            // continue 目标 = 迭代头（重新取下一个元素）
+            patchContinues(li.continuePatches, loopStart);
             // Loop back
             emitJump(OP_LOOP);
             size_t loopJump = bytecode.size() - 2;
@@ -1552,11 +1889,7 @@ private:
             bytecode[loopJump + 1] = (loopDist >> 8) & 0xFF;
             // Patch end jump
             patchJump(endJump);
-            for (size_t bp : li.breakPatches) {
-                size_t target = bytecode.size();
-                bytecode[bp] = target & 0xFF;
-                bytecode[bp + 1] = (target >> 8) & 0xFF;
-            }
+            patchContinues(li.breakPatches, bytecode.size());
         } else {
             // for v := range ...
             uint8_t valReg = allocReg();
@@ -1565,11 +1898,13 @@ private:
             emit(0); emit(0); // placeholder for endOffset
             // Store value
             storeToName(firstVar, valReg);
-            // Body
-            loopStack_.push_back({loopStart, endJump, {}});
-            parseBlockOrStatement();
+            // Body（「{」已在上方消费，故用 parseBlock）
+            loopStack_.push_back({loopStart, endJump, {}, {}});
+            parseBlock();
             LoopInfo li = loopStack_.back();
             loopStack_.pop_back();
+            // continue 目标 = 迭代头（重新取下一个元素）
+            patchContinues(li.continuePatches, loopStart);
             // Loop back
             emitJump(OP_LOOP);
             size_t loopJump = bytecode.size() - 2;
@@ -1578,11 +1913,7 @@ private:
             bytecode[loopJump + 1] = (loopDist >> 8) & 0xFF;
             // Patch end jump
             patchJump(endJump);
-            for (size_t bp : li.breakPatches) {
-                size_t target = bytecode.size();
-                bytecode[bp] = target & 0xFF;
-                bytecode[bp + 1] = (target >> 8) & 0xFF;
-            }
+            patchContinues(li.breakPatches, bytecode.size());
         }
     }
 
@@ -1592,6 +1923,17 @@ private:
         int depth = 1; // 进入本块时“{”已由调用方消费，深度从 1 起算
         while (pos < tokens.size()) {
             if (++_bg > tokens.size() * 16 + 64) break;
+            // 一旦有编译错误就停止解析。
+            //
+            // 原来的 `break` 兜底是**静默**的：解析器卡住时它只是跳出循环，
+            // 而此时块里后面的语句一条都没被编译。配合 parseStatement 里若干
+            // 「不消费 token 就返回」的分支（裸标识符 / 未定义函数调用），
+            // 症状是整个块的语句凭空消失，只留下一句指不到根因的
+            // "parse stuck in infinite loop"。
+            //
+            // 现在那些分支会先 reportError，所以这里可以在第一个错误处停下：
+            // 顶层 compile() 本来就是这么做的，块内保持一致，别让错误级联。
+            if (hasError_) return;
             Token tok = nextToken();
             if (tok.kind == TokenKind::LBRACE) {
                 // 嵌套块：递归交给 parseStatement（其内部会再次调用 parseBlock，各自独立计深度）
@@ -1627,46 +1969,69 @@ private:
     }
 
     static Opcode compoundToOp(TokenKind k, bool /*isFloat*/) {
-        if (k == TokenKind::PLUS_ASSIGN) return OP_ADD_FLOAT;
-        if (k == TokenKind::MINUS_ASSIGN) return OP_SUB_FLOAT;
-        if (k == TokenKind::STAR_ASSIGN) return OP_MUL_FLOAT;
-        if (k == TokenKind::SLASH_ASSIGN) return OP_DIV_FLOAT;
-        return OP_ADD_FLOAT;
+        if (k == TokenKind::PLUS_ASSIGN) return OP_ADD_INT;
+        if (k == TokenKind::MINUS_ASSIGN) return OP_SUB_INT;
+        if (k == TokenKind::STAR_ASSIGN) return OP_MUL_INT;
+        if (k == TokenKind::SLASH_ASSIGN) return OP_DIV_INT;
+        return OP_ADD_INT;
+    }
+
+    // 决定给 name 存值时该发哪条指令，out 传出槽位/索引：
+    //   0 = STORE_LOCAL（out 是局部槽）   1 = STORE_UPVALUE（out 是 upvalue 索引）
+    //   2 = STORE_GLOBAL（out 未用）
+    // 优先级：局部 > upvalue（外层函数捕获）> 已登记的全局 > 新局部。
+    // 「已登记的全局」这一档是 prescanGlobals() 带来的；缺了它，函数体里的
+    // `cnt = 1` 会 declareLocal 出一个遮蔽全局的同名局部，赋值对全局无效。
+    int resolveStoreTarget(const std::string& name, uint8_t& out) {
+        int local = lookupLocal(name);
+        if (local >= 0) {
+            out = static_cast<uint8_t>(local);
+            return 0;
+        }
+        if (!scopeChain.empty()) {
+            auto uv = lookupInChain(name);
+            if (uv.found) {
+                out = addUpvalue(static_cast<uint8_t>(uv.scopeDepth), uv.slot, true);
+                return 1;
+            }
+        }
+        if (globalNames_.count(name)) {
+            out = 0;
+            return 2;
+        }
+        if (scope.inFunction) {
+            out = declareLocal(name);
+            return 0;
+        }
+        out = 0;
+        return 2;
     }
 
     void storeToName(const std::string& name, uint8_t valReg) {
-        int local = lookupLocal(name);
-        if (scope.inFunction && local >= 0) {
-            emit(OP_STORE_LOCAL); emit(valReg); emit(static_cast<uint8_t>(local));
-        } else if (!scopeChain.empty()) {
-            // 检查是否是外层作用域变量（upvalue）
-            auto uv = lookupInChain(name);
-            if (uv.found) {
-                uint8_t uvIdx = addUpvalue(static_cast<uint8_t>(uv.scopeDepth), uv.slot, true);
-                emit(OP_STORE_UPVALUE); emit(uvIdx); emit(valReg);
-            } else if (scope.inFunction) {
-                uint8_t slot = declareLocal(name);
-                emit(OP_STORE_LOCAL); emit(valReg); emit(slot);
-            } else {
-                emit(OP_STORE_GLOBAL); emit(valReg); emit(addStringConstant(name));
-            }
-        } else if (scope.inFunction) {
-            uint8_t slot = declareLocal(name);
-            emit(OP_STORE_LOCAL); emit(valReg); emit(slot);
-        } else {
-            emit(OP_STORE_GLOBAL); emit(valReg); emit(addStringConstant(name));
+        uint8_t slot = 0;
+        switch (resolveStoreTarget(name, slot)) {
+            case 0: emit(OP_STORE_LOCAL);   emit(valReg); emit(slot); break;
+            case 1: emit(OP_STORE_UPVALUE); emit(slot);  emit(valReg); break;
+            default: emit(OP_STORE_GLOBAL); emit(valReg); emit(addStringConstant(name)); break;
+        }
+    }
+
+    // load 侧的对应物，判定规则必须和 resolveStoreTarget 一致，否则会出现
+    // 「从全局读、往局部写」这种读写不匹配（读旧值、丢掉新值）。
+    // 0 = LOAD_LOCAL, 1 = LOAD_UPVALUE, 2 = LOAD_GLOBAL
+    void loadName(const std::string& name, uint8_t dst) {
+        uint8_t slot = 0;
+        switch (resolveStoreTarget(name, slot)) {
+            case 0: emit(OP_LOAD_LOCAL);   emit(dst); emit(slot); break;
+            case 1: emit(OP_LOAD_UPVALUE); emit(dst); emit(slot); break;
+            default: emit(OP_LOAD_GLOBAL); emit(dst); emit(addStringConstant(name)); break;
         }
     }
 
     void parseCompoundAssign(const std::string& name, TokenKind opKind) {
         // 注意：调用方（parseStatement 的 IDENTIFIER 分支）已消费复合赋值符
         uint8_t cur = allocReg();
-        int local = lookupLocal(name);
-        if (scope.inFunction && local >= 0) {
-            emit(OP_LOAD_LOCAL); emit(cur); emit(static_cast<uint8_t>(local));
-        } else {
-            emit(OP_LOAD_GLOBAL); emit(cur); emit(addStringConstant(name));
-        }
+        loadName(name, cur);
         uint8_t rhs = parseExpression();
         uint8_t dst = allocReg();
         emit(compoundToOp(opKind, false)); emit(dst); emit(cur); emit(rhs);
@@ -1676,12 +2041,7 @@ private:
     void parseIndexAssignment(const std::string& name) {
         // 注意：调用方（parseStatement 的 IDENTIFIER 分支）已消费 '['
         uint8_t base = allocReg();
-        int local = lookupLocal(name);
-        if (scope.inFunction && local >= 0) {
-            emit(OP_LOAD_LOCAL); emit(base); emit(static_cast<uint8_t>(local));
-        } else {
-            emit(OP_LOAD_GLOBAL); emit(base); emit(addStringConstant(name));
-        }
+        loadName(name, base);
         bool isMap = false;
         uint8_t keyIdx = 0;
         uint8_t idxReg = 0;
@@ -1713,6 +2073,11 @@ private:
             emit(OP_SET_FIELD); emit(base); emit(keyIdx); emit(val);
         } else {
             emit(OP_SET_ELEM); emit(base); emit(idxReg); emit(val);
+            // SET_ELEM 可能在越界时扩容，并把**新数组**写回 base 寄存器。
+            // 必须再存回变量，否则 `var b = []; b[0] = 5` 写的是那个没人引用的
+            // 新数组，b 自己还是原来那个空的。map 走的是上面的 SET_FIELD，
+            // 不经过这里，所以这条 storeToName 不会影响映射。
+            storeToName(name, base);
         }
     }
 
@@ -1880,11 +2245,12 @@ private:
             if (loopStack_.empty()) {
                 reportError("'continue' outside of loop");
             } else {
-                emitJump(OP_LOOP);
-                size_t contJump = bytecode.size() - 2;
-                size_t loopDist = bytecode.size() - loopStack_.back().loopStart;
-                bytecode[contJump] = loopDist & 0xFF;
-                bytecode[contJump + 1] = (loopDist >> 8) & 0xFF;
+                // OP_JUMP 是绝对偏移，前向/后向都能跳。目标在循环收尾时才
+                // 确定（见 LoopInfo::continuePatches 的说明），所以先占位。
+                emit(OP_JUMP);
+                emit(0);
+                emit(0);
+                loopStack_.back().continuePatches.push_back(bytecode.size() - 2);
             }
             if (nextToken().kind != TokenKind::SEMICOLON) pos--;
         } else if (tok.kind == TokenKind::LBRACE) {
@@ -1893,12 +2259,15 @@ private:
             size_t sp = savePos();
             Token peek = nextToken();
             if (peek.kind == TokenKind::LPAREN) {
-                if (tok.text == "len" || tok.text == "has" || tok.text == "append" ||
-                    tok.text == "make" || tok.text == "panic" || tok.text == "recover" ||
-                    tok.text == "new" || tok.text == "delete" || tok.text == "cap" ||
-                    tok.text == "int" || tok.text == "float64" || tok.text == "string") {
+                if (isBuiltinName(tok.text)) {
                     parseBuiltinCall(tok.text);
-                    if (nextToken().kind != TokenKind::SEMICOLON) pos--;
+                    // parseBuiltinCall 已消费到收尾的 ')'，pos 正指向下一条语句的
+                    // 首 token，所以只能「可选地吃掉一个分号」，不能回退 ——
+                    // `if (nextToken() != SEMICOLON) pos--;` 会退到 ')' 上，
+                    // 下一轮 parseStatement 于是报 unexpected token ')'。
+                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
+                        nextToken();
+                    }
                     return;
                 }
                 int fn = lookupFunction(tok.text);
@@ -2039,7 +2408,7 @@ private:
                 uint8_t one = allocReg();
                 emit(OP_LOAD_CONST); emit(one); emit(addConstant(Value::fromInt(1)));
                 uint8_t result = allocReg();
-                emit(OP_ADD_FLOAT); emit(result); emit(cur); emit(one);
+                emit(OP_ADD_INT); emit(result); emit(cur); emit(one);
                 storeToName(tok.text, result);
                 if (nextToken().kind != TokenKind::SEMICOLON) pos--;
                 return;
@@ -2055,7 +2424,7 @@ private:
                 uint8_t one = allocReg();
                 emit(OP_LOAD_CONST); emit(one); emit(addConstant(Value::fromInt(1)));
                 uint8_t result = allocReg();
-                emit(OP_SUB_FLOAT); emit(result); emit(cur); emit(one);
+                emit(OP_SUB_INT); emit(result); emit(cur); emit(one);
                 storeToName(tok.text, result);
                 if (nextToken().kind != TokenKind::SEMICOLON) pos--;
                 return;
@@ -2066,30 +2435,89 @@ private:
                 return;
             } else if (peek.kind == TokenKind::ASSIGN) {
                 // 不回退：pos 已位于 '=' 之后的右值，交由下方 ASSIGN 分支解析
+            } else if (peek.kind == TokenKind::LPAREN && isBuiltinName(tok.text)) {
+                // 内置函数作为独立语句：close(conn)、send(c, "x")、yield()。
+                // 这类语句丢弃返回值，形式上是函数调用而不是赋值。
+                // 不加这个分支的话，restorePos 之后会走「变量 = 表达式」的路，
+                // 把 close 当成一个待赋值的变量名去查找而失败。
+                parseBuiltinCall(tok.text);   // parseBuiltinCall 自行处理 '(' 与 ')'
+                // parseBuiltinCall 已消费到收尾的 ')'，pos 正指向下一条语句的
+                // 首 token，所以这里只能「可选地吃掉一个分号」，不能回退
+                // （回退会退到 ')' 上，下一轮就报 unexpected token ')'）。
+                // 注意本函数内的局部变量 peek 遮蔽了 peek()，故直接看 tokens[pos]。
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
+                    nextToken();
+                }
+                return;
             } else {
                 restorePos(sp);
             }
 
             if (peek.kind == TokenKind::ASSIGN) {
                 uint8_t valReg = parseExpression();
-                int local = lookupLocal(tok.text);
-                if (scope.inFunction && local >= 0) {
-                    emit(OP_STORE_LOCAL);
-                    emit(valReg);
-                    emit(static_cast<uint8_t>(local));
-                } else if (scope.inFunction) {
-                    uint8_t slot = declareLocal(tok.text);
-                    emit(OP_STORE_LOCAL);
-                    emit(valReg);
-                    emit(slot);
-                } else {
-                    emit(OP_STORE_GLOBAL);
-                    emit(valReg);
-                    emit(addStringConstant(tok.text));
-                }
+                if (!scope.inFunction) globalNames_.insert(tok.text);
+                storeToName(tok.text, valReg);
                 if (nextToken().kind != TokenKind::SEMICOLON) pos--;
             } else {
-                pos--; // 非赋值用法，回退
+                // 走到这里 = tok 是标识符，但它后面接的东西不构成任何一种语句：
+                // 不是赋值、不是已知函数调用、不是内建、不是方法调用、不是下标 /
+                // 通道发送、不是自增、不是复合赋值、不是 `:=`。实际就两种：
+                //
+                //   1) 裸标识符          func noop() {...}   然后单独一行写 noop
+                //   2) 调用了不存在的函数 unknownFn(1, 2)
+                //
+                // 原实现在这里是 `pos--`，可上面 restorePos(sp) 已经把 pos 退到
+                // sp（tok 之后一个），两者相抵 —— **一个 token 都没消费**。
+                // parseStatement 返回，parseBlock 重新 nextToken() 读到同一个
+                // tok，于是原地重复两万多次，直到兜底触发：
+                //     错误 [4:15]: parse stuck in infinite loop, aborting
+                // 而 parseBlock 的兜底是 `break`，会把**整个块剩余的语句丢掉**：
+                // 上面那两行 print("before") / print("after") 一个都没打，
+                // 报错位置还指在第一条 print 上，完全指不到真正的原因。
+                //
+                // Go 对这两种都直接报编译错（"evaluated but not used" /
+                // "undefined: unknownFn"），这里也对齐。
+                // pos 不需要再动：parseBlock 与 compile 见到 hasError_ 就会停。
+                if (peek.kind == TokenKind::LPAREN) {
+                    reportError("未定义的函数 '" + tok.text + "'");
+                } else {
+                    reportError("'" + tok.text + "' 只能作为赋值或调用的左值，"
+                                + "不能单独作为语句");
+                }
+            }
+        } else if (tok.kind == TokenKind::TRY || tok.kind == TokenKind::CATCH
+                   || tok.kind == TokenKind::SELECT) {
+            // 这三个关键字是**保留字但没有实现**，2026-09-29 起给明确报错。
+            //
+            // 之前它们 Lexer 认、Opcode 也预留了（OP_SELECT），但 Compiler 从不引用，
+            // 于是用户写 try/catch 会收到莫名其妙的错误：
+            //     try { } catch e { }  ->  "Variable 'e' not declared"   ← 完全指错地方
+            //     try { } catch { }    ->  "unexpected token 'try'"
+            //     select { case ... }  ->  "unexpected token 'select'"
+            // 用户根本看不出「这个语言没有 try/catch」。
+            //
+            // 决定（见 docs/tech/13）：
+            //   - try/catch **从规格删除**，遵循 Go 语义（Go 用 error 返回值 + panic/recover，
+            //     刻意没有 try/catch）
+            //   - select **标注未实现**（它还依赖 channel，而 channel 的 AST 节点也没有）
+            //
+            // 关键字本身保留在 Lexer 里继续当保留字，这样用户写 `try = 1` 仍会被拦下，
+            // 而不是变成一个普通变量名。
+            const char* name = (tok.kind == TokenKind::TRY)    ? "try"
+                             : (tok.kind == TokenKind::CATCH) ? "catch"
+                                                               : "select";
+            std::string msg;
+            if (tok.kind == TokenKind::SELECT) {
+                msg = "'select' 尚未实现（它依赖 channel，而 channel 的 AST 节点也还不存在）";
+            } else {
+                msg = std::string("'") + name + "' 不受支持"
+                    + "：eko 语言不提供 try/catch，请用 error 返回值 + panic/recover";
+            }
+            reportError(msg);
+            // 跳过本行剩余 token，避免 parseBlock 继续往下解析引发连锁错误
+            while (pos < tokens.size()) {
+                TokenKind k = nextToken().kind;
+                if (k == TokenKind::SEMICOLON || k == TokenKind::END) break;
             }
         } else if (tok.kind == TokenKind::INPUT) {
             parseInputStatement();
@@ -2127,8 +2555,17 @@ private:
                     emit(argc);
                 }
             }
-            Token end = peek();
-            if (end.kind != TokenKind::SEMICOLON) pos--;
+            // 收尾：可选地吃掉一个语句结束符。
+            //
+            // 这里不能沿用其他分支的 `if (nextToken() != SEMICOLON) pos--;` 写法 ——
+            // 那种写法是「先吃掉一个 token，若它不是语句结束符就退回」，
+            // 适用于刚消费完表达式最后一个 token 的场合。
+            // 但本分支在参数表循环里已经消费掉了收尾的 ')'，pos 此时已经
+            // 指向下一条语句的首 token，再退回一个就会退到 ')' 上，
+            // 下一轮 parseStatement 于是报 "unexpected token ')' at statement level"。
+            if (peek().kind == TokenKind::SEMICOLON) {
+                nextToken();
+            }
         } else if (tok.kind == TokenKind::CHAN) {
             // chan 类型声明（简化为 map）
             // ch := make(chan int, 10) 已通过 builtin 处理
@@ -2149,6 +2586,229 @@ public:
     const std::vector<CompileError>& getErrors() const { return errors_; }
     int lookupFunctionPublic(const std::string& name) const { return lookupFunction(name); }
 
+    // 预扫顶层变量名。必须在编译任何语句之前调用（函数体可能出现在顶层
+    // var 声明之前，所以不能边编译边登记）。
+    //
+    // 扫描规则：逐 token 走，处在「函数体之外」时记录
+    //   var NAME   /   var NAME, NAME   /   NAME :=   /   NAME =
+    // 遇到 func / class / struct / interface 时整块跳过（花括号配平），
+    // 免得把函数内部的局部变量误登记成全局。
+    // 从 i（某条声明的 FUNC/CLASS/STRUCT/INTERFACE token）出发，找到它**函数体**
+    // 的那个 '{'，返回其下标。找不到（声明没有体）就返回 n（文件末尾）。
+    //
+    // 为什么要专门找一个：原来这里直接调 skipBracedBlock(i)，而 i 指向的是
+    // `func` 本身 —— skipBracedBlock 只在 tokens[i] 是 '{' 时才跳整块，否则
+    // 返回 i+1。于是扫描从函数**名字**继续往里走，把函数体内的
+    //     x := 10
+    // 当成顶层赋值登记进 globalNames_（下面的 `NAME := ...` 规则不看嵌套深度）。
+    //
+    // 后果：函数内的局部变量在 resolveStoreTarget 里被 globalNames_ 抢先命中
+    // （判定顺序是 局部 > upvalue > **全局** > 新局部），于是发 STORE_GLOBAL
+    // 而不是 STORE_LOCAL。整个闭包机制跟着废掉一半 —— 捕获到的根本不是局部量，
+    // 而是全局量，upvalue 数是 0。
+    //
+    // 而且「哪些函数内的名字被误登记」取决于扫描在哪一刻失同步，同样写在
+    // 函数里的两个变量可能一个进全局表一个不进：实测 counterDemo 的 x 变成
+    // 全局、另一个文件的 c 没有。所以这不是一个能靠个别用例解释清楚的规则。
+    size_t findDeclBodyBrace(size_t i) const {
+        const size_t n = tokens.size();
+        int depth = 0;
+        while (i < n) {
+            TokenKind k = tokens[i].kind;
+            if (k == TokenKind::LPAREN || k == TokenKind::LBRACKET) {
+                depth++;
+            } else if (k == TokenKind::RPAREN || k == TokenKind::RBRACKET) {
+                if (depth > 0) depth--;
+            } else if (k == TokenKind::LBRACE && depth <= 0) {
+                return i;   // 形参表已经收口，这个 '{' 就是函数体
+            }
+            i++;
+        }
+        return n;
+    }
+
+    void prescanGlobals() {
+        globalNames_.clear();
+        size_t i = 0;
+        const size_t n = tokens.size();
+        while (i < n) {
+            const Token& t = tokens[i];
+            if (t.kind == TokenKind::FUNC || t.kind == TokenKind::CLASS ||
+                t.kind == TokenKind::STRUCT || t.kind == TokenKind::INTERFACE) {
+                // 顶层 func 的**名字**要预登记，否则「A 调 B、B 定义在 A 之后」
+                // 这种互相递归编不过。
+                //
+                // 现象：`func isEven(n){ ... return isOdd(n-1) }` 在编函数体时
+                // lookupFunction("isOdd") 返回 -1（isOdd 还没被 parseFunctionDef
+                // 登记），于是那句调用**不是**被当成调用，而是掉到
+                // parseStatement 末尾的兜底 →
+                //     错误 [3:15]: unexpected token '(' at statement level
+                // 自递归没事（parseFunctionDef 在编函数体**之前**就把自己登记
+                // 进去了，Compiler.hpp:285 的注释说的就是这件事），所以只有
+                // 互相递归会炸 —— 这种「自递归行、互递归不行」的不对称很难查。
+                //
+                // 登记的是**占位**：entry 先记 0，真正 parseFunctionDef 编到它时
+                // 会用同一个下标把 entry 覆盖成真实值（见 reserveFunctionSlot）。
+                if (t.kind == TokenKind::FUNC && i + 1 < n &&
+                    tokens[i + 1].kind == TokenKind::IDENTIFIER) {
+                    reserveFunctionSlot(tokens[i + 1].text, i + 1);
+                }
+                // 整条声明（签名 + 函数体）都跳掉。这里只登记**顶层**的名字 ——
+                // globalNames_ 的定义就是「顶层（函数之外）声明过的变量名」，
+                // 函数体内的局部量由 declareLocal 管，两套作用域不能混。
+                size_t body = findDeclBodyBrace(i);
+                if (body >= n) break;      // 声明没有体，后面也没有可扫的了
+                i = skipBracedBlock(body);
+                continue;
+            }
+            if (t.kind == TokenKind::VAR) {
+                // var a = 1, b = 2 —— 记下本条声明里的所有顶层标识符
+                size_t j = i + 1;
+                int depth = 0;
+                while (j < n) {
+                    TokenKind kk = tokens[j].kind;
+                    if (kk == TokenKind::LBRACE || kk == TokenKind::LPAREN || kk == TokenKind::LBRACKET) {
+                        if (kk == TokenKind::LBRACE) { j = skipBracedBlock(j); continue; }
+                        depth++;
+                    } else if (kk == TokenKind::RPAREN || kk == TokenKind::RBRACKET) {
+                        depth--;
+                    } else if (depth == 0 && kk == TokenKind::SEMICOLON) {
+                        j++;
+                        break;
+                    } else if (depth == 0 && isStmtStartAt(j)) {
+                        // 本语言允许省略分号，所以「本条 var 声明的结尾」通常
+                        // 不是分号，而是**下一条语句的第一个 token**。
+                        //
+                        // 不在这里停，扫描会一路吃到文件末尾：后面所有的
+                        // func / var / 裸赋值分支都再也进不去。实测
+                        //     var top = 99
+                        //     func isEven(n) { ... return isOdd(n - 1) }
+                        //     func isOdd(n)  { ... }
+                        // 会让 isOdd 既没被 reserveFunctionSlot 预登记、也没进
+                        // globalNames_，isEven 编函数体时 lookupFunction("isOdd")
+                        // 返回 -1，那句调用掉到 parseStatement 的兜底分支 →
+                        //     错误 [3:15]: unexpected token '(' at statement level
+                        // 症状指向 isEven 里的调用，真因在上一行的 var 没有分号。
+                        break;
+                    } else if (depth == 0 && kk == TokenKind::IDENTIFIER && j == i + 1) {
+                        globalNames_.insert(tokens[j].text);
+                    } else if (depth == 0 && kk == TokenKind::COMMA) {
+                        // 逗号后若紧跟标识符，则是又一个被声明的名字
+                        if (j + 1 < n && tokens[j + 1].kind == TokenKind::IDENTIFIER) {
+                            globalNames_.insert(tokens[j + 1].text);
+                            j++;
+                        }
+                    }
+                    j++;
+                }
+                i = j;
+                continue;
+            }
+            // NAME := ... / NAME = ...（顶层裸赋值也算全局声明）
+            if (t.kind == TokenKind::IDENTIFIER && i + 1 < n &&
+                (tokens[i + 1].kind == TokenKind::COLON_ASSIGN ||
+                 tokens[i + 1].kind == TokenKind::ASSIGN)) {
+                globalNames_.insert(t.text);
+                i += 2;
+                continue;
+            }
+            i++;
+        }
+    }
+
+    // tokens[at] 是不是一条**新语句的开头**？用于给 var 扫描划边界。
+    //
+    // 除了关键字形式，还要认**裸赋值** `x := 1` / `x = 1` —— 它以标识符开头，
+    // 没有关键字可认。漏了它的话，`var a = 1` 那条扫描会越过 `b := 2` 继续
+    // 往文件末尾走，于是 b 既没登记成全局、后面的声明也全被吞掉。
+    //
+    // 与 SemanticAnalyzer::prescanTopLevel 里的同名 lambda 是同一套规则，
+    // 两边必须一致：Compiler 认得的分界点若比语义分析多/少，同一个程序的
+    // 两套前端对「谁在顶层」的判断就不同，会造出只有一侧认的差分分歧。
+    bool isStmtStartAt(size_t at) const {
+        const size_t n = tokens.size();
+        if (at >= n) return true;
+        switch (tokens[at].kind) {
+            case TokenKind::VAR: case TokenKind::CONST:
+            case TokenKind::FUNC: case TokenKind::CLASS:
+            case TokenKind::STRUCT: case TokenKind::INTERFACE:
+            case TokenKind::IF: case TokenKind::WHILE:
+            case TokenKind::FOR: case TokenKind::RETURN:
+            case TokenKind::PRINT: case TokenKind::INPUT:
+            case TokenKind::READ: case TokenKind::WRITE:
+            case TokenKind::CLEAR: case TokenKind::PROMPT:
+            case TokenKind::IMPORT: case TokenKind::EXPORT:
+            case TokenKind::BREAK: case TokenKind::CONTINUE:
+            case TokenKind::SWITCH: case TokenKind::CASE:
+            case TokenKind::DEFAULT: case TokenKind::TRY:
+            case TokenKind::CATCH: case TokenKind::DEFER:
+            case TokenKind::GO: case TokenKind::TYPE:
+            case TokenKind::LOG: case TokenKind::RANGE:
+            case TokenKind::ELSE: case TokenKind::END:
+                return true;
+            case TokenKind::IDENTIFIER:
+                return at + 1 < n &&
+                       (tokens[at + 1].kind == TokenKind::COLON_ASSIGN ||
+                        tokens[at + 1].kind == TokenKind::ASSIGN);
+            default:
+                return false;
+        }
+    }
+
+    // 给一个**还没编译**的顶层函数预留槽位，让前面的函数体就能调用它。
+    //
+    // 为什么只是「预留」：函数体要等 parseFunctionDef 编到它时才有真实的
+    // bytecode 偏移（entry）和 upvalue 列表。现在先占住下标并登记名字，
+    // parseFunctionDef 编到时发现槽位已存在，就复用同一个下标把 entry 补上，
+    // 而不是再 push 一个 —— 否则下标会错位，调用打到别的函数上。
+    //
+    // 嵌套在函数体内的 func 不走这里：它们是闭包，名字属于外层的局部作用域，
+    // 提前登记成全局函数会把它变成另一个东西。prescanGlobals 只登记顶层。
+    void reserveFunctionSlot(const std::string& name, size_t nameIdx) {
+        if (functionIndex.count(name)) return;      // 已登记（自递归或重复定义）
+        // 数出形参个数：parseCall 的 arity 检查要用真实的 arity，占位的 0 会让
+        // 「参数个数不对」这条诊断在预登记过的函数上失效。
+        uint8_t arity = 0;
+        size_t j = nameIdx + 1;
+        if (j < tokens.size() && tokens[j].kind == TokenKind::LPAREN) {
+            ++j;
+            // 数**每一个**标识符，不跳过第一个。
+            //
+            // 原来写成 `if (IDENTIFIER && !first) ++arity`，结果每个预登记的
+            // 函数 arity 都是 0，于是 checkArity 对任何调用都报
+            //     函数 'isOdd' 需要 0 个参数，但传入了 1 个
+            // 而 isOdd 明明有一个形参。判据要和 parseFunctionDef 里数形参的
+            // 那段一致（那边是 `if (p.kind == IDENTIFIER) params.push_back(...)`，
+            // 第一个也照收），两边数法不同就必然对不上。
+            while (j < tokens.size() && tokens[j].kind != TokenKind::RPAREN) {
+                if (tokens[j].kind == TokenKind::IDENTIFIER) ++arity;
+                ++j;
+            }
+        }
+        FunctionInfo info;
+        info.name = name;
+        info.entry = 0;                              // parseFunctionDef 会回填
+        info.arity = arity;
+        functionIndex[name] = static_cast<uint8_t>(functions.size());
+        functions.push_back(info);
+        functionUpvalues.push_back({});              // 同样等回填
+    }
+
+    // 从 i 处（token i 必须是 '{'）开始，跳过整对花括号，返回 '}' 之后的位置
+    size_t skipBracedBlock(size_t i) {
+        if (i >= tokens.size() || tokens[i].kind != TokenKind::LBRACE) return i + 1;
+        int depth = 0;
+        while (i < tokens.size()) {
+            if (tokens[i].kind == TokenKind::LBRACE) depth++;
+            else if (tokens[i].kind == TokenKind::RBRACE) {
+                depth--;
+                if (depth == 0) return i + 1;
+            }
+            i++;
+        }
+        return i;
+    }
+
     inline bool compile(const std::string& src) {
         tokens = lexer.tokenize(src);
         pos = 0;
@@ -2161,6 +2821,7 @@ public:
         errors_.clear();
         hasError_ = false;
         loopStack_.clear();
+        prescanGlobals();
 
         // 防御性终止：防止顶层解析陷入无限循环
         size_t _cg = 0;
@@ -2273,6 +2934,26 @@ public:
                 case 0xBE: return 2;  // LOAD_UPVALUE dst uvIdx
                 case 0xBF: return 2;  // STORE_UPVALUE uvIdx src
                 case 0xC0: return 3;  // CALL_CLOSURE dst closureReg argc
+                // ↓ 0xC1 起是原来整段缺失的。缺这一段不是「显示成 ??」那么
+                // 温和：opsz 落到 default 返回 0，反汇编器就会把 0xC1 当成
+                // 零操作数指令，于是**后面每一条**指令的边界都错一位，整段
+                // 之后全是垃圾 —— 任何用到 socket / task 的程序 --disassemble
+                // 都是坏的。下面的操作数个数逐条对照 Compiler.hpp 的 emit
+                // 调用数出来的，不是按注释抄的（close 只有 1 个操作数，
+                // 因为它无返回值）。改 opcode 时两边必须同步。
+                case 0xC1: return 3;  // SOCK_LISTEN dst host port
+                case 0xC2: return 3;  // SOCK_DIAL   dst host port
+                case 0xC3: return 2;  // SOCK_ACCEPT dst sock
+                case 0xC4: return 2;  // SOCK_READ   dst sock
+                case 0xC5: return 3;  // SOCK_WRITE  dst sock data
+                case 0xC6: return 1;  // SOCK_CLOSE  sock（无返回值，不发 dst）
+                case 0xC7: return 2;  // SOCK_PORT   dst sock
+                case 0xC8: return 3;  // TASK_SPAWN  dst fnIdx argc（当前无 emit 点）
+                case 0xC9: return 0;  // TASK_YIELD
+                case 0xCA: return 1;  // TASK_COUNT  dst
+                case 0xCB: return 2;  // TASK_JOIN   dst task（当前无 emit 点）
+                case 0xCC: return 3;  // NATIVE1 dst arg0 nameIdx
+                case 0xCD: return 4;  // NATIVE2 dst arg0 arg1 nameIdx
                 default: return 0;
             }
         };
@@ -2325,6 +3006,7 @@ public:
                 case 0x70: return "PRINT";
                 case 0x71: return "INPUT";
                 case 0x72: return "HALT";
+                case 0x73: return "PRINT_ARG";
                 case 0x80: return "CONCAT";
                 case 0x81: return "INDEX";
                 case 0x90: return "HAS";
@@ -2361,6 +3043,19 @@ public:
                 case 0xBE: return "LOAD_UPVALUE";
                 case 0xBF: return "STORE_UPVALUE";
                 case 0xC0: return "CALL_CLOSURE";
+                case 0xC1: return "SOCK_LISTEN";
+                case 0xC2: return "SOCK_DIAL";
+                case 0xC3: return "SOCK_ACCEPT";
+                case 0xC4: return "SOCK_READ";
+                case 0xC5: return "SOCK_WRITE";
+                case 0xC6: return "SOCK_CLOSE";
+                case 0xC7: return "SOCK_PORT";
+                case 0xC8: return "TASK_SPAWN";
+                case 0xC9: return "TASK_YIELD";
+                case 0xCA: return "TASK_COUNT";
+                case 0xCB: return "TASK_JOIN";
+                case 0xCC: return "NATIVE1";
+                case 0xCD: return "NATIVE2";
                 default: return "??";
             }
         };

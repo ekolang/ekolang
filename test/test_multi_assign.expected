@@ -1,0 +1,23 @@
+nil [1, 2]
+nil 1 2
+nil [7, 8, 9]
+nil 9
+nil [abcd, efgh]
+3 2 -1
+[7, 8, 9]
+7 9
+nil [1, 2] nil [7, 8, 9]
+1 2 7 8
+[nil, [1, 2]]
+nil [1, 2]
+12 4
+nil [1, 2]
+nil 1 2
+nil [7, 8, 9]
+SIDE
+w is nil
+SIDE
+p2 q2: nil 5
+[1, 2]
+[1, 2]
+done

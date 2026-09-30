@@ -1,0 +1,20 @@
+// 16 字节字符串探针：内联缓冲只有 7 字节，所以这一档必然落到堆上。
+//
+// 这一档同时量两件事：
+//   时间 —— 比 80 字节版本慢约 19%（那边 std::string 的 SSO 能装下 15 字节）
+//   内存 —— 80 字节版本的 std::string 是真成员，析构时会把堆缓冲释放掉；
+//           16 字节版本为了保持 trivially copyable 没有析构，new 出来的串
+//           **永不回收**。
+// 跑 `python test/bench_ekovalue.py --rss` 能看到这一行。
+//
+// 迭代数取 200 万而不是 500 万：native 侧这一档每次循环漏一个 std::string，
+// 500 万次就是 600MB。`native_diff.py` 会把这个探针一起跑，内存占用要节制；
+// 200 万次约 240MB，信号一样清楚。
+var i = 0
+var n = 0
+while (i < 2000000) {
+    var t = "abcdefghijkl" + "mnop"
+    n = len(t)
+    i = i + 1
+}
+print(n)

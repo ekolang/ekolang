@@ -1,0 +1,17 @@
+has-hit: true true
+has-miss: false
+has-empty: false
+has-var: true
+has-on-vec-int: false
+has-on-vec-oob: false
+has-on-vec-str: false
+has-on-emptyvec: false
+has-on-string: false
+has-on-nil: false
+has-nested: true false
+seq0: true
+seq1: 42
+seq2: 43
+seq3: false
+seq4: 44
+has-emptykey: true true

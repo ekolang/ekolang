@@ -32,9 +32,12 @@ if (-not (Test-Path $ekoc)) {
     Write-Host "未找到 $ekoc，正在编译..."
     try { Stop-Process -Name ekoc -ErrorAction SilentlyContinue } catch {}
     gcc -std=c99 -Wall -Wextra -O2 -o semantic\semantic.exe semantic\semantic.c semantic\semantic_main.c
+    # -lws2_32: 运行时模块用了 winsock2（WSAPoll/socket/bind/listen/accept/connect）
+    $netLink = if ($IsWindows -or $env:OS -eq "Windows_NT") { "-lws2_32" } else { "" }
     g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter `
         -DEKO_VERSION_MAJOR=0 -DEKO_VERSION_MINOR=1 -DEKO_VERSION_PATCH=0 `
-        -o interpreter\ekoc.exe interpreter\main.cpp interpreter\console\console.cpp
+        -o interpreter\ekoc.exe interpreter\main.cpp interpreter\console\console.cpp `
+        $netLink
     if (-not (Test-Path $ekoc)) { Write-Error "编译失败，请检查 g++ 是否安装"; exit 1 }
 }
 

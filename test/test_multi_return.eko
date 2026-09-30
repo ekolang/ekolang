@@ -1,0 +1,35 @@
+// test_multi_return.eko —— 多返回值（`return a, b`）回归测试
+//
+// 这条路径此前会堆损坏（exit 0xC0000374），且全仓库无任何测试覆盖它。
+// 根因：op_multi_return 对 ArrayObject 重复 gc.registerObject，头插两次
+//      使 GC 链表自环，sweep 对同一块内存 delete[] 两次。
+//      详见 VMOptimized.hpp op_multi_return 的注释。
+//
+// 覆盖三个接收位置：模块级、函数内局部、GC 压力循环。
+
+func two() {
+  return 1, 2
+}
+
+// 1) 模块级短声明解构
+a, b := two()
+print(a, b)
+
+// 2) 函数内局部解构（走 STORE_LOCAL 而非 STORE_GLOBAL）
+func use() {
+  x, y := two()
+  print(x + y)
+}
+use()
+
+// 3) 单变量接收整个数组
+var r = two()
+print(r)
+
+// 4) 循环压力：旧实现在这里才崩，因为要等 GC 真正回收那个数组
+var i = 0
+while i < 500 {
+  var p, q := two()
+  i = i + 1
+}
+print("survived", i)

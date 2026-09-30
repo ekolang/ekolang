@@ -1,0 +1,76 @@
+// 本文件覆盖 5 个曾被修好的编译器/VM 缺陷，每段都能独立触发其中一条。
+// 1) for x := range c { ... } 的循环体整块没被解析（仓库自带的 test_range.eko
+//    此前根本编译不过，只因它没有 .expected 所以从没被跑到）
+// 2) 三段式 for 里 `:=` 声明的循环变量在条件里不可见
+// 3) 无括号写法的三段式 for 整条被跳过
+// 4) continue 在三段式 for 里跳到条件、跳过 update，循环挂死
+// 5) 函数体内给全局变量赋值不生效（被同名局部变量遮蔽）
+
+// ---- 1) range-for 的循环体 ----
+var arr = [7, 8, 9]
+for v := range arr { print(v) }
+for k, v := range arr {
+    print(k)
+    print(v)
+}
+for ch := range "ab" { print(ch) }
+
+// ---- 2) for-init 里的 := ----
+for (i := 0; i < 3; i = i + 1) { print(i) }
+
+// ---- 3) 无括号的三段式 for ----
+for i := 0; i < 3; i = i + 1 { print(i) }
+for (var j = 0; j < 2; j = j + 1) { print(j) }
+
+// ---- 4) 三种循环里的 continue / break ----
+for i := 0; i < 5; i = i + 1 {
+    if (i == 1) { continue }
+    if (i == 4) { break }
+    print(i)
+}
+var w = 0
+while (w < 4) {
+    w = w + 1
+    if (w == 2) { continue }
+    print(w)
+}
+var r = [1, 2, 3]
+for k, v := range r {
+    if (v == 2) { continue }
+    if (v == 3) { break }
+    print(k)
+}
+
+// ---- 5) 函数写全局 ----
+var counter = 0
+var acc = 0
+var bag = [1, 2]
+func bump(n) {
+    counter = counter + 1
+    acc = acc + n
+    bag = append(bag, n)
+}
+bump(10)
+bump(20)
+print(counter)
+print(acc)
+print(len(bag))
+print(bag[2])
+
+// ---- 附带：空数组不能用下标赋值来扩容 ----
+var grow = []
+var i = 0
+while (i < 4) {
+    grow = append(grow, 5)
+    i = i + 1
+}
+print(len(grow))
+print(grow[3])
+
+// ---- 附带：&& 不能串三个以上 ----
+var a = 1
+var b = 2
+if (a < 2 && b < 3) { print("two-ok") }
+if (a < 2) {
+    if (b < 3) { print("nested-ok") }
+}

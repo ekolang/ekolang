@@ -1,0 +1,55 @@
+// test_has.eko —— has() 内建的回归测试
+//
+// 旧实现是**访问冲突崩溃**（0xC0000005），根因是指令操作数不匹配：
+//   编译器只发了 2 个操作数（Compiler.hpp 旧 799-804，注释自己写着
+//   「第二个参数不知道，直接不发」），而 VMOptimized 的 op_has 要读 3 个。
+//     - 对 map：缺失字节被当成**常量池下标**用 constants[keyIdx]
+//              => 越界 => getObject() 拿回垃圾 => key->c_str() => 崩溃
+//     - 对非 map：靠 readByte(); // consume unused keyIdx 吃掉那个不存在的字节
+//              => **吞掉下一条指令的首字节**，指令流从此错位
+//
+// 修法：OP_HAS 第三个操作数是**寄存器**（VM.hpp:963 的影子实现一直是对的），
+//       编译器补发 argRegs[1]，VMOptimized 改成**无条件读满 3 字节**，
+//       保证任何分支都不会让 ip 落到错误位置。
+//
+// 本文件刻意与 struct 部分分开：native 后端目前**完全不认识 struct 关键字**，
+// 拆开后 has 这部分才能在两个后端都跑差分。
+
+m := {"a": 1, "b": 2}
+
+// 命中 / 未命中
+print("has-hit:", has(m, "a"), has(m, "b"))
+print("has-miss:", has(m, "z"))
+
+// 空 map
+e := {}
+print("has-empty:", has(e, "x"))
+
+// key 是变量而不是字面量
+k := "a"
+print("has-var:", has(m, k))
+
+// 结果参与后续运算（验证寄存器值是对的）
+r1 := has(m, "a")
+r2 := has(m, "q")
+print("has-in-expr:", r1, r2)
+
+// **指令流错位回归点**：has 之后必须还能正常执行后面的语句。
+// 旧实现在这里直接崩。
+print("after-has-1:", 42)
+print("after-has-2:", 43)
+
+// 非 map 容器：has 返回 false，且**不吞掉下一条指令**
+print("has-on-slice:", has([1, 2], 1))
+print("after-slice-has:", 44)
+
+// 循环里反复调用：旧实现的指令流错位会随迭代累积
+for i := 0; i < 3; i = i + 1 {
+    print("loop", i, has(m, "a"), has(m, "nope"))
+}
+print("after-has-loop", 45)
+
+// 嵌套：map 套 map
+outer := {"inner": {"deep": 1}}
+print("has-nested:", has(outer, "inner"), has(outer, "absent"))
+print("done", 46)

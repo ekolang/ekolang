@@ -10,6 +10,7 @@
 #include <iterator>
 #include <cctype>
 #include <cstdint>
+#include "core/Prelude.hpp"
 
 // ---------------------------------------------------------------------------
 // 统一词法器（以 keywords.json 为唯一配置源）
@@ -129,6 +130,9 @@ struct Token {
     TokenKind kind;
     std::string text;
     double number;
+    // kind==INT 时的精确值。编译器发射整型常量必须用这个字段，
+    // 不能用 `static_cast<int64_t>(number)` —— double 只有 53 位尾数。
+    int64_t inum = 0;
     int line;
     int column;
 
@@ -287,6 +291,15 @@ TokenKind kindForWord(const std::string& w) {
         {"int", TokenKind::IDENTIFIER}, {"float64", TokenKind::IDENTIFIER},
         {"string", TokenKind::IDENTIFIER}, {"bool", TokenKind::IDENTIFIER},
         {"error", TokenKind::IDENTIFIER}, {"any", TokenKind::IDENTIFIER},
+        // 运行时网络/协程内置函数。同样映射成 IDENTIFIER，才能在表达式
+        // 位置被 parseTerm 识别为「内置函数调用」而不是普通标识符。
+        // 刻意避开 read / write / clear / prompt —— 那是既有的文件 I/O 关键字，
+        // 网络侧用 recv / send 对应 Go 的 net.Conn.Read / Write。
+        {"listen", TokenKind::IDENTIFIER}, {"dial", TokenKind::IDENTIFIER},
+        {"accept", TokenKind::IDENTIFIER}, {"recv", TokenKind::IDENTIFIER},
+        {"send", TokenKind::IDENTIFIER}, {"close", TokenKind::IDENTIFIER},
+        {"port", TokenKind::IDENTIFIER}, {"yield", TokenKind::IDENTIFIER},
+        {"tasks", TokenKind::IDENTIFIER},
     };
     auto it = m.find(w);
     return it == m.end() ? TokenKind::IDENTIFIER : it->second;
@@ -393,6 +406,11 @@ private:
     std::vector<Token> tokens;
     std::string current_text;
     double current_number;
+    // INT 字面量的精确值。必须单独存一份 int64：只存 double 的话
+    // 9007199254740993（2^53+1）在词法阶段就被舍入成 ...992，
+    // 编译器再也拿不回原值。native 后端直接发 9007199254740993LL，
+    // 两后端会在这类字面量上不一致。
+    int64_t current_ival;
     int token_line;
     int token_column;
     bool isHex;
@@ -446,27 +464,45 @@ private:
         tok.kind = kind;
         tok.text = current_text;
         tok.number = current_number;
+        tok.inum = current_ival;
         tok.line = token_line;
         tok.column = token_column;
         tokens.push_back(tok);
     }
 
     // 根据累积文本计算数值并设置 TokenKind（INT / FLOAT）
+    // INT 走 current_ival（精确 int64），FLOAT 走返回值（double）。
     double numberValue(TokenKind& outKind) {
         if (isHex) {
             outKind = TokenKind::INT;
-            try { return static_cast<double>(std::stoul(current_text, nullptr, 16)); }
-            catch (...) { return 0; }
+            try {
+                current_ival = static_cast<int64_t>(std::stoull(current_text, nullptr, 16));
+                return static_cast<double>(current_ival);
+            }
+            catch (...) { current_ival = 0; return 0; }
         }
         bool hasDot = current_text.find('.') != std::string::npos;
         bool hasExp = current_text.find_first_of("eE") != std::string::npos;
         if (hasDot || hasExp) {
             outKind = TokenKind::FLOAT;
+            current_ival = 0;
             try { return std::stod(current_text); } catch (...) { return 0; }
         }
         outKind = TokenKind::INT;
-        try { return static_cast<double>(std::stoll(current_text)); }
-        catch (...) { try { return std::stod(current_text); } catch (...) { return 0; } }
+        // stoll 失败（溢出等）时退回浮点解析，此时类型已经标成 INT，
+        // 靠 current_ival 的 double 近似值兜底。
+        try {
+            current_ival = std::stoll(current_text);
+            return static_cast<double>(current_ival);
+        }
+        catch (...) {
+            try {
+                double d = std::stod(current_text);
+                current_ival = static_cast<int64_t>(d);
+                return d;
+            }
+            catch (...) { current_ival = 0; return 0; }
+        }
     }
 
     void scanOperator() {
@@ -597,6 +633,7 @@ private:
         token_column = column;
         current_text.clear();
         current_number = 0;
+        current_ival = 0;
         isHex = false;
 
         State state = State::START;
@@ -788,7 +825,7 @@ private:
 
 public:
     Lexer() : source(nullptr), length(0), pos(0), line(1), column(1),
-              current_number(0), token_line(0), token_column(0), isHex(false) {}
+              current_number(0), current_ival(0), token_line(0), token_column(0), isHex(false) {}
 
     // 供演示程序直接调用（与 tokenize 等价）
     static std::vector<Token> analyze(const std::string& src) {
@@ -800,7 +837,11 @@ public:
         source = src.c_str();
         length = src.length();
         pos = 0;
-        line = 1;
+        // 行号从 1 起算是硬编码的假设：用户写的第一行是第 1 行。但 eko_core
+        // 的 prelude（内置数学库 abs/min/max/...）是**前置**到源码里的，占掉
+        // 开头若干行，不减掉的话所有诊断信息里的行号都会整体偏移，用户按提示
+        // 去改文件会改错行。prelude 被压成单个物理行，所以偏移量恒为 0 或 1。
+        line = 1 - eko_prelude::lineOffset();
         column = 1;
         tokens.clear();
 

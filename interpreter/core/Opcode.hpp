@@ -13,6 +13,16 @@ enum Opcode : uint8_t {
     OP_STORE_LOCAL,
     OP_MOVE,
 
+    // 算术指令分两组。语义（0.2 起）：
+    //     int  op int  -> int   （/ 为向零截断的整除）
+    //     任一为 float  -> float
+    // `_INT` 组就是做这个分派的，是编译器对 + - * / 和一元负号、复合赋值、
+    // x++/x-- 实际发射的指令。
+    //
+    // `_FLOAT` 组是无条件浮点版本，现在**编译器不再发射**，仅为兼容既有
+    // 字节码缓存保留（缓存格式已升到 VERSION 3，旧缓存会被丢弃）。
+    // 名字具有误导性：`_INT` 不代表「只做整型」，`_FLOAT` 也不代表「只做浮点」。
+    // 真正的区别是前者分派、后者强制提升。改名要动字节码格式，暂不做。
     OP_ADD_INT = 0x20,
     OP_SUB_INT,
     OP_MUL_INT,
@@ -59,6 +69,12 @@ enum Opcode : uint8_t {
     OP_PRINT = 0x70,
     OP_INPUT,
     OP_HALT,
+    // print 的非末位实参：打印一个值并补一个空格，但不换行。
+    // print(a)        -> OP_PRINT a              => "a\n"
+    // print(a, b, c)  -> OP_PRINT_ARG a / b / OP_PRINT c => "a b c\n"
+    // 0x73 原本空着，追加在 HALT 之后不会改动任何既有 opcode 的数值，
+    // 因此不影响已落盘的字节码（BytecodeFile）。
+    OP_PRINT_ARG,
 
     OP_CONCAT = 0x80,
     OP_INDEX,
@@ -99,6 +115,32 @@ enum Opcode : uint8_t {
     OP_LOAD_UPVALUE,        // 加载 upvalue：dst=reg, uv_idx=upvalue索引
     OP_STORE_UPVALUE,       // 存储 upvalue：uv_idx=upvalue索引, src=reg
     OP_CALL_CLOSURE,        // 调用闭包：dst=reg, closure_reg=寄存器, argc=参数个数
+
+    // ── 运行时支撑（interpreter/runtime/）：可挂起的阻塞 I/O ──
+    // 这些 opcode 可能在执行中把当前协程交给 Scheduler（挂起），
+    // 因此实现里必须 `return` 退出解释循环，而不是 DISPATCH 回原地。
+    OP_SOCK_LISTEN,       // dst, host_reg, port_reg   -> Socket
+    OP_SOCK_DIAL,         // dst, host_reg, port_reg   -> Socket
+    OP_SOCK_ACCEPT,       // dst, sock_reg             -> Socket（可挂起）
+    OP_SOCK_READ,         // dst, sock_reg             -> String（可挂起）
+    OP_SOCK_WRITE,        // dst, sock_reg, data_reg   -> int  （可挂起）
+    OP_SOCK_CLOSE,        // sock_reg
+    OP_SOCK_PORT,         // dst, sock_reg             -> int
+    OP_TASK_SPAWN,        // dst, fn_idx, argc         -> Task
+    OP_TASK_YIELD,        // 协作式让出
+    OP_TASK_COUNT,        // dst <- 活跃协程数（调试用）
+    OP_TASK_JOIN,         // dst, task_reg             -> 等待协程结束（可挂起）
+
+    // ── libm 数学函数 ──
+    // 用**两个**通用操作码覆盖全部 19 个数学内建，而不是一个一个加。
+    // 函数名放进常量池当字符串常量，操作码本身不认识任何具体函数。
+    // 之所以不合成一个带 arity 字段的 OP_NATIVE：VMOptimized 的取指是
+    // `goto *dispatch_table[op]`，操作数个数必须**无条件**按固定宽度读，
+    // 变长操作数等于让每个 handler 都要自己判断后面还剩几个字节 ——
+    // 那正是 Compiler.hpp:888 那条注释记录的、曾把解释循环送进垃圾地址的
+    // 那类 bug。1 参和 2 参各一条，操作数个数恒定。
+    OP_NATIVE1,          // dst, arg0_reg, name_const_idx -> float
+    OP_NATIVE2,          // dst, arg0_reg, arg1_reg, name_const_idx -> float
 
     // 哨兵：VMOptimized 的 computed-goto 分发表大小（必须保持在最后）
     OP_COUNT,

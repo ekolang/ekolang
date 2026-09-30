@@ -12,7 +12,18 @@ class VMBase {
 public:
     // 函数表条目（5.2）：entry=首条指令偏移，arity=形参个数，nlocals=局部槽数
     struct FunctionEntry {
-        uint8_t entry;
+        // 函数体在字节码里的起点。
+        //
+        // 曾经是 uint8_t，于是任何字节码超过 255 字节的程序，函数入口偏移都会
+        // 静默回绕（实测 20 个 13 字节的小函数就能凑到 403 字节，第 21 个函数
+        // 的入口变成 (250+13) mod 256 == 7，跳到别的函数体里执行）。这让语言
+        // 基本只能写「不超过 255 字节的玩具程序」。
+        //
+        // 拓宽到 uint16_t 是安全的：entry 只存在于函数表里，从不作为操作数
+        // 编码进字节码流，所以指令编码和每条指令的长度都不变，OP_CALL 那边
+        // 的 `ip = bytecode + fn.entry` 也自动变对。字节码文件格式随之从
+        // VERSION 1 升到 2（entry 字段由 1 字节变 2 字节），旧缓存被作废。
+        uint16_t entry;
         uint8_t arity;
         uint8_t nlocals;
     };

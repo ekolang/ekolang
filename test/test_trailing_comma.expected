@@ -1,0 +1,14 @@
+plain = [1, 2, 3]
+trail = [1, 2, 3]
+mtrail = [1, 2, 3]
+nest = [[1, 2], [3]]
+nest[0][1] = 2
+len(nest[0]) = 2
+mixed = [1, [2, 3], 4]
+len(mixed) = 3
+empty len = 0
+one = [7]
+d1 = {a: 1, b: 2}
+d2 = {x: 1, y: 2}
+d1[b] = 2
+sum(trail) = 6

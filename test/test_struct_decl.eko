@@ -1,0 +1,75 @@
+// test_struct_decl.eko —— struct 声明「静默截断函数」的回归测试
+//
+// **这是本轮最严重的缺陷**：不报错、不崩溃、不警告，只是让 struct 之后的
+// 语句**静默消失**。
+//
+// 根因：parseStructDef 把一个完整函数体**内联发射**到当前函数里，
+// 而体末尾带着一句 OP_RETURN —— 于是这句 OP_RETURN 把**外层函数**提前返回了：
+//
+//     print(1)
+//     struct P { x int }
+//     print(2)        // 静默消失
+//
+// 顶层时它结束 main，函数里时它结束那个函数。
+// 修复前实测：顶层只输出 1；函数内输出 "a" 而 "b" 丢失。
+//
+// 修法：发射前先 emitJump(OP_JUMP) 跳过 struct 体，patchJump 落到体之后；
+//       FunctionInfo::entry 仍指向体内的 OP_STRUCT_NEW（万一将来有人真调它也对）。
+//
+// 注意：native 后端**完全不认识 struct 关键字**（parser 报「表达式语法错误」），
+// 所以本文件是 VM 专属测试，native 差分会报失败，属已知能力缺口。
+
+print("st-1", 1)
+struct P1 { x int }
+print("st-2", 2)
+print("st-3", 3)
+
+// 连续多个 struct
+struct A { x int }
+print("st-after-A", 4)
+struct B { y int }
+print("st-after-B", 5)
+
+// 多字段（跨行）
+struct Wide {
+    alpha int
+    beta int
+    gamma int
+}
+print("st-after-wide", 6)
+
+// struct 在函数里：**不能**截断该函数
+func inFunc() {
+    print("fn-1")
+    struct Local { q int }
+    print("fn-2")
+}
+print("st-before-call", 7)
+inFunc()
+print("st-after-call", 8)
+
+// struct 之后的显式 return 必须照常返回
+func withReturn() {
+    print("fn-3")
+    struct Local2 { q int }
+    print("fn-4")
+    return 99
+}
+print("st-return-value", withReturn())
+print("st-after-return", 9)
+
+// struct 在循环体里
+print("st-loop-pre")
+for i := 0; i < 3; i = i + 1 {
+    struct InLoop { v int }
+    print("st-loop-iter", i)
+}
+print("st-loop-post", 10)
+
+// struct 在 if 分支里
+print("st-if-pre")
+if (1 < 2) {
+    struct InIf { v int }
+    print("st-if-body")
+}
+print("st-if-post", 11)

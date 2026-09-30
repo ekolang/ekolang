@@ -1,0 +1,126 @@
+// test_control_flow.eko —— switch / break / continue 覆盖率测试
+//
+// 为什么需要这个文件：这三种语法在 test/ 下覆盖极其稀薄，而且**几乎全部写成
+// 注释里的"说明"而非真正执行的代码**，所以坏掉了也没人发现。
+//
+// **两个必须知道的语法约束**（都是实测踩出来的，不写在这里会浪费你半天）：
+//
+// 1. `switch` 和 `if` 的条件**必须带括号**：
+//        switch (x) { ... }   ✅
+//        switch x { ... }     ❌ "unexpected token 'case' at statement level"
+//        if (i == 1) { ... }   ✅
+//        if i == 1 { ... }     ❌ 连带把 break/continue 也判成 "outside loop"
+//
+// 2. 三段式 for 的**第三段不能用 `i++`**：
+//        for i := 0; i < 3; i = i + 1 { print(i) }   ✅
+//        for i := 0; i < 3; i++ { print(i) }         ❌ "Variable 'i' not declared"
+//
+// 3. `break` / `continue` 只在**循环**里合法，在 `switch` 里写会报
+//    "break/continue outside loop"（这与 Go 语义一致，不算 bug）。
+
+// ---- 1. switch 多分支命中 ----
+func classify(n) {
+    switch (n) {
+    case 1:
+        print("one")
+    case 2:
+        print("two")
+    case 3:
+        print("three")
+    default:
+        print("many")
+    }
+}
+classify(1)
+classify(2)
+classify(3)
+classify(99)
+
+// ---- 2. switch 不贯穿：命中一个 case 后直接跳出，不 fall through ----
+// （与 Go 语义一致：每个 case 隐式 break）
+x := 1
+switch (x) {
+case 1:
+    print("first")
+case 2:
+    print("second")
+default:
+    print("fallback")
+}
+print("after-switch")
+
+// ---- 3. switch 匹配字符串 ----
+s := "b"
+switch (s) {
+case "a":
+    print("A")
+case "b":
+    print("B")
+default:
+    print("?")
+}
+
+// ---- 4. 只写 default 的 switch（不命中任何 case）----
+y := 12345
+switch (y) {
+default:
+    print("only-default")
+}
+
+// ---- 5. switch 嵌套 switch ----
+a := 1
+b := 2
+switch (a) {
+case 1:
+    switch (b) {
+    case 2:
+        print("nested-hit")
+    default:
+        print("nested-miss")
+    }
+}
+switch (a) {
+case 1:
+    switch (b) {
+    case 9:
+        print("nested-hit")
+    default:
+        print("nested-miss")
+    }
+}
+
+// ---- 6. break 跳出内层循环，外层继续 ----
+for i := 0; i < 2; i = i + 1 {
+    for j := 0; j < 5; j = j + 1 {
+        if (j == 1) { break }
+        print("pair", i, j)
+    }
+}
+print("after-break")
+
+// ---- 7. continue 只跳过本层剩余语句 ----
+for i := 0; i < 3; i = i + 1 {
+    if (i == 1) { continue }
+    for j := 0; j < 3; j = j + 1 {
+        if (j == 1) { continue }
+        print("cell", i, j)
+    }
+}
+
+// ---- 8. while 里的 break / continue ----
+k := 0
+while (k < 10) {
+    k = k + 1
+    if (k == 3) { continue }
+    if (k == 5) { break }
+    print("while", k)
+}
+print("k-is", k)
+
+// ---- 9. break 之后循环变量保留最后一次的值 ----
+n := 0
+while (n < 100) {
+    n = n + 7
+    if (n > 40) { break }
+}
+print("final-n", n)

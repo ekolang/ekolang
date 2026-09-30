@@ -1,0 +1,126 @@
+// 回归：三条已修缺陷
+//   1. && / || 只能串两个 —— parseOr/parseAnd 曾经不是循环
+//   2. 数组越界赋值被静默丢弃 —— ArrayObject 只有 capacity 且 set() 直接丢下标
+//   3. 字符串不能按下标取字 —— op_get_elem 以前对 STRING 直接掉到 nil
+
+print("=== 1. && / || 链式 ===")
+var a = 1
+var b = 2
+var c = 3
+print(a < b && b < c)
+print(a > b && b < c)
+print(a < b && b > c && c < 0)
+print(a < b || b > c || c < 0)
+print(a > b || b > c || c < 0)
+print(a < b && b < c && c < 0)
+print(a < b && b < c || c < 0)
+print(!(a < b) || b < c)
+if (a < 2 && b < 4 && c < 4) { print("if-chain") } else { print("bad") }
+if (a > 9 && b > 9 && c > 9) { print("bad") } else { print("if-else") }
+var r = a < b && b < c && c > 0
+print(r)
+
+print("=== 2. 数组越界赋值改为扩容 ===")
+var c1 = [1, 2, 3]
+c1[5] = 7
+print(len(c1))
+var i = 0
+while (i < len(c1)) {
+    print(c1[i])
+    i = i + 1
+}
+var e = []
+e[0] = 5
+print(len(e))
+print(e[0])
+e[2] = 9
+print(len(e))
+print(e[0])
+print(e[1])
+print(e[2])
+print("=== 2b. 原地扩容：别名可见 ===")
+var p = [1]
+var q = p
+p[3] = 4
+print(len(p))
+print(len(q))
+print(q[3])
+print("=== 2c. 界内写入行为不变 ===")
+var n = [1, 2, 3]
+n[1] = 99
+print(len(n))
+print(n[0])
+print(n[1])
+print(n[2])
+print("=== 2c2. 函数内 / 闭包 / 全局 的写回 ===")
+func grow() {
+    var x = []
+    x[0] = 1
+    x[2] = 3
+    return len(x)
+}
+print(grow())
+func outer() {
+    var v = [5]
+    func inner() { v[1] = 9 }
+    inner()
+    return v
+}
+print(len(outer()))
+var g = [1]
+func bump() { g[4] = 42 }
+bump()
+print(len(g))
+print(g[4])
+var dyn = [1, 2, 3]
+var ki = 1
+dyn[ki] = 77
+print(dyn[1])
+dyn[ki + 3] = 88
+print(len(dyn))
+print(dyn[4])
+print("=== 2d. 复合赋值 / range / append ===")
+var d = [1, 2, 3]
+d[1] += 5
+print(d[1])
+print(len(d))
+var s = [10, 20, 30, 40]
+print(len(s))
+var k = 0
+for v := range s { k = k + v }
+print(k)
+var ap = append(s, 50)
+print(len(ap))
+print(ap[4])
+print(len(s))
+var mm = {"a": 1}
+mm["b"] = 2
+print(len(mm))
+print(mm["b"])
+
+print("=== 3. 字符串下标 ===")
+var str = "hello"
+print(str[0])
+print(str[1])
+print(str[4])
+print(str[5])
+print(str[-1])
+print(str[99])
+print(len(str))
+print("abc"[0])
+var z = ""
+print(len(z))
+print(z[0])
+print("=== 3b. UTF-8 按字节下标取完整码点 ===")
+var cjk = "中a文"
+print(len(cjk))
+print(cjk[0] == "中")
+print(cjk[1])
+print(cjk[3] == "a")
+print(cjk[4] == "文")
+print(cjk[6])
+var em = "a😀b"
+print(len(em))
+print(em[0] == "a")
+print(em[1] == nil)
+print(em[5] == "b")

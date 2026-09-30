@@ -42,9 +42,21 @@ private:
     bool gc_on_oom;           // 分配失败前是否先触发一次 collect()
     Stats stats;
 
+    // 标记阶段的显式工作栈。**不能改成递归**：mark 阶段原来靠
+    // markObject -> markValue -> markObject 互递归把整张对象图走一遍，
+    // 递归深度等于图深度。实测 10 万层嵌套数组（test/gc_oom.eko）
+    // 会在 mark 阶段把 1MB 的线程栈撑爆 -> 0xC00000FD，且**一个字都没打**
+    // 就死了（崩在分配途中，不是崩在报错路径上）。
+    // 现在改成：入栈时立刻打标记、由 drainMark 迭代展开，
+    // 递归深度变成 1，栈上只多一个 vector。
+    std::vector<Object*> mark_stack;
+
     static constexpr size_t DEFAULT_THRESHOLD = 1024 * 1024;
 
-    void markObject(Object* obj);
+    void markObject(Object* obj);   // 入栈（不再递归）
+    void pushMarked(Object* obj);   // 置标记 + 入栈
+    void expandMarked(Object* obj); // 把 obj 的子对象入栈（只在 drain 循环里调）
+    void drainMark();               // 迭代展开工作栈直到空
     void sweep();
     void markAll();
 
@@ -160,15 +172,25 @@ inline void GarbageCollector::removeRootRange(Value* base) {
     }
 }
 
-inline void GarbageCollector::markObject(Object* obj) {
+inline void GarbageCollector::pushMarked(Object* obj) {
     if (!obj || obj->marked) return;
     obj->marked = 1;
+    mark_stack.push_back(obj);
+}
 
+inline void GarbageCollector::markObject(Object* obj) {
+    pushMarked(obj);
+}
+
+inline void GarbageCollector::expandMarked(Object* obj) {
     switch (obj->type) {
         case ObjectType::ARRAY: {
             ArrayObject* arr = static_cast<ArrayObject*>(obj);
-            for (uint32_t i = 0; i < arr->capacity; ++i) {
-                markValue(arr->elements[i]);
+            // 只标记 length 个元素：capacity 之后的槽位是 nil 余量
+            for (uint32_t i = 0; i < arr->length; ++i) {
+                if (arr->elements[i].isObject()) {
+                    pushMarked(static_cast<Object*>(arr->elements[i].getObject()));
+                }
             }
             break;
         }
@@ -177,7 +199,9 @@ inline void GarbageCollector::markObject(Object* obj) {
             for (uint32_t i = 0; i < map->bucket_count; ++i) {
                 MapObject::Entry* entry = map->buckets[i];
                 while (entry) {
-                    markValue(entry->value);
+                    if (entry->value.isObject()) {
+                        pushMarked(static_cast<Object*>(entry->value.getObject()));
+                    }
                     entry = entry->next;
                 }
             }
@@ -187,7 +211,10 @@ inline void GarbageCollector::markObject(Object* obj) {
             ClosureObject* closure = static_cast<ClosureObject*>(obj);
             if (closure->upvalues) {
                 for (uint8_t i = 0; i < closure->upvalue_count; ++i) {
-                    markValue(closure->upvalues[i]);
+                    // upvalues[i] 是共享单元，读它里面的值来标记。
+                    if (closure->upvalues[i] && closure->upvalues[i]->value.isObject()) {
+                        pushMarked(static_cast<Object*>(closure->upvalues[i]->value.getObject()));
+                    }
                 }
             }
             break;
@@ -197,22 +224,39 @@ inline void GarbageCollector::markObject(Object* obj) {
     }
 }
 
-inline void GarbageCollector::markValue(Value& val) {
-    if (val.isObject()) {
-        markObject(static_cast<Object*>(val.getObject()));
+inline void GarbageCollector::drainMark() {
+    while (!mark_stack.empty()) {
+        Object* obj = mark_stack.back();
+        mark_stack.pop_back();
+        expandMarked(obj);
     }
 }
 
+inline void GarbageCollector::markValue(Value& val) {
+    if (!val.isObject()) return;
+    pushMarked(static_cast<Object*>(val.getObject()));
+    // 公开 API 的契约是"把 val 可达的对象全标记掉"，所以这里必须自己把
+    // 工作栈排空 —— 外部（root_tracer 回调、VM.hpp）逐个调 markValue，
+    // 没人会在外面再调一次 drainMark()。
+    // 排空的成本不重复：已标记的对象 pushMarked 会直接返回，
+    // 第二次起 drain 是个空循环。
+    drainMark();
+}
+
 inline void GarbageCollector::markAll() {
+    mark_stack.clear();
     for (Value* root : roots) {
-        markValue(*root);
+        if (root->isObject()) pushMarked(static_cast<Object*>(root->getObject()));
     }
     for (auto& range : root_ranges) {
         for (size_t i = 0; i < range.second; ++i) {
-            markValue(range.first[i]);
+            if (range.first[i].isObject()) pushMarked(static_cast<Object*>(range.first[i].getObject()));
         }
     }
+    // root_tracer 内部走的是公开的 markValue()，它自带 drain —— 顺带把上面
+    // 已入栈的一起排空了，最后这次 drain 通常是空循环。
     if (root_tracer) root_tracer(*this);
+    drainMark();
 }
 
 inline void GarbageCollector::sweep() {
@@ -297,15 +341,18 @@ inline StringObject* StringObject::create(const char* str, GarbageCollector* gc)
 }
 
 inline ArrayObject* ArrayObject::create(uint32_t cap, GarbageCollector* gc) {
-    size_t total = sizeof(ArrayObject) + cap * sizeof(Value);
+    // 与 Object.hpp 里非 GC 版保持一致：按 length 预分配 capacity 个槽位
+    uint32_t alloc = slotsFor(cap);
+    size_t total = sizeof(ArrayObject) + alloc * sizeof(Value);
     char* mem = static_cast<char*>(gc->allocateRaw(total));
     ArrayObject* obj = reinterpret_cast<ArrayObject*>(mem);
     obj->type = ObjectType::ARRAY;
     obj->marked = 0;
     obj->size = static_cast<uint32_t>(total);
     obj->next = nullptr;
-    obj->capacity = cap;
-    for (uint32_t i = 0; i < cap; ++i) {
+    obj->capacity = alloc;
+    obj->length = cap;
+    for (uint32_t i = 0; i < alloc; ++i) {
         new (&obj->elements[i]) Value();
     }
     gc->registerObject(obj);

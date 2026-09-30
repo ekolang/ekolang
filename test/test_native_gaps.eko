@@ -1,0 +1,71 @@
+// 回归：native parser / native 后端此前不支持的三件事
+//   1) 无括号 if / while —— parser 强制 consume('(')，而 VM 的编译器一直
+//      接受 Go 风格写法，同一份源码在两条后端上结果不同
+//   2) 嵌套函数定义（闭包）—— native 一律报 "不支持嵌套函数定义"
+//   3) import "mod" —— import 被当空语句丢掉，mod.add 原样吐进 C++，
+//      报 "'math' was not declared in this scope"
+//
+// 下面每段都在 VM 与 native 两条后端上跑，结果必须逐行一致。
+//
+// 注意：闭包对**标量**外层变量的写入不在本文件里断言 —— VM 的 upvalue 是
+// 按值拷贝的（Object.hpp 的 ClosureObject::create 写 obj->upvalues[i] = captured[i]），
+// 闭包内 `n = n + 1` 改的是副本，外层看不到；native 的 lambda 按引用捕获，能看到。
+// 两者当前**故意不一致**，见 docs/语言技术文档.md 的"已知缺陷"一节。
+
+print("=== 1. 无括号 if / while ===")
+var n = 7
+if n > 3 { print("big") } else { print("small") }
+if n > 99 { print("bad") } else { print("ok") }
+if n > 1 && n < 10 { print("in-range") }
+var i = 0
+while i < 3 {
+    print(i)
+    i = i + 1
+}
+// 括号写法必须照旧可用
+if (n > 3) { print("paren-ok") }
+for (i = 0; i < 2; i = i + 1) { print("for-paren", i) }
+// 嵌套在块里的无括号 if
+if n > 3 {
+    if n > 5 { print("nested-ok") }
+}
+
+print("=== 2. 闭包：读外层局部量 ===")
+func outerRead() {
+    x := 10
+    func inner() { return x * 2 }
+    return inner()
+}
+print(outerRead())
+
+print("=== 3. 闭包：写外层容器（堆对象天然共享）===")
+func outerWrite() {
+    var v = [5]
+    func inner() { v[1] = 9 }
+    inner()
+    return len(v)
+}
+print(outerWrite())
+
+print("=== 4. 闭包：带形参 ===")
+func withParam() {
+    var base = 100
+    func addTo(x) { return base + x }
+    return addTo(5)
+}
+print(withParam())
+
+print("=== 5. 闭包：外层循环里反复调用 ===")
+func loopUse() {
+    var seen = []
+    func step(x) { seen[len(seen)] = x }   // 元素写入，不是重绑定
+    for (i = 1; i <= 3; i = i + 1) { step(i) }
+    return len(seen)
+}
+print(loopUse())
+
+print("=== 6. import：模块函数与模块变量 ===")
+import "math";
+print(math.add(10, 20));
+print(math.PI);
+print(math.add(math.PI, 1));

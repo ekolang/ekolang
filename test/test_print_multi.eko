@@ -1,0 +1,31 @@
+// print 多实参：同行输出、实参间一个空格，末位换行。
+// 回归背景：原先 parsePrint 只解析一次表达式，print(1, 2, 3) 直接语法错。
+
+print(1, 2, 3)
+print("a", 1, true, "b")
+
+// 单实参与无实参保持原样
+print(1)
+print("solo")
+
+// 混合类型与容器
+var arr = [1, 2, 3]
+print("arr:", arr, "len:", len(arr))
+print("expr:", 1 + 2, 3 * 4, 10 / 3)
+
+// 尾逗号
+print(1, 2, 3,)
+print("tail", "comma",)
+
+// 无括号写法不受影响
+print 42
+print 1, 2
+
+// 多实参 print 可以正常参与循环，做成表格行
+var rows = [[0, 1, 0, 2], [1, 0, 2, 0], [2, 0, 0, 2]]
+var i = 0
+while (i < len(rows)) {
+    print("row", i, "->", rows[i])
+    i = i + 1
+}
+print("done")

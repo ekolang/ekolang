@@ -1,0 +1,18 @@
+--lifo--
+in lifo
+a2
+a1
+--earlyBind--
+body x=2
+show 1
+--args--
+body v=V2
+m V1/lit
+--nested--
+in nested
+a2
+a1
+--earlyReturn--
+before return
+a1
+--end--

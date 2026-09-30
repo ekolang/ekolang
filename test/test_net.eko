@@ -1,0 +1,37 @@
+// test_net.eko — 端到端验证三项运行时能力（输出确定，可纳入 .expected 回归）
+//
+//   1) 可增长的调用栈：handle() 每收到一段数据就递归调用自己一次
+//   2) 可挂起的阻塞 I/O：accept / recv 没有数据时交还 OS 线程
+//   3) fd -> 协程注册：NetPoller 负责在 fd 就绪时唤醒对应协程
+//
+// 只有 client 协程打印，所以输出恒为一行；server 侧完全静默，
+// 避免两个协程并发写 stdout 造成的行交错（顺序不确定，无法做精确比对）。
+// 并发多连接的版本见 test_net_concurrent.eko。
+
+func handle(conn, depth) {
+    var data = recv(conn)          // 无数据时挂起，交还 OS 线程
+    if data != "" {
+        send(conn, data)           // 原样回显
+        handle(conn, depth + 1)    // 递归：旧实现超过 64 层就 "Call stack overflow"
+    } else {
+        close(conn)                // 对端已关闭
+    }
+}
+
+func serve(listener) {
+    var conn = accept(listener)    // 没有连接时挂起
+    handle(conn, 0)
+}
+
+func client(port) {
+    var conn = dial("127.0.0.1", port)
+    send(conn, "hello-eko")
+    var echo = recv(conn)
+    print(len(echo))               // 9
+    close(conn)
+}
+
+var l = listen("127.0.0.1", 0)
+var p = port(l)
+go serve(l)
+go client(p)

@@ -1,0 +1,82 @@
+// 语义钉子：名字解析的前向引用。
+//
+// 背景：Compiler::prescanGlobals() 早就在解析之前预登记顶层变量名了（所以
+// 字节码那一侧本来就能编译这种程序），但 SemanticAnalyzer 是顺序遍历 +
+// 作用域查找，走到函数体时 `top` 还没进全局作用域，于是报
+//     Variable 'top' not declared
+// 同一个程序 native 后端能跑（它自己做了 prescan），VM 却编译不过。
+// 这种「后端比参考实现宽松」的分歧方向很糟：用户照 VM 的报错改代码，
+// 结果 native 那边根本不认这套写法。
+//
+// 现在 SemanticAnalyzer 也有了 prescanTopLevel()。但它只能**预登记顶层**，
+// 绝不能把函数体内的局部量提到全局 —— 否则会掩盖真正的「未声明」错误。
+
+// 函数体引用后面才声明的全局量
+func later() { return top }
+var top = 99
+print(later())
+
+// 顺序反过来也要行
+var first = 1
+func readFirst() { return first }
+print(readFirst())
+
+// 一条 var 声明一行、后一条另起一行（无分号，扫描必须能划清语句边界）
+func readLast() { return b2 }
+var b1 = 10
+var b2 = 20
+print(readLast())
+
+// 短变量声明形式
+func readShort() { return sv }
+sv := 33
+print(readShort())
+
+// 顶层裸赋值
+func readBare() { return bv }
+bv = 44
+print(readBare())
+
+// 互相递归：prescan 同时要把函数名预登记进 functionIndex，
+// 否则 isEven 编函数体时 lookupFunction("isOdd") 返回 -1，
+// 那句调用不会走 parseCall，而是掉到 parseStatement 末尾的兜底，
+// 报 "unexpected token '(' at statement level"。自递归没事（parseFunctionDef
+// 在编函数体前就登记了自己），所以只有互递归会炸 —— 这种不对称很难查。
+func isEven(n) {
+  if n == 0 { return true }
+  return isOdd(n - 1)
+}
+func isOdd(n) {
+  if n == 0 { return false }
+  return isEven(n - 1)
+}
+print(isEven(10))
+print(isOdd(7))
+
+// 自递归
+func fact(k) {
+  if k <= 1 { return 1 }
+  return k * fact(k - 1)
+}
+print(fact(5))
+
+// 嵌套函数内的自递归（native 侧要显式给 std::function，
+// 因为 auto 在推导自己的类型时无法引用自己）
+func outer(n) {
+  func inner(k) {
+    if k <= 1 { return 1 }
+    return k * inner(k - 1)
+  }
+  return inner(n)
+}
+print(outer(6))
+
+// 非递归的嵌套函数仍走 auto 路径
+func plain() {
+  func helper(x) { return x * 2 }
+  return helper(21)
+}
+print(plain())
+
+// 形参/实参个数不一致必须是编译错误，不是静默丢弃
+// （下面这些是反例，用注释保留；见 test_arity_check.eko）

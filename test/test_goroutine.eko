@@ -1,3 +1,13 @@
+// diff: unordered（输出顺序无关）
+//
+// go 起的协程是真并发，打印顺序天生不确定 —— 这是语言语义，不是缺陷。
+// 连跑本文件能看到多种 worker 排列，VM 与 native 都一样。所以差分测试
+// 按「内容集合一致」校验，不校验顺序（见 native_diff.py 的 is_unordered）。
+//
+// 这里刻意让 5 个协程都写 stdout：并发下 std::cout 有交错风险，用来验证
+// print 的整行原子性（eko_runtime.h 的 eko_print_guard / VM 的 printMutex）。
+// 如果哪天锁坏了，这里会打出 `worker Aworker Bdone done` 这样的残行。
+
 func worker(id) {
     print("worker " + id + " done")
 }

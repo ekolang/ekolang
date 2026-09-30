@@ -1,0 +1,22 @@
+one
+two
+three
+many
+first
+after-switch
+B
+only-default
+nested-hit
+nested-miss
+pair 0 0
+pair 1 0
+after-break
+cell 0 0
+cell 0 2
+cell 2 0
+cell 2 2
+while 1
+while 2
+while 4
+k-is 5
+final-n 42

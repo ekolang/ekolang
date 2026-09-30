@@ -1,0 +1,67 @@
+// 本轮修掉的 VM 侧缺陷的确定性回归（两后端必须逐行一致）。
+// 每一段对应 §12「本轮已修」里的一条。段内注释写的是**该段要保证的语义**，
+// 不是改之前的输出 —— 改之前的实测值记在 §12，不在这里复述。
+func a1() { print("a1") }
+func a2() { print("a2") }
+func show(v) { print("show " + v) }
+
+// 1) defer：LIFO（a2 先于 a1）+ 实参在 defer 语句处求值（x 已改成 2 仍打 1）
+//    + defer 是函数级的（跨 body）+ 提前 return 一样要跑
+func t1() {
+    defer a1()
+    defer a2()
+    var x = 1
+    defer show(x)
+    x = 2
+    print("body x=" + x)
+}
+
+func t1early() {
+    defer a1()
+    print("before return")
+    return
+}
+
+// 2) 闭包：写回外层可见，且两个闭包共享同一个变量
+//    （要求 n after 2 inc = 2、n after 3 dec = -1）
+func t2() {
+    n := 0
+    func inc() { n = n + 1 }
+    func dec() { n = n - 1 }
+    inc()
+    inc()
+    print("n after 2 inc = " + n)
+    dec()
+    dec()
+    dec()
+    print("n after 3 dec = " + n)
+}
+
+// 3) prescanGlobals：两个函数内的同名变量必须各自独立（1 与 101，互不干扰）
+func t3a() { c := 0; c = c + 1; print("a c=" + c) }
+func t3b() { c := 100; c = c + 1; print("b c=" + c) }
+
+// 4) "+" 遇任一为字符串即拼接；int / float / nil / 数组都走同一条路径
+//    （要求 a=1、1a、s=2.5、n=nil、arr=[1, 2]，不得出现地址样的大整数）
+func t4() {
+    print("a=" + 1)
+    print(1 + "a")
+    print("s=" + 2.5)
+    print("n=" + nil)
+    print("t0=" + tasks())
+    var arr = [1, 2]
+    print("arr=" + arr)
+}
+
+print("--t1--")
+t1()
+print("--t1early--")
+t1early()
+print("--t2--")
+t2()
+print("--t3--")
+t3a()
+t3b()
+print("--t4--")
+t4()
+print("--end--")

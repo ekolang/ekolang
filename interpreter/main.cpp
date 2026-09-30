@@ -2,10 +2,18 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#ifdef _WIN32
+#  include <process.h>
+#  define eko_getpid _getpid
+#else
+#  include <unistd.h>
+#  define eko_getpid getpid
+#endif
 #include "Interpreter.hpp"
 #include "compiler/Lexer.hpp"
 #include "parser/parser.hpp"
 #include "backends/NativeBackend.hpp"
+#include "core/Prelude.hpp"
 
 // ── 共享前端（lexer -> parser）：vm 与原生后端共用的统一入口 ──
 // 原生路线不再寄生在 Interpreter / VM 类上，而是由顶层 Driver 直接驱动，
@@ -13,9 +21,11 @@
 namespace Driver {
     // 原生 AOT：将 eko 源码转译为等价 C++ 源码并写入 cppPath。
     // 返回 false 表示失败，errMsg 含原因。不触碰任何 VM 寄存器逻辑。
-    bool emitNativeCpp(const std::string& source, const std::string& cppPath, std::string& errMsg) {
+    // srcDir 是源文件所在目录，native 后端靠它解析 `import "m"`。
+    bool emitNativeCpp(const std::string& source, const std::string& cppPath,
+                       std::string& errMsg, const std::string& srcDir) {
         errMsg.clear();
-        return backends::NativeBackend::generate(source, cppPath, errMsg);
+        return backends::NativeBackend::generate(source, cppPath, errMsg, srcDir);
     }
 }
 
@@ -151,6 +161,16 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
+    // 内置数学库（abs/min/max/clamp/sign/floor/ceil/round/trunc）以源码形式
+    // 前置。放在这里而不是各后端内部，是为了保证 VM 与 native 两条路径拿到
+    // **完全相同**的源文本 —— 内建清单一旦有两份实现就会漂移
+    // （Builtins.hpp 的文件头记录了同样的教训）。
+    //
+    // 同时它对字节码缓存是自愈的：缓存文件名与校验都是 hashSource(source)，
+    // 注入后源码变了 → 哈希变了 → 旧缓存永不命中、新缓存包含内建函数。字节码
+    // 格式本身没动（没有新操作码、没有新字段），所以不需要 bump VERSION。
+    source = eko_prelude::inject(source);
+
     Interpreter interp(config);
 
     // 设置当前文件目录（用于 import 路径解析）
@@ -183,8 +203,14 @@ int main(int argc, char* argv[]) {
             base = base.substr(0, dot);
         std::string cppPath = base + ".gen.cpp";
         std::string exePath = base + ".native.exe";
+        // import "m" 的相对路径基准 = 源文件所在目录（无目录分隔符时用 "."）
+        std::string srcDir = ".";
+        {
+            auto sep = sourceFile.find_last_of("/\\");
+            if (sep != std::string::npos) srcDir = sourceFile.substr(0, sep);
+        }
         std::string errMsg;
-        if (!Driver::emitNativeCpp(source, cppPath, errMsg)) {
+        if (!Driver::emitNativeCpp(source, cppPath, errMsg, srcDir)) {
             std::cerr << "原生编译错误: " << errMsg << "\n";
             return 1;
         }
@@ -195,9 +221,30 @@ int main(int argc, char* argv[]) {
         // 调用 g++ 编译为原生可执行文件（复用机器上的 mingw 工具链）。
         // 将 g++ 的 stdout+stderr 重定向到临时文件，编译失败时透传真实报错（含 .gen.cpp 行号），
         // 并保留 .gen.cpp 供用户定位（不删除中间文件）。
-        std::string errFile = base + ".native.err.txt";
+        // 重定向目标的名字必须带 pid。
+        //
+        // 原来固定叫 `<base>.native.err.txt`，于是只要上一次运行**没走到
+        // 下面的 std::remove**（进程被超时杀掉、Ctrl-C、机器断电），这个
+        // 文件就会留在盘上；而只要还有进程持有它（上一轮残留的 cmd.exe /
+        // g++ 都可能），下一次 cmd 就打不开这个重定向目标，**g++ 根本没被
+        // 启动**，ekoc 却因为 `rc != 0` 报「C++ 编译失败 (rc=1)」并透传
+        // 一个空错误 —— 症状与真实的编译错误一模一样。
+        //
+        // 这在差分回归里是致命的：test/native_diff.py 要为每个用例调一次
+        // g++，一旦撞上一次就测出 `rc=1`，而单独跑同一个用例完全正常。
+        // 实测一次全量跑 37/84 全红，逐个单跑全部通过 —— 全部是假失败。
+        //
+        // 带 pid 之后，新进程永远不会指向别人持有的文件。
+        std::string errFile = base + ".native.err." + std::to_string(eko_getpid()) + ".txt";
+        // -lws2_32：生成的程序可能用到 socket（eko_runtime.h 里的 listen /
+        // dial / accept / recv / send / close）。eko_runtime.h 里的
+        // `#pragma comment(lib, "ws2_32.lib")` 只对 MSVC 有效，MinGW 直接
+        // 忽略，于是链接期报 undefined reference to `__imp_socket'。
+        // 代价是无条件多链一个库（不改输出，不影响不含 socket 的程序），
+        // 比在 C++ 里做条件链接判断简单可靠。
         std::string cmd = "g++ -std=c++17 -O2 -Iinterpreter/backends -o \""
-                        + exePath + "\" \"" + cppPath + "\" > \"" + errFile + "\" 2>&1";
+                        + exePath + "\" \"" + cppPath
+                        + "\" -lws2_32 > \"" + errFile + "\" 2>&1";
         int rc = std::system(cmd.c_str());
         if (rc != 0) {
             std::string errOut = readFile(errFile);

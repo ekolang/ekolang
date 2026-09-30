@@ -1,0 +1,46 @@
+// 语义钉子：`has` 是 map 的成员判断，对数组一律 false。
+//
+// VM 的 op_has（VMOptimized.hpp:1552）只认 ObjectType::MAP，对别的类型一律
+// found=false。native 侧曾经给 vec 加了一条「下标在范围内就算命中」的分支，
+// 于是
+//     print("has-on-slice:", has([1, 2], 1))
+// VM 报 false、native 报 true —— 两边都能编译、都能跑，只有这一个值不同。
+//
+// 现在两边一致：has 只管 map。数组要判断某元素在不在，用 indexOf 之类
+// 的独立内建，不要挪用 has。
+m := {"a": 1, "b": 2}
+print("has-hit:", has(m, "a"), has(m, "b"))
+print("has-miss:", has(m, "z"))
+print("has-empty:", has({}, "a"))
+
+var mv = {"k": 9}
+print("has-var:", has(mv, "k"))
+
+// 对数组/字符串：恒为 false
+print("has-on-vec-int:", has([1, 2], 1))
+print("has-on-vec-oob:", has([1, 2], 5))
+print("has-on-vec-str:", has([1, 2], "a"))
+print("has-on-emptyvec:", has([], 0))
+print("has-on-string:", has("abc", "a"))
+print("has-on-nil:", has(nil, "a"))
+
+// 嵌套 map
+var inner2 = {"q": 1}
+var outer2 = {"in": inner2}
+print("has-nested:", has(outer2, "in"), has(outer2, "zz"))
+
+// 顺序敏感：has 之后指令流不能错位
+var seq = {"a": 1}
+print("seq0:", has(seq, "a"))
+var n1 = 42
+print("seq1:", n1)
+n1 = 43
+print("seq2:", n1)
+var sl = [9, 8, 7]
+print("seq3:", has(sl, 9))
+n1 = 44
+print("seq4:", n1)
+
+// 值 0 / 空串作为 key 也要正常
+var z = {"": 1, "0": 2}
+print("has-emptykey:", has(z, ""), has(z, "0"))

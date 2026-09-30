@@ -1,0 +1,25 @@
+// diff: unordered（输出顺序无关）
+//
+// `go f(a)` 的实参必须在 **go 语句所在的位置**求值完，再交给协程
+// （Go 规范如此：函数值与实参在调用方的 goroutine 里先算出）。
+// native 后端靠「先把实参落到临时量，再让 lambda 捕获临时量」实现：
+//
+//     { EkoValue __go0 = x; eko_go([=]{ report(__go0); }); }
+//
+// 不能直接写 `eko_go([=]{ report(x); })`：C++ 的按值捕获只作用于自动变量，
+// 文件作用域的全局量不走捕获、而是按名查找到同一个全局对象。少了临时量
+// 这一步，协程看到的是「跑起来时」的 x，下面两条就都会打成 2。
+//
+// 哨兵行是 999：两个协程都必须在进程退出前跑完（native 侧靠 main 结尾的
+// eko_join_all，VM 侧靠 waitAllDone）。少了这一行就说明有协程被掐掉了。
+
+func report(n) {
+    print(n)
+}
+
+var x = 1
+go report(x)     // 必须是 1
+x = 2
+go report(x)     // 必须是 2
+
+print(999)

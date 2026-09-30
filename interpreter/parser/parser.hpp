@@ -65,6 +65,32 @@ private:
         if (check(k)) { advance(); return true; }
         return false;
     }
+
+    // 解析「逗号分隔的若干元素」，元素由 parseOne 产生；closer 是收尾 token。
+    // 紧跟 closer 时一个元素都不解析，返回 false。
+    //
+    // 为什么要有这个 helper：列表、map 字面量、调用实参、print 实参这四处是
+    // 同一套「吃掉逗号 → 再看是不是收尾」的逻辑，而它极易写错 —— 把收尾检查
+    // 放进 do-while 的循环条件会漏掉 `[3,]` 这种「逗号就是最后一个 token」的
+    // 写法（那次循环条件为假，再也进不去，尾部那个 `,` 没人处理）。写成
+    // 「先吃逗号、再查收尾」才对。集中一处后，新增语法糖不会重蹈覆辙。
+    //
+    // 尾随逗号必须是合法语法：VM 一直接受 `[1, 2, 3,]` 和 `f(a,)`，native
+    // 之前直接报语法错误 —— 同一个源文件两个后端给出不同结果是最糟的一类
+    // 分歧，比「都不支持」难查得多。
+    template <class P>
+    bool commaSeparated(TokenKind closer, P parseOne) {
+        if (check(closer)) return false;
+        do {
+            parseOne();
+            if (!match(TokenKind::COMMA)) break;   // 没有逗号 → 列表到此结束
+            if (check(closer)) break;              // 尾随逗号 → 等价于没有
+        } while (true);
+        return true;
+    }
+
+    // 试探性解析失败时回退到某个位置（tryShortVarDecl / for-range 扫描用）
+    void restoreTo(size_t pos) { if (pos < tokens.size()) current = pos; }
     // 期望某 token，否则报错（不影响后续恢复）
     const Token& consume(TokenKind k, const std::string& msg) {
         if (check(k)) return advance();
@@ -88,6 +114,7 @@ private:
             case TokenKind::TRY: case TokenKind::PRINT: case TokenKind::INPUT:
             case TokenKind::READ: case TokenKind::WRITE: case TokenKind::CLEAR:
             case TokenKind::PROMPT: case TokenKind::LOG: case TokenKind::IDENTIFIER:
+            case TokenKind::GO: case TokenKind::DEFER:
             case TokenKind::LBRACE:
                 return true;
             default:
@@ -125,9 +152,34 @@ private:
         if (match(TokenKind::FUNC))   return funcDeclaration();
         if (match(TokenKind::CLASS))  return classDeclaration();
         if (match(TokenKind::IMPORT)) return importDeclaration();
+        if (match(TokenKind::EXPORT)) return exportDeclaration();
         if (match(TokenKind::VAR))    return varDeclaration(false);
         if (match(TokenKind::CONST))  return varDeclaration(true);
         return statement();
+    }
+
+    // `export add;` / `export mod.a;` / `export add, PI;`
+    // export 本身不产生运行期语义，只是给模块加载阶段收集导出用；VM 编译器
+    // （Compiler.hpp）对 EXPORT 的处理就是「跳到 ; 为止」。parser 必须也认它，
+    // 否则 module.eko 里的 export 行会被当成表达式语句报 "期望表达式"。
+    std::unique_ptr<ast::Stmt> exportDeclaration() {
+        auto tok = previous();
+        auto s = std::make_unique<ast::ExportStmt>("");
+        s->line = tok.line; s->column = tok.column;
+        if (match(TokenKind::SEMICOLON)) return s;      // 裸 `export;` 容忍
+        std::string first = consume(TokenKind::IDENTIFIER, "export 后期望名字").text;
+        if (match(TokenKind::DOT)) {
+            // 限定名：只留最后一段，模块名由 import 语句提供
+            std::string member = consume(TokenKind::IDENTIFIER, "'.' 后期望成员名").text;
+            s->members.push_back(first);
+            first = member;
+        }
+        s->name = first;
+        while (match(TokenKind::COMMA)) {
+            s->members.push_back(consume(TokenKind::IDENTIFIER, "',' 后期望名字").text);
+        }
+        if (check(TokenKind::SEMICOLON)) advance();
+        return s;
     }
 
     std::unique_ptr<ast::Stmt> importDeclaration() {
@@ -205,10 +257,112 @@ private:
         return f;
     }
 
+    // 丢弃变量的名字。`var n := expr` 要「求值 expr 但丢掉结果」，而 AST 里
+    // ExprStmt 只接受赋值、裸调用会报错，所以唯一能表达的形状是绑定到一个
+    // 没人读的名字上。按行列号命名而不是全局计数器：同一个位置在 AST 里只会
+    // 出现一次（parser 每轮都新建），所以行列号天然唯一，重复 parse 也不会撞。
+    static std::string discardName(const Token& tok) {
+        return "__var_discard_" + std::to_string(tok.line) + "_" +
+               std::to_string(tok.column);
+    }
+
     std::unique_ptr<ast::Stmt> varDeclaration(bool isConst) {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望变量名").text;
         std::unique_ptr<ast::Expr> init;
+        // `var a, b := expr` —— VM 上这**不是**解构，而是被拆成两段独立语句：
+        //   1. `var a`     Compiler::parseVar（Compiler.hpp:1509）只认
+        //                  `var name = expr`，看到逗号就直接 return。所以 a
+        //                  从未被声明也从未被赋值 —— 读它得到 nil。
+        //   2. `b := expr` 一条完全普通的短变量声明，自己重新解析。
+        // VM 实测确认了这个拆法：
+        //     func two()   { return 1, 2 }
+        //     func three() { return 7, 8, 9 }
+        //     var a, b := two()          → nil [1, 2]    剩下 1 个名字 → 拿整个值
+        //     var c, d, e := two()       → nil 1 2        剩下 2 个 → 按下标解构
+        //     var f, g, h, i := three()  → nil 7 8 9
+        //     var w := two()             → nil           剩下 0 个 → 什么都不赋
+        // 一句话：**第一个名字永远是 nil，其余名字按普通 `:=` 处理**
+        // （1 个就整体绑定，≥2 个才解构）。
+        // 第一个名字被丢掉这件事是 VM 的疏漏（`var` 的多变量形式压根没实现），
+        // 但它是**可观察行为**，差分测试就是按这个比的，所以只能照抄。
+        //
+        // 照抄的方式：丢掉的第一个名字发成「无初始化器的 VarStmt」—— 它的 codegen
+        // 正是 `EkoValue a = EkoValue::nil_();`，与 VM 读未声明量得 nil 一致；
+        // 剩下的名字发成正常的 ShortVarDeclStmt，多变量解构已经支持。
+        // 入口条件是「`:=` 或 `,`」而不是只判 `,`：`var n := expr` 是单名字的
+        // 短声明，根本没有逗号。
+        if (check(TokenKind::COLON_ASSIGN) || check(TokenKind::COMMA)) {
+            const size_t save = current;
+            std::vector<std::string> names;
+            names.push_back(name);
+            bool namesOk = true;
+            while (match(TokenKind::COMMA)) {
+                if (!check(TokenKind::IDENTIFIER)) { namesOk = false; break; }
+                names.push_back(advance().text);
+            }
+            if (namesOk && match(TokenKind::COLON_ASSIGN)) {
+                std::vector<std::unique_ptr<ast::Expr>> values;
+                values.push_back(expression());
+                while (match(TokenKind::COMMA)) values.push_back(expression());
+                if (check(TokenKind::SEMICOLON)) advance();
+
+                // 单名字的 `var n := expr`：所有名字都拿不到值 —— VM 实测
+                //     var w := side()    → 打印 SIDE，然后 w 是 nil
+                // 也就是说**表达式照常求值（副作用保留），但结果被丢弃**。
+                // 这个形式 VM 其实压根不支持（Compiler::parseVar 只认
+                // `var name = expr`），它能跑通纯属错误恢复的巧合：RHS 是调用
+                // 时凑巧执行了，RHS 是字面量时直接报
+                // 「unexpected token '0' at statement level」。
+                // 所以这里不是「照抄 VM 语义」，而是 native 单方面按
+                // 「求值后丢弃 + 变量为 nil」实现。native 本来就比 VM 宽松
+                // （多处如此），宽松方向不会制造差分测试要抓的分歧。
+                //
+                // 抛掉的值必须真的求值，否则 `var w := side()` 会把 side() 的
+                // 副作用一起弄丢 —— 那才是真的和 VM 分歧。发成「绑定到一个按位置
+                // 命名的丢弃变量」是当前 AST 里唯一能表达「求值并丢弃」的形状
+                // （ExprStmt 只接受赋值，裸调用会报错）。
+                if (names.size() == 1) {
+                    auto blk  = std::make_unique<ast::BlockStmt>();
+                    auto toss = std::make_unique<ast::ShortVarDeclStmt>(
+                        std::vector<std::string>{discardName(tok)},
+                        std::move(values));
+                    toss->line = tok.line; toss->column = tok.column;
+                    blk->statements.push_back(std::move(toss));
+                    auto nilv = std::make_unique<ast::LiteralExpr>(
+                        ast::LiteralExpr::Type::NONE, std::string());
+                    auto keep = std::make_unique<ast::VarStmt>(names[0], isConst,
+                                                               std::move(nilv));
+                    keep->line = tok.line; keep->column = tok.column;
+                    blk->statements.push_back(std::move(keep));
+                    return blk;
+                }
+
+                // 被丢掉的第一个名字必须**带一个显式的 nil 定义**，不能只发一个
+                // 无初始化器的 VarStmt：NativeBackend 的 collectDefs 会把无初始化
+                // 的 VarStmt 收进数值候选，于是 `var a, b := two()` 里的 a 被推成
+                // int，使用点发成 `EkoValue::integer(a)`，而声明发成 `EkoValue a`
+                // —— g++ 报 cannot convert 'EkoValue' to 'long long int'。
+                // 给了 nil 定义之后推断能证明它永远不是数值，两边就一致了。
+                auto nilv = std::make_unique<ast::LiteralExpr>(
+                    ast::LiteralExpr::Type::NONE, std::string());
+                auto blk  = std::make_unique<ast::BlockStmt>();
+                auto drop = std::make_unique<ast::VarStmt>(names[0], isConst,
+                                                          std::move(nilv));
+                drop->line = tok.line; drop->column = tok.column;
+                blk->statements.push_back(std::move(drop));
+                auto sv = std::make_unique<ast::ShortVarDeclStmt>(
+                    std::vector<std::string>(names.begin() + 1, names.end()),
+                    std::move(values));
+                sv->line = tok.line; sv->column = tok.column;
+                blk->statements.push_back(std::move(sv));
+                return blk;
+            }
+            // 不是 `:=` 形式：这不是多变量 var，退回单变量路径，
+            // 让后面的错误路径按老样子报错（VM 同样在语句级拒绝逗号）。
+            restoreTo(save);
+        }
+
         if (match(TokenKind::ASSIGN)) {
             init = expression();
         }
@@ -216,6 +370,30 @@ private:
         auto v = std::make_unique<ast::VarStmt>(name, isConst, std::move(init));
         v->line = tok.line; v->column = tok.column;
         return v;
+    }
+
+    // `a := 1` / `a, b := f()`。左侧先按「标识符 (, 标识符)*」扫出来，
+    // 见到 ':=' 才确认这是短声明 —— 扫失败就把位置复位，交给普通表达式解析。
+    // 之所以不把 := 接进 expression()，是因为它只允许出现在语句位置，
+    // 混进表达式优先级链会让 `if x := 1; ...` 之类的边界变得含糊。
+    std::unique_ptr<ast::Stmt> tryShortVarDecl() {
+        size_t start = current;
+        if (!check(TokenKind::IDENTIFIER)) return nullptr;
+        std::vector<std::string> names;
+        names.push_back(advance().text);
+        while (match(TokenKind::COMMA)) {
+            if (!check(TokenKind::IDENTIFIER)) { restoreTo(start); return nullptr; }
+            names.push_back(advance().text);
+        }
+        if (!match(TokenKind::COLON_ASSIGN)) { restoreTo(start); return nullptr; }
+        auto tok = previous();
+        std::vector<std::unique_ptr<ast::Expr>> values;
+        values.push_back(expression());
+        while (match(TokenKind::COMMA)) values.push_back(expression());
+        // 不在这里吃掉尾随 ';'：for 初始化需要调用方自己消费，语句位置则不需要。
+        auto s = std::make_unique<ast::ShortVarDeclStmt>(std::move(names), std::move(values));
+        s->line = tok.line; s->column = tok.column;
+        return s;
     }
 
     // 语句（非声明）
@@ -228,13 +406,37 @@ private:
         if (match(TokenKind::BREAK))    return breakStatement();
         if (match(TokenKind::CONTINUE)) return continueStatement();
         if (match(TokenKind::TRY))      return tryStatement();
+        if (match(TokenKind::GO))       return goStatement();
+        if (match(TokenKind::DEFER))    return deferStatement();
         if (match(TokenKind::LBRACE))   return blockStatement();
         if (match(TokenKind::PRINT) || match(TokenKind::INPUT) ||
             match(TokenKind::READ) || match(TokenKind::WRITE) ||
             match(TokenKind::CLEAR) || match(TokenKind::PROMPT) || match(TokenKind::LOG)) {
             return consoleStatement();
         }
+        if (auto svd = tryShortVarDecl()) {   // 必须在 expressionStatement 之前
+            if (check(TokenKind::SEMICOLON)) advance();
+            return svd;
+        }
         return expressionStatement();
+    }
+
+    std::unique_ptr<ast::Stmt> goStatement() {
+        auto tok = previous();
+        auto call = expression();
+        if (check(TokenKind::SEMICOLON)) advance();
+        auto s = std::make_unique<ast::GoStmt>(std::move(call));
+        s->line = tok.line; s->column = tok.column;
+        return s;
+    }
+
+    std::unique_ptr<ast::Stmt> deferStatement() {
+        auto tok = previous();
+        auto call = expression();
+        if (check(TokenKind::SEMICOLON)) advance();
+        auto s = std::make_unique<ast::DeferStmt>(std::move(call));
+        s->line = tok.line; s->column = tok.column;
+        return s;
     }
 
     std::unique_ptr<ast::BlockStmt> blockStatement() {
@@ -255,26 +457,59 @@ private:
         return block;
     }
 
+    // `if init; cond` 的 init 子句：VAR/CONST 声明、`:=` 短声明，
+    // 或任意简单语句（`if data, err := f(); err != nil` 走短声明分支）。
+    std::unique_ptr<ast::Stmt> ifInitClause() {
+        if (match(TokenKind::VAR))   return varDeclaration(false);
+        if (match(TokenKind::CONST)) return varDeclaration(true);
+        if (auto svd = tryShortVarDecl()) return svd;
+        return expressionStatement();
+    }
+
     std::unique_ptr<ast::Stmt> ifStatement() {
         auto tok = previous();
-        consume(TokenKind::LPAREN, "if 后期望 '('");
-        auto cond = expression();
-        consume(TokenKind::RPAREN, "期望 ')' 结束条件");
+        // 括号是可选的：`if (c) { }` 与 `if c { }` 都合法。
+        // 与 forStatement() 同一套理由 —— VM 的编译器本来就接受无括号写法
+        // （测试里 test_net / test_net_concurrent 大量使用），native parser
+        // 强制要求 '(' 会让同一份源码在两条后端上结果不同。
+        bool paren = match(TokenKind::LPAREN);
+        // 先按「无 init」解析条件；若紧接着是 ';'，说明第一个分号前是 init。
+        // 用位置回退实现，避免在条件解析里引入额外状态。
+        size_t afterLParen = current;
+        std::unique_ptr<ast::Stmt> init;
+        std::unique_ptr<ast::Expr> cond;
+        {
+            std::unique_ptr<ast::Expr> first = expression();
+            if (check(TokenKind::SEMICOLON)) {
+                advance();                       // 吃掉 ';'
+                init = ifInitClause();
+                consume(TokenKind::SEMICOLON, "if 初始化后期望 ';'");
+                cond = expression();
+            } else {
+                cond = std::move(first);
+            }
+        }
+        (void)afterLParen;
+        if (paren) consume(TokenKind::RPAREN, "期望 ')' 结束条件");
         auto thenB = statement();
         std::unique_ptr<ast::Stmt> elseB;
         if (match(TokenKind::ELSE)) {
             elseB = statement();
         }
-        auto s = std::make_unique<ast::IfStmt>(std::move(cond), std::move(thenB), std::move(elseB));
+        auto s = init ? std::make_unique<ast::IfStmt>(std::move(init), std::move(cond),
+                                                      std::move(thenB), std::move(elseB))
+                      : std::make_unique<ast::IfStmt>(std::move(cond), std::move(thenB),
+                                                      std::move(elseB));
         s->line = tok.line; s->column = tok.column;
         return s;
     }
 
     std::unique_ptr<ast::Stmt> whileStatement() {
         auto tok = previous();
-        consume(TokenKind::LPAREN, "while 后期望 '('");
+        // 括号可选，同 ifStatement()。
+        bool paren = match(TokenKind::LPAREN);
         auto cond = expression();
-        consume(TokenKind::RPAREN, "期望 ')' 结束条件");
+        if (paren) consume(TokenKind::RPAREN, "while 后期望 ')'");
         auto body = statement();
         auto s = std::make_unique<ast::WhileStmt>(std::move(cond), std::move(body));
         s->line = tok.line; s->column = tok.column;
@@ -284,14 +519,55 @@ private:
     // 2.4 语法糖：for -> while（解析阶段保留 ForStmt，执行/编译按 while 展开）
     std::unique_ptr<ast::Stmt> forStatement() {
         auto tok = previous();
-        consume(TokenKind::LPAREN, "for 后期望 '('");
+
+        // 先试 `for k, v := range coll`（无括号）。识别不了就原样回退到
+        // 经典三段式 for，位置由 restoreTo 保证。
+        size_t start = current;
+        {
+            std::string k1, k2;
+            bool sawAny = false;
+            if (check(TokenKind::IDENTIFIER)) { k1 = advance().text; sawAny = true; }
+            if (sawAny && check(TokenKind::COMMA)) {
+                advance();
+                if (check(TokenKind::IDENTIFIER)) k2 = advance().text;
+                else { restoreTo(start); }
+            }
+            if (check(TokenKind::COLON_ASSIGN)) {
+                advance();
+                if (check(TokenKind::RANGE)) {
+                    advance();
+                    auto coll = expression();
+                    auto body = statement();
+                    // 语义与 Go 相反：只写一个变量时它是**值**，写两个时
+                    // 第一个才是下标。映射到 keyVar/valueVar 上：
+                    //   for v := range c   → keyVar="",   valueVar=v
+                    //   for k, v := range c→ keyVar=k,   valueVar=v
+                    std::string keyVar, valVar;
+                    if (k2.empty()) { keyVar = ""; valVar = k1; }
+                    else            { keyVar = k1; valVar = k2; }
+                    auto s = std::make_unique<ast::RangeStmt>(keyVar, valVar,
+                                                              std::move(coll), std::move(body));
+                    s->line = tok.line; s->column = tok.column;
+                    return s;
+                }
+            }
+            restoreTo(start);
+        }
+
+        // 括号是可选的：`for (i := 0; ...)` 与 `for i := 0; ...` 都合法。
+        // 强制要求 '(' 会让无括号写法（Go 风格，也是本语言测试里大量使用的
+        // 形式）直接报 "for 后期望 '('"。
+        bool paren = match(TokenKind::LPAREN);
 
         std::unique_ptr<ast::Stmt> init;
-        if (!check(TokenKind::SEMICOLON)) {
+        if (!check(TokenKind::SEMICOLON) && !check(TokenKind::LBRACE)) {
             if (match(TokenKind::VAR)) {
-                init = varDeclaration(false); // 自带分号已消费
+                init = varDeclaration(false); // varDeclaration 自己吃掉尾随的 ';'
             } else if (match(TokenKind::CONST)) {
-                init = varDeclaration(true);   // 自带分号已消费
+                init = varDeclaration(true);
+            } else if (auto svd = tryShortVarDecl()) {
+                init = std::move(svd);         // `for i := 0; ...`
+                consume(TokenKind::SEMICOLON, "for 初始化后期望 ';'");
             } else {
                 init = std::make_unique<ast::ExprStmt>(expression());
                 consume(TokenKind::SEMICOLON, "for 初始化后期望 ';'");
@@ -307,10 +583,10 @@ private:
         consume(TokenKind::SEMICOLON, "for 条件后期望 ';'");
 
         std::unique_ptr<ast::Expr> inc;
-        if (!check(TokenKind::RPAREN)) {
+        if (!check(TokenKind::RPAREN) && !check(TokenKind::LBRACE)) {
             inc = expression();
         }
-        consume(TokenKind::RPAREN, "for 后期望 ')'");
+        if (paren) consume(TokenKind::RPAREN, "for 后期望 ')'");
 
         auto body = statement();
         auto s = std::make_unique<ast::ForStmt>(std::move(init), std::move(cond),
@@ -360,8 +636,39 @@ private:
     std::unique_ptr<ast::Stmt> returnStatement() {
         auto tok = previous();
         std::unique_ptr<ast::Expr> val;
-        if (!check(TokenKind::SEMICOLON) && !isAtEnd()) {
+        // RBRACE 必须一并排除：`return` 后面紧跟 `}`（裸 return）时，
+        // 只看 SEMICOLON / isAtEnd() 会误判成「后面有表达式」，
+        // 于是 expression() 去解析 '}' 报「期望表达式」。
+        // 这是 native 侧独有的暴露：裸 return 是 Go 式常用写法，
+        // `if cond { return }` 这种早退在 native 下直接解析不过。
+        if (!check(TokenKind::SEMICOLON) && !check(TokenKind::RBRACE) && !isAtEnd()) {
             val = expression();
+            // 多返回值 `return a, b, c`：**打包成数组**，不是发成元组。
+            //
+            // 这不是权宜之计，是 VM 的模型本身：Compiler::parseReturn 走
+            // OP_MULTI_RETURN，把 N 个值 PUSH 进栈再打包成一个数组返回。
+            // 钉住这个形状的证据是 VM 的可观察行为 ——
+            //     func two() { return 1, 2 }
+            //     print(two())     → [1, 2]    整体返回就是数组
+            //     a, b := two()    → 1 2       按下标解构
+            //     n, o := one()    → nil nil   单返回值按 0/1 取都是 nil
+            // 既然「多返回值」就是「一个数组」，AST 里既没必要也没位置放第二个
+            // 表达式；存成 ListExpr 后 `return a, b` 与 `return [a, b]` 走同一条
+            // codegen，不用为多返回值单开一套。
+            //
+            // 之前这里是直接不管逗号的，于是 native 在 `return 1, 2` 上报
+            // 「期望表达式(遇到 ',')」—— 而同一个文件 VM 编译通过。两后端用
+            // 的是两套 parser（native 走 parser/parser.hpp，VM 走
+            // compiler/Compiler.hpp 里那套手写的），所以这是 native 独有的坑。
+            if (match(TokenKind::COMMA)) {
+                auto list = std::make_unique<ast::ListExpr>();
+                list->elements.push_back(std::move(val));
+                while (true) {
+                    list->elements.push_back(expression());
+                    if (!match(TokenKind::COMMA)) break;
+                }
+                val = std::move(list);
+            }
         }
         if (check(TokenKind::SEMICOLON)) advance();
         auto s = std::make_unique<ast::ReturnStmt>(std::move(val));
@@ -405,15 +712,23 @@ private:
         std::string cmd = tok.text;
         auto s = std::make_unique<ast::ConsoleStmt>(cmd);
         s->line = tok.line; s->column = tok.column;
-        // print/read/write/prompt 后可有 '(' 参数列表，也可直接跟表达式
+        // print/read/write/prompt 后可有 '(' 参数列表，也可直接跟表达式。
+        // 两种形式都允许多个实参：`print 1, 2` 和 `print(1, 2)` 等价。
         if (match(TokenKind::LPAREN)) {
             if (!check(TokenKind::RPAREN)) {
-                do { s->arguments.push_back(expression()); }
-                while (match(TokenKind::COMMA));
+                commaSeparated(TokenKind::RPAREN, [&] {
+                    s->arguments.push_back(expression());
+                });
             }
             consume(TokenKind::RPAREN, "期望 ')' 结束参数");
         } else if (!check(TokenKind::SEMICOLON) && !isAtEnd()) {
-            s->arguments.push_back(expression());
+            // 无括号形式：靠逗号判断实参结束。但循环必须同时盯着 ';'/EOF，
+            // 否则 `print 1; print 2` 里第二个 print 的首行表达式会把前一条
+            // 语句的分号当成逗号继续往下吃。
+            do {
+                s->arguments.push_back(expression());
+                if (!match(TokenKind::COMMA)) break;
+            } while (!check(TokenKind::SEMICOLON) && !isAtEnd());
         }
         if (check(TokenKind::SEMICOLON)) advance();
         return s;
@@ -422,6 +737,30 @@ private:
     std::unique_ptr<ast::Stmt> expressionStatement() {
         auto tok = peek();
         auto expr = expression();
+
+        // channel 发送 `ch <- v`。
+        //
+        // 放在这里（而不是在 statement() 里靠 peek 关键字猜）的原因：
+        // `<-` 是 CHAN_RECEIVE token，**没有任何关键字能标识它**，
+        // 只能先把左值表达式吃掉再看下一个 token 是不是 `<-`。
+        //
+        // 放这里还有个好处：左值可以是一般表达式而不只是裸变量名 ——
+        // `arr[i] <- v` 会自然地解析成 IndexExpr 作 channel，
+        // 不需要为它单开一条规则。
+        //
+        // 歧义说明：`a<-b` 会被 Lexer 词法分析成 `a` `<-` `b`（单个 CHAN_RECEIVE
+        // token），而 `a < -b` 是 `a` `<` `-` `b` 三个 token ——
+        // 靠空格区分，与 Go 完全一样。我们不引入额外规则。
+        if (match(TokenKind::CHAN_RECEIVE)) {
+            auto valTok = peek();
+            auto value = expression();
+            if (check(TokenKind::SEMICOLON)) advance();
+            auto s = std::make_unique<ast::SendStmt>(std::move(expr), std::move(value));
+            s->line = tok.line; s->column = tok.column;
+            (void)valTok;
+            return s;
+        }
+
         if (check(TokenKind::SEMICOLON)) advance();
         auto s = std::make_unique<ast::ExprStmt>(std::move(expr));
         s->line = tok.line; s->column = tok.column;
@@ -586,6 +925,18 @@ private:
             u->line = previous().line; u->column = previous().column;
             return u;
         }
+        // channel 接收 `<-ch`。
+        //
+        // 放在一元层而不是 primary()：接收要能参与运算（`n := <-ch + 1`），
+        // 优先级应与 `!` / `-` 同级。这与 VM 侧一致 ——
+        // Compiler.hpp 的 parseNot() 就是在同一位置处理 CHAN_RECEIVE。
+        if (match(TokenKind::CHAN_RECEIVE)) {
+            auto tok = previous();
+            auto operand = unary();   // 递归，支持 `<-<-ch`（嵌套 channel）
+            auto r = std::make_unique<ast::RecvExpr>(std::move(operand));
+            r->line = tok.line; r->column = tok.column;
+            return r;
+        }
         return call();
     }
 
@@ -596,8 +947,9 @@ private:
                 auto call = std::make_unique<ast::CallExpr>(std::move(expr));
                 call->line = previous().line; call->column = previous().column;
                 if (!check(TokenKind::RPAREN)) {
-                    do { call->arguments.push_back(expression()); }
-                    while (match(TokenKind::COMMA));
+                    commaSeparated(TokenKind::RPAREN, [&] {
+                        call->arguments.push_back(expression());
+                    });
                 }
                 consume(TokenKind::RPAREN, "期望 ')' 结束调用参数");
                 expr = std::move(call);
@@ -607,11 +959,40 @@ private:
                 m->line = previous().line; m->column = previous().column;
                 expr = std::move(m);
             } else if (match(TokenKind::LBRACKET)) {
-                auto idx = expression();
-                consume(TokenKind::RBRACKET, "期望 ']' 结束索引");
-                auto ix = std::make_unique<ast::IndexExpr>(std::move(expr), std::move(idx));
-                ix->line = previous().line; ix->column = previous().column;
-                expr = std::move(ix);
+                // `[` 之后先看是不是切片：**切片的 low 可以省略**，
+                // 所以不能像原来那样无条件先 expression()。
+                //     a[1:3]   a[:2]   a[1:]   a[:]
+                // 一上来就 expression() 的话，`a[:2]` 会在 ':' 上报错。
+                std::unique_ptr<ast::Expr> lo, hi;
+                if (!check(TokenKind::COLON)) lo = expression();
+                if (match(TokenKind::COLON)) {
+                    // ':' 之后若不是 ']'，就是 high；`a[1:]` 的 high 是空的。
+                    if (!check(TokenKind::RBRACKET)) hi = expression();
+                    consume(TokenKind::RBRACKET, "期望 ']' 结束切片");
+                    auto sl = std::make_unique<ast::SliceExpr>(
+                        std::move(expr), std::move(lo), std::move(hi));
+                    sl->line = previous().line; sl->column = previous().column;
+                    expr = std::move(sl);
+                } else {
+                    consume(TokenKind::RBRACKET, "期望 ']' 结束索引");
+                    if (!lo) {
+                        // `a[]` —— 空索引不是合法表达式。给个定位明确的报错，
+                        // 别让下游拿 nullptr 当表达式解引用，崩在没有信息的地方。
+                        error(previous(), "索引表达式为空");
+                        return expr;
+                    }
+                    auto ix = std::make_unique<ast::IndexExpr>(std::move(expr),
+                                                                std::move(lo));
+                    ix->line = previous().line; ix->column = previous().column;
+                    expr = std::move(ix);
+                }
+            } else if (check(TokenKind::PLUS_PLUS) || check(TokenKind::MINUS_MINUS)) {
+                // 后缀自增/自减。放在 call() 之后、优先级最低处，保证
+                // `a[i]++`、`f()++` 都能解析。
+                std::string op = advance().text;
+                auto d = std::make_unique<ast::IncDecrExpr>(op, std::move(expr));
+                d->line = previous().line; d->column = previous().column;
+                expr = std::move(d);
             } else {
                 break;
             }
@@ -654,8 +1035,9 @@ private:
             auto list = std::make_unique<ast::ListExpr>();
             list->line = previous().line; list->column = previous().column;
             if (!check(TokenKind::RBRACKET)) {
-                do { list->elements.push_back(expression()); }
-                while (match(TokenKind::COMMA));
+                commaSeparated(TokenKind::RBRACKET, [&] {
+                    list->elements.push_back(expression());
+                });
             }
             consume(TokenKind::RBRACKET, "期望 ']' 结束列表");
             return list;
@@ -664,7 +1046,7 @@ private:
             auto map = std::make_unique<ast::MapExpr>();
             map->line = previous().line; map->column = previous().column;
             if (!check(TokenKind::RBRACE)) {
-                do {
+                commaSeparated(TokenKind::RBRACE, [&] {
                     if (!match(TokenKind::STRING)) {
                         error(peek(), "map 字面量键必须是字符串字面量");
                         throw PanicError("map-key", peek().line, peek().column);
@@ -675,7 +1057,7 @@ private:
                     auto keyExpr = std::make_unique<ast::LiteralExpr>(
                         ast::LiteralExpr::Type::STRING, keyText);
                     map->entries.emplace_back(std::move(keyExpr), std::move(value));
-                } while (match(TokenKind::COMMA));
+                });
             }
             consume(TokenKind::RBRACE, "期望 '}' 结束 map 字面量");
             return map;

@@ -1,0 +1,120 @@
+// test_multi_assign.eko —— 多返回值与多变量声明
+//
+// 覆盖 native 后端曾经**整段缺失**的一条路径。两后端用的是两套独立的 parser
+// （native 走 interpreter/parser/parser.hpp，VM 走 compiler/Compiler.hpp 里那套
+// 手写的），所以 `return a, b` / `a, b := f()` / `var a, b := f()` 过去只有 VM
+// 认，native 直接报「期望表达式 (遇到 ',')」—— 一个在 VM 上跑得好好的程序，
+// 换个后端连编译都过不去。
+//
+// 语义基准全部取自 VM 实测。两条最关键：
+//
+//  1. 多返回值在 VM 里**就是一个数组**（Compiler::parseReturn 走 OP_MULTI_RETURN
+//     把 N 个值 PUSH 进栈再打包），所以 `a, b := f()` 是「求值一次 + 按下标取」。
+//     越界和「压根不是数组」都给 nil：
+//         func one() { return 9 }
+//         n, o := one()    → nil nil    不是 9 nil
+//         d, e, f := two() → 1 2 nil
+//
+//  2. `var` 的多变量形式在 VM 上**不解构**，第一个名字永远拿不到值（nil），
+//     剩下的名字才按普通 `:=` 处理。详见下面第 12 组。
+
+func two()   { return 1, 2 }
+func three() { return 7, 8, 9 }
+func one()   { return 9 }
+func pair()  { return "abcd", "efgh" }
+func id1(v)  { return v }
+func side()  { print("SIDE"); return 5 }
+
+// ── 1. 正常解构：两个名字对两个返回值 ──────────────────────────────
+var a1, b1 := two()
+print(a1, b1)
+
+// ── 2. 一个值配三个名字：第三个越界 → nil ──────────────────────────
+var a2, b2, c2 := two()
+print(a2, b2, c2)
+
+// ── 3. 返回值多于名字：多出来的丢掉 ────────────────────────────────
+var a3, b3 := three()
+print(a3, b3)
+
+// ── 4. 单返回值赋给两个名字：整数 9 的第 0/1 项都不是数组下标 → nil nil。
+//     这是最容易写成「9 nil」的一处。VM 确实给 nil nil。
+var a4, b4 := one()
+print(a4, b4)
+
+// ── 5. 字符串返回值 ────────────────────────────────────────────────
+var s1, s2 := pair()
+print(s1, s2)
+
+// ── 6. 解构出来的值参与运算（值是真正拿到的，不是 nil） ─────────────
+d1, d2 := two()
+print(d1 + d2, d1 * d2, d1 - d2)
+
+// ── 7. 整体接收：`whole := f()` 拿到的是整个数组，不是首元素 ────────
+whole := three()
+print(whole)
+print(whole[0], whole[2])
+
+// ── 8. 连续两行解构（临时量名必须逐条不同，否则第二条生成 C++ 重复定义）
+var n1, n2 := two()
+var re1, re2 := three()
+print(n1, n2, re1, re2)
+
+// ── 9. 同一作用域里先解构再整体解构同一函数 ────────────────────────
+q1, q2 := two()
+q3, q4 := three()
+print(q1, q2, q3, q4)
+
+// ── 10. 多返回值进容器 / 当实参 ────────────────────────────────────
+var w1, w2 := two()
+print([w1, w2])
+print(id1(w1), id1(w2))
+
+// ── 11. 循环与条件分支里的多返回值 ─────────────────────────────────
+//        这里刻意用 `p, q := two()` 而不是 `var p, q := two()`：后者在 VM 上
+//        会丢掉 p，于是循环体里是 `acc = acc + nil + [1,2]`，踩到另一个
+//        既有分歧（数值与 nil/string 混算，VM 出垃圾值、native 出 0）。
+//        那个 bug 该单独钉，不该被本文件把垃圾值固化成黄金输出。
+i := 0
+acc := 0
+while i < 4 {
+  p, q := two()
+  acc = acc + p + q
+  i = i + 1
+}
+print(acc, i)
+
+if a1 == 1 {
+  var k1, k2 := two()
+  print(k1, k2)
+}
+
+// ── 12. `var` 的多变量形式：第一个名字永远是 nil，剩下的按普通 `:=` ────
+//        Compiler::parseVar（Compiler.hpp:1509）只认 `var name = expr`，
+//        看到逗号就 return，所以第一个名字既没声明也没赋值。这是 VM 疏漏，
+//        但可观察，只能照抄。
+var v1, v2 := two()          // → nil [1, 2]   剩 1 个名字，整体绑定
+print(v1, v2)
+var v3, v4, v5 := two()       // → nil 1 2       剩 2 个名字，按下标解构
+print(v3, v4, v5)
+var v6, v7 := three()
+print(v6, v7)
+
+// ── 13. 单名字的 `var n := expr`：所有名字都拿不到值，但表达式**照常求值**。
+//        side() 的 SIDE 必须打印出来 —— 副作用丢���那就真的和 VM 分歧了。
+//        VM 本身其实不支持这个形式（字面量 RHS 会直接报
+//        「unexpected token '0'」），这里只钉住 native 的行为。
+var w := side()
+print("w is", w)
+var p2, q2 := side()
+print("p2 q2:", p2, q2)
+
+// ── 14. 对照：`x := f()` 与 `var x = f` 都正常 ──────────────────────
+k := two()
+print(k)
+var kk = two()
+print(kk)
+
+// ── 15. 多返回值完全不参与运算，只是丢掉 ───────────────────────────
+var dropped := two()
+print("done")

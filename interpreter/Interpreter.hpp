@@ -23,6 +23,7 @@
 #include "cache/InlineCache.hpp"
 #include "core/Value.hpp"
 #include "core/Opcode.hpp"
+#include "core/Prelude.hpp"
 #include "core/Object.hpp"
 #include "core/Dictionary.hpp"
 #include "console/console.hpp"
@@ -575,7 +576,7 @@ public:
             // 追加模块函数条目（修正 entry 偏移）
             for (auto& fn : pending.functions) {
                 VMBase::FunctionEntry e;
-                e.entry = static_cast<uint8_t>(fn.entry + codeOffset);
+                e.entry = static_cast<uint16_t>(fn.entry + codeOffset);
                 e.arity = fn.arity;
                 e.nlocals = fn.nlocals;
                 mergedFunctions.push_back(e);
@@ -607,7 +608,25 @@ public:
             vm->setGlobal(kv.first, Value::fromObject(modMap));
         }
 
+        // 启动协程调度器。必须发生在 vm->run() 之前 —— op_go 会往
+        // 调度器队列里投任务，若调度器没起来就只能报错退出。
+        // 全局表以指针共享（Program::globals = &vm 的 globals），
+        // 所以协程里的赋值对主协程可见，语义与 Go 一致。
+        VMOptimized* opt = dynamic_cast<VMOptimized*>(vm);
+        if (opt) {
+            opt->enableScheduler();
+        }
+
         vm->run();
+
+        // 主流程跑完后等待所有 go 出来的协程结束。
+        // 旧的 detach 实现靠进程退出兜底，输出常常只出现一半。
+        if (opt && opt->scheduler()) {
+            if (!opt->scheduler()->waitAllDone(5000)) {
+                std::cerr << "warning: 协程未在 5s 内全部结束，强制退出" << std::endl;
+            }
+            opt->disableScheduler();
+        }
         captureVMError();
 
         // 字节码缓存（5.5）：执行成功后写入缓存（含源码哈希）
@@ -793,7 +812,11 @@ public:
             Config cfg = config;
             cfg.enable_bytecode_cache = false;
             Interpreter sub(cfg);
-            Result r = sub.run(line);
+            // 同样注入内置数学库。REPL 每行都用**全新的** Interpreter 求值
+            // （这里的 sub 不是复用的），所以必须逐行注入，否则 abs/min/max
+            // 在 REPL 里会报 "Variable 'abs' not declared" —— 而它们跑脚本时
+            // 是能用的。同一个语言两套可用性不可接受。
+            Result r = sub.run(eko_prelude::inject(line));
             if (!r.success) std::cerr << "错误: " << r.error_message << "\n";
         }
     }

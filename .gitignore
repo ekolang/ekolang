@@ -10,6 +10,9 @@ build/
 *.gen.cpp
 *.native.exe
 *.native.err.txt
+# g++ 的重定向目标改成带 pid 后缀后长这样（见 main.cpp / 1.2.1 节），
+# 上面那行只盖旧的固定名，会漏掉它们
+*.native.err.*.txt
 test/bench_cpp.exe
 test/native_diff_report.txt
 CMakeCache.txt
@@ -18,3 +21,11 @@ cmake_install.cmake
 Makefile
 compile_commands.json
 .lgg_cache_*
+
+# 一次性探针的产物，不进版本库（文件本身留在盘上，不删）
+#   _*.out   探针重定向的输出
+#   _*.eko   下划线前缀的临时探针（正式用例一律 test_xxx.eko）
+# 注意 test/probe_speed_*.eko **要**跟踪：那是钉住 EkoValue 压成 16 字节
+# 之后字符串分配代价的设计过的探针，不是临时垃圾。
+_*.out
+_*.eko

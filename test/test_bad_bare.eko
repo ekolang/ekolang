@@ -1,0 +1,11 @@
+// 负向用例：裸标识符当语句。
+// 写的人多半是想调用它。Go 报 "evaluated but not used"。
+// 两个后端都必须拒绝，且一个 token 都不该被静默吞掉 —— VM 原来在这里死循环，
+// 把整个块的语句全部丢弃。
+func noop() {
+    print("noop ran")
+}
+
+print("before")
+noop
+print("after")

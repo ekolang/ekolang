@@ -1,0 +1,6 @@
+basic: 42
+fifo: 10 20 30
+expr: 7
+arith: 6 6
+viafunc: 99
+interleave: 1 2 3

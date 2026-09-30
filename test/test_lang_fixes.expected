@@ -1,0 +1,75 @@
+=== 1. && / || 链式 ===
+true
+false
+false
+true
+false
+false
+true
+true
+if-chain
+if-else
+true
+=== 2. 数组越界赋值改为扩容 ===
+6
+1
+2
+3
+nil
+nil
+7
+1
+5
+3
+5
+nil
+9
+=== 2b. 原地扩容：别名可见 ===
+4
+4
+4
+=== 2c. 界内写入行为不变 ===
+3
+1
+99
+3
+=== 2c2. 函数内 / 闭包 / 全局 的写回 ===
+3
+2
+5
+42
+77
+5
+88
+=== 2d. 复合赋值 / range / append ===
+7
+3
+4
+100
+5
+50
+4
+2
+2
+=== 3. 字符串下标 ===
+h
+e
+o
+nil
+nil
+nil
+5
+a
+0
+nil
+=== 3b. UTF-8 按字节下标取完整码点 ===
+7
+true
+nil
+true
+true
+nil
+6
+true
+false
+true

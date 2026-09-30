@@ -2,6 +2,7 @@
 #define SEMANTIC_ANALYZER_HPP
 
 #include "Lexer.hpp"
+#include "../core/Builtins.hpp"
 #include <vector>
 #include <unordered_map>
 #include <string>
@@ -37,6 +38,10 @@ struct Symbol {
     int scope_level;
     int line;
     int column;
+    // prescan 阶段登记的**占位**符号，见 prescanTopLevel()。真正 analyze 到
+    // 这条声明时把类型补上，而不是报「重复声明」—— 占位符是我们自己刚建的，
+    // 不是用户的重复声明。
+    bool fromPrescan = false;
 
     Symbol() : kind(SymbolKind::VARIABLE), type(TypeKind::UNKNOWN),
                returnType(TypeKind::UNKNOWN),
@@ -62,8 +67,13 @@ struct Scope {
         return it != symbols.end() ? &it->second : nullptr;
     }
 
+    // 返回 false = 真的重复声明（调用方据此报错）。
+    // prescan 建的占位符号不算重复：直接用新符号覆盖它，这样后面真正 analyze
+    // 到这条声明时能把推断出的类型补上去，而不是被占位符挡成「已声明」。
     bool declare(const Symbol& sym) {
-        if (findLocal(sym.name)) return false;
+        if (Symbol* old = findLocal(sym.name)) {
+            if (!old->fromPrescan) return false;
+        }
         symbols[sym.name] = sym;
         return true;
     }
@@ -184,6 +194,172 @@ private:
         return acc;
     }
 
+    // 预登记**顶层**的名字，让「函数体引用后面才声明的全局量」能通过。
+    //
+    // 为什么需要：Compiler::prescanGlobals() 已经这么干了（所以字节码那一侧
+    // 本来就能编译这种程序），但语义分析这一侧是顺序遍历 + 作用域查找，
+    // 走到函数体时 `top` 还没进全局作用域，于是报
+    //     Variable 'top' not declared
+    // 同一个程序 native 后端能跑（它自己做了 prescan），VM 却编译不过 ——
+    // 这种「后端比参考实现宽松」的分歧方向很糟：用户按 VM 的报错改代码，
+    // 结果 native 那边根本不认这套写法。
+    //
+    // 只登记顶层：函数体内的局部量由 pushScope/declareLocal 管，把它们提到
+    // 全局会掩盖真正的「未声明」错误（比如在函数里用只在外层声明过的名字）。
+    // 判定「顶层」靠跳声明体 —— 和 Compiler::prescanGlobals 同一套办法。
+    void prescanTopLevel(const std::vector<Token>& tokens) {
+        const size_t n = tokens.size();
+        // 「新语句从这里开始」吗？用于给 var 扫描划边界。
+        //
+        // 除了关键字形式，还要认**裸赋值** `x := 1` / `x = 1` —— 它以标识符
+        // 开头，没有关键字可认。漏了它的话，`var a = 1` 那条扫描会越过
+        // `b := 2` 继续往文件末尾走，把 b 漏登记（b 前面是 := 不是逗号，
+        // 不满足「声明的名字」那个条件），于是 b 又报「未声明」。
+        auto isStmtStart = [&](size_t at) -> bool {
+            if (at >= n) return true;
+            switch (tokens[at].kind) {
+                case TokenKind::VAR: case TokenKind::CONST:
+                case TokenKind::FUNC: case TokenKind::CLASS:
+                case TokenKind::STRUCT: case TokenKind::INTERFACE:
+                case TokenKind::IF: case TokenKind::WHILE:
+                case TokenKind::FOR: case TokenKind::RETURN:
+                case TokenKind::PRINT: case TokenKind::IMPORT:
+                case TokenKind::EXPORT: case TokenKind::BREAK:
+                case TokenKind::CONTINUE: case TokenKind::SWITCH:
+                case TokenKind::CASE: case TokenKind::DEFAULT:
+                case TokenKind::TRY: case TokenKind::CATCH:
+                case TokenKind::DEFER: case TokenKind::GO:
+                case TokenKind::TYPE: case TokenKind::ELSE:
+                case TokenKind::END:
+                    return true;
+                case TokenKind::IDENTIFIER:
+                    return at + 1 < n &&
+                           (tokens[at + 1].kind == TokenKind::COLON_ASSIGN ||
+                            tokens[at + 1].kind == TokenKind::ASSIGN);
+                default:
+                    return false;
+            }
+        };
+
+        // 跳到 tokens[i] 之后**配对**的那个 '}'（i  指向 '{'），返回其下标。
+        auto skipBraces = [&](size_t i) -> size_t {
+            int depth = 0;
+            for (; i < tokens.size(); ++i) {
+                if (tokens[i].kind == TokenKind::LBRACE) depth++;
+                else if (tokens[i].kind == TokenKind::RBRACE) {
+                    if (--depth == 0) return i;
+                }
+            }
+            return tokens.size();
+        };
+        // 找 tokens[i] 之后第一个不在 ()/[] 里的 '{'（函数/类体的开括号）。
+        auto findBodyBrace = [&](size_t i) -> size_t {
+            int depth = 0;
+            for (; i < tokens.size(); ++i) {
+                TokenKind k = tokens[i].kind;
+                if (k == TokenKind::LPAREN || k == TokenKind::LBRACKET) depth++;
+                else if (k == TokenKind::RPAREN || k == TokenKind::RBRACKET) depth--;
+                else if (k == TokenKind::LBRACE && depth == 0) return i;
+                else if (k == TokenKind::SEMICOLON && depth == 0) return tokens.size();
+            }
+            return tokens.size();
+        };
+
+        size_t i = 0;
+        while (i < n) {
+            TokenKind k = tokens[i].kind;
+
+            if (k == TokenKind::FUNC || k == TokenKind::CLASS ||
+                k == TokenKind::STRUCT || k == TokenKind::INTERFACE) {
+                if (i + 1 < n && tokens[i + 1].kind == TokenKind::IDENTIFIER) {
+                    Symbol s;
+                    s.name = tokens[i + 1].text;
+                    s.kind = (k == TokenKind::FUNC) ? SymbolKind::FUNCTION
+                                                    : SymbolKind::CLASS;
+                    // 类型先留 UNKNOWN：真正 analyze 到这条声明时会补上
+                    // （见 Scope::declare 对 fromPrescan 的处理）。
+                    s.type = TypeKind::UNKNOWN;
+                    s.scope_level = 0;
+                    s.line = tokens[i + 1].line;
+                    s.column = tokens[i + 1].column;
+                    s.fromPrescan = true;
+                    if (!current_scope->declare(s)) {
+                        // 与 prescanGlobals 一致：真重复的函数名**不在这里报**，
+                        // 留给 analyzeFuncDecl 报，它的消息里带行号更有用。
+                        Symbol* old = current_scope->findLocal(s.name);
+                        if (!old || !old->fromPrescan) continue;
+                    }
+                }
+                size_t body = findBodyBrace(i + 1);
+                if (body >= n) break;
+                i = skipBraces(body) + 1;
+                continue;
+            }
+
+            if (k == TokenKind::VAR || k == TokenKind::CONST) {
+                // var a = 1, b = 2：一条声明里可能有多个名字。走到本条的
+                // SEMICOLON 为止，把 depth==0 的标识符都登记成顶层名。
+                size_t j = i + 1;
+                int depth = 0;
+                while (j < n) {
+                    TokenKind kk = tokens[j].kind;
+                    if (kk == TokenKind::LBRACE || kk == TokenKind::LPAREN ||
+                        kk == TokenKind::LBRACKET) {
+                        if (kk == TokenKind::LBRACE) { j = skipBraces(j) + 1; continue; }
+                        depth++;
+                    } else if (kk == TokenKind::RPAREN || kk == TokenKind::RBRACKET) {
+                        depth--;
+                    } else if (kk == TokenKind::SEMICOLON && depth == 0) {
+                        break;
+                    } else if (depth == 0 && isStmtStart(j)) {
+                        // 没有分号时（本语言允许省），下一条语句从这里开始。
+                        // 不在这里停的话，扫描会一路吃到文件末尾，把后面的
+                        // 声明整条吞掉 —— 实测 `var b1 = 10` / `var b2 = 20`
+                        // 两行会让 b2 报「未声明」。
+                        break;
+                    } else if (depth == 0 && kk == TokenKind::IDENTIFIER &&
+                               j > i && tokens[j - 1].kind != TokenKind::DOT &&
+                               // 跳过 `var` 后紧跟的第一个名字以外的所有标识符：
+                               // 初始化式里的名字不是声明。
+                               (j == i + 1 || tokens[j - 1].kind == TokenKind::COMMA)) {
+                        Symbol s;
+                        s.name = tokens[j].text;
+                        s.kind = (k == TokenKind::CONST) ? SymbolKind::CONSTANT
+                                                          : SymbolKind::VARIABLE;
+                        s.type = TypeKind::UNKNOWN;
+                        s.scope_level = 0;
+                        s.line = tokens[j].line;
+                        s.column = tokens[j].column;
+                        s.fromPrescan = true;
+                        current_scope->declare(s);
+                    }
+                    j++;
+                }
+                i = j;
+                continue;
+            }
+
+            // 顶层裸赋值 `name = ...` / `name := ...` 也是全局声明。
+            if (k == TokenKind::IDENTIFIER && i + 1 < n &&
+                (tokens[i + 1].kind == TokenKind::COLON_ASSIGN ||
+                 tokens[i + 1].kind == TokenKind::ASSIGN)) {
+                Symbol s;
+                s.name = tokens[i].text;
+                s.kind = SymbolKind::VARIABLE;
+                s.type = TypeKind::UNKNOWN;
+                s.scope_level = 0;
+                s.line = tokens[i].line;
+                s.column = tokens[i].column;
+                s.fromPrescan = true;
+                current_scope->declare(s);
+                i += 2;
+                continue;
+            }
+
+            i++;
+        }
+    }
+
 public:
     SemanticAnalyzer() : current_scope(nullptr), loop_depth(0) {}
 
@@ -197,7 +373,35 @@ public:
         current_scope = nullptr;
         loop_depth = 0;
 
+        // ---- 预检：try / catch / select 是保留字但没有实现 ----
+        //
+        // 必须在这里拦，**不能**只靠 Compiler.hpp 的语句分派报错。
+        // 原因：isStatementStart()（本文件 230 行）把 TRY/CATCH 列为语句起始，
+        // 于是 `catch e { ... }` 里的 `e` 被当成「一条表达式语句」，
+        // 紧接着的未声明变量检查先报出
+        //     [3:9]: Variable 'e' not declared
+        // —— 用户完全看不出「这个语言没有 try/catch」，只以为自己少声明了个变量。
+        //
+        // 在任何语句分析之前拦下，才能给出真正有用的信息。
+        for (size_t i = 0; i < tokens.size(); ++i) {
+            const Token& t = tokens[i];
+            if (t.kind == TokenKind::SELECT) {
+                addError("'select' 尚未实现（它依赖 channel，"
+                         "而 channel 的 AST 节点也还不存在）", t.line, t.column);
+                return false;
+            }
+            if (t.kind == TokenKind::TRY || t.kind == TokenKind::CATCH) {
+                addError("'try/catch' 不受支持：eko 语言不提供异常捕获，"
+                         "请用 error 返回值 + panic/recover", t.line, t.column);
+                return false;
+            }
+        }
+
         pushScope();
+
+        // 先把顶层名字登记成占位符，让「函数体引用后面才声明的全局量」能解析。
+        // 必须在 pushScope() 之后（要写进当前这一层），且在主循环之前。
+        prescanTopLevel(tokens);
 
         // 内建函数声明：len / has 由编译器识别为内建调用
         {
@@ -319,6 +523,17 @@ public:
                 // Go 风格短变量声明：x := expr
                 if (pos + 1 < tokens.size() && tokens[pos + 1].kind == TokenKind::COLON_ASSIGN) {
                     return analyzeShortVarDecl(tokens, pos);
+                }
+                // 内置函数作为独立语句：close(conn)、write(c, "x")、yield() 等。
+                // 这些语句丢弃返回值，形式上却是「函数调用」而不是赋值 ——
+                // 若继续走 analyzeAssignment，会去找名为 close/write 的变量，
+                // 于是报 "Variable 'close' not declared"。
+                // print/input/read/write 等被词法器识别成关键字，走各自的
+                // case 分支；这里只处理仍是 IDENTIFIER 的那批内置名。
+                if (pos + 1 < tokens.size() &&
+                    tokens[pos + 1].kind == TokenKind::LPAREN &&
+                    ekoIsBuiltin(tokens[pos].text)) {
+                    return analyzeBuiltinCallStatement(tokens, pos);
                 }
                 return analyzeAssignment(tokens, pos);
 
@@ -645,15 +860,31 @@ public:
             }
         }
 
-        if (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN) {
-            pos++;
+        // 三段式 for：括号可有可无。编译器（Compiler::parseFor）本来就把括号
+        // 当作可选处理，这里曾经硬要求 LPAREN，于是无括号写法
+        // `for i := 0; i < n; i = i + 1 {` 整条 for 被漏掉，init 里的 i 从未
+        // declare，紧接着的条件表达式就报 "Variable 'i' not declared"。
+        bool hasParen = (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN);
+        if (hasParen) pos++;
+
+        if (pos < tokens.size() && tokens[pos].kind != TokenKind::LBRACE) {
             if (tokens[pos].kind == TokenKind::VAR) {
                 pos = analyzeVarDecl(tokens, pos);
+            } else if (tokens[pos].kind == TokenKind::IDENTIFIER &&
+                       pos + 1 < tokens.size() &&
+                       tokens[pos + 1].kind == TokenKind::COLON_ASSIGN) {
+                // Go 风格短变量声明：for i := 0; i < n; i = i + 1
+                //
+                // 曾经直接走 analyzeAssignment，于是 for-init 里的 `i` 从未被
+                // declare()，紧接着的条件表达式引用 i 就报
+                // "Variable 'i' not declared"（只有 `for (var i = 0; ...)`
+                // 那条路能用，因为 analyzeVarDecl 会 declare）。
+                pos = analyzeShortVarDecl(tokens, pos);
             } else {
                 pos = analyzeAssignment(tokens, pos);
-                if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
-                    pos++;
-                }
+            }
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
+                pos++;
             }
 
             TypeKind condType = TypeKind::UNKNOWN;
@@ -663,7 +894,7 @@ public:
             }
 
             pos = analyzeAssignment(tokens, pos);
-            if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
+            if (hasParen && pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
                 pos++;
             }
         }
@@ -783,6 +1014,36 @@ public:
             pos++;
         }
 
+        return pos;
+    }
+
+    // 把 `name(a, b, c)` 当作表达式语句分析：实参逐个按表达式分析，
+    // 返回值丢弃。pos 指向 name 本身。
+    size_t analyzeBuiltinCallStatement(const std::vector<Token>& tokens, size_t pos) {
+        pos++;   // 消费函数名
+        if (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN) {
+            pos++;   // 消费 '('
+            // 空参数列表
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
+                pos++;
+            } else {
+                while (pos < tokens.size()) {
+                    TypeKind argType = TypeKind::UNKNOWN;
+                    pos = analyzeExpression(tokens, pos, argType);
+                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) {
+                        pos++;
+                        continue;
+                    }
+                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
+                        pos++;
+                    }
+                    break;
+                }
+            }
+        }
+        if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
+            pos++;
+        }
         return pos;
     }
 
@@ -991,12 +1252,9 @@ public:
                 break;
 
             case TokenKind::IDENTIFIER: {
-                // 内置函数不报未声明错误
-                static const std::unordered_set<std::string> builtins = {
-                    "len", "has", "append", "make", "panic", "recover",
-                    "new", "delete", "cap", "int", "float64", "string", "print"
-                };
-                if (builtins.count(tok.text) == 0) {
+                // 内置函数不报未声明错误。判定复用 core/Builtins.hpp 的唯一清单，
+                // 保证「编译器认为是内置」与「语义分析认为已声明」永远一致。
+                if (!ekoIsBuiltin(tok.text)) {
                     Symbol* sym = current_scope->find(tok.text);
                     if (!sym) {
                         addError("Variable '" + tok.text + "' not declared", tok.line, tok.column);

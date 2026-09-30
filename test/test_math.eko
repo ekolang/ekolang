@@ -1,0 +1,72 @@
+// eko 内置数学库（prelude 注入，用户源里没有定义这些函数）
+//
+// 覆盖 9 个函数：abs min max sign clamp floor ceil trunc round
+// 语义约定：
+//   - floor/ceil/trunc 返回整数；round 采用「.5 远离零」
+//   - 所有函数对 int 与 float 输入都给出同义结果
+//   - 全部用语言自身写成，不依赖任何 C++ 内建
+
+// ---- abs ----
+print(abs(-5))
+print(abs(5))
+print(abs(0))
+print(abs(-2.5))
+print(abs(2.5))
+
+// ---- min / max ----
+print(min(3, 7))
+print(min(7, 3))
+print(min(3, 3))
+print(max(3, 7))
+print(max(7, 3))
+print(min(3.5, 7))
+print(max(-1, -8))
+
+// ---- sign ----
+print(sign(-9))
+print(sign(0))
+print(sign(9))
+print(sign(0.5))
+print(sign(-0.5))
+
+// ---- clamp ----
+print(clamp(15, 0, 10))
+print(clamp(-5, 0, 10))
+print(clamp(5, 0, 10))
+print(clamp(0, 0, 10))
+print(clamp(10, 0, 10))
+print(clamp(2.5, 0, 10))
+
+// ---- floor / ceil / trunc：负数是 int() 截断的陷阱所在 ----
+print(floor(2.7))
+print(floor(-2.7))
+print(floor(2.0))
+print(ceil(2.1))
+print(ceil(-2.1))
+print(ceil(2.0))
+print(trunc(2.7))
+print(trunc(-2.7))
+print(trunc(0.0))
+
+// ---- round：.5 远离零 ----
+print(round(2.5))
+print(round(-2.5))
+print(round(2.4))
+print(round(-2.4))
+print(round(0.5))
+print(round(0.4))
+print(round(2))
+print(round(-2))
+
+// ---- 在循环与表达式里使用 ----
+var s = 0
+var k = 0
+while (k < 5) {
+    s = s + abs(k - 2) + max(k, 1) - trunc(k / 2)
+    k = k + 1
+}
+print(s)
+// ---- 嵌套使用 ----
+print(min(abs(-3), abs(1)))
+print(clamp(floor(3.9), 0, 3))
+print(max(min(4, 9), min(2, 3)))

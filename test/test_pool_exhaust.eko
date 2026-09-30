@@ -1,0 +1,49 @@
+// native 协程池的弹性扩容回归（§12 剩余技术债第 2 条）。
+//
+// 场景：先 go 出**等于基准池大小**的协程（8 核 = 8 条 worker），每个都阻塞在
+// 一个 accept() 上 —— 8 条 worker 全被占住。再 go 出 8 个 client，它们必须
+// 立刻跑起来（靠看门狗扩容），不能干等到 join 的 5s 超时。
+//
+// 扩容前 native 的表现：client 那几行直接丢，进程耗掉 5s 超时，rc 异常。
+// VM 侧靠「任务阻塞 fd 而不是线程」天然不占 worker，所以两后端本来就该一致。
+//
+// 输出是 8 行**完全相同**的文本，所以并发打印顺序不影响结果，可以进 .expected。
+// server 侧全程静默：每条连接被 accept 后回显一行再关，多余的 accept 会挂在
+// 队列里等连接，而 client 数与 server 数相等，所以不会有 leftover。
+func serve(l) {
+    var c = accept(l)
+    var d = recv(c)
+    send(c, d)
+    close(c)
+}
+
+func client(p) {
+    var conn = dial("127.0.0.1", p)
+    send(conn, "hello-eko")
+    var echo = recv(conn)
+    print("echo " + len(echo))
+    close(conn)
+}
+
+var l = listen("127.0.0.1", 0)
+var p = port(l)
+
+// 8 个阻塞 accept：把基准池占满
+go serve(l)
+go serve(l)
+go serve(l)
+go serve(l)
+go serve(l)
+go serve(l)
+go serve(l)
+go serve(l)
+
+// 8 个 client：必须能挤过被占住的 worker 跑起来
+go client(p)
+go client(p)
+go client(p)
+go client(p)
+go client(p)
+go client(p)
+go client(p)
+go client(p)

@@ -5,11 +5,15 @@ gcc -std=c99 -Wall -Wextra -O2 -o semantic\semantic.exe semantic\semantic.c sema
 if ($LASTEXITCODE -ne 0) { Write-Error "编译失败: semantic (exit=$LASTEXITCODE)"; exit 1 }
 
 Write-Host "=== 编译 ekoc (C++ 单一可执行文件) ==="
+# -lws2_32: interpreter/runtime/ 里的 NetPoller / Syscall / Hook 用了 winsock2
+# (WSAPoll、socket、bind、listen、accept、connect)。Linux 上不需要，MinGW 下必须显式链。
+$netLink = if ($IsWindows -or $env:OS -eq "Windows_NT") { "-lws2_32" } else { "" }
 g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter `
     -DEKO_VERSION_MAJOR=0 -DEKO_VERSION_MINOR=1 -DEKO_VERSION_PATCH=0 `
     -o interpreter\ekoc.exe `
     interpreter\main.cpp `
-    interpreter\console\console.cpp
+    interpreter\console\console.cpp `
+    $netLink
 if ($LASTEXITCODE -ne 0) { Write-Error "编译失败: ekoc (exit=$LASTEXITCODE)"; exit 1 }
 
 Write-Host "=== 编译 test_runner (C++ 测试运行器, 10.1) ==="

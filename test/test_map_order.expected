@@ -1,0 +1,35 @@
+d2 {a: 1, b: 2}
+d3 {x: 1, y: 2, z: 3}
+d5 {k1: 1, k2: 2, k3: 3, k4: 4, k5: 5}
+words {beta: 2, gamma: 3, delta: 4, alpha: 1}
+nums {100: 4, 2: 3, 9: 2, 10: 1}
+kv beta 2
+kv gamma 3
+kv delta 4
+kv alpha 1
+d3_set {x: 1, y: 99, z: 3}
+d3_add {w: 7, x: 1, y: 99, z: 3}
+len 4
+field 10
+field2 20
+m {x: 10, y: 20}
+missing nil
+big_len 18
+b b2 12
+b a1 1
+b b3 13
+b a2 2
+b b4 14
+b a3 3
+b b5 15
+b a4 4
+b b6 16
+b a5 5
+b b7 17
+b a6 6
+b a7 7
+b a8 8
+b a9 9
+b b0 10
+b b1 11
+b a0 0

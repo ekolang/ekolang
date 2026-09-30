@@ -60,6 +60,29 @@ private:
         return 0.0;
     }
 
+    // 与 VMOptimized::valuesEqual 保持一致（两个 VM 对同一份源码必须给出相同
+    // 结果，否则换个后端就跑出不同行为）：
+    //   1) 数值之间允许 INT/FLOAT 混比，否则 Value::operator== 先比 type，
+    //      会让 153.0 == 153 恒为 false；
+    //   2) 字符串按内容比。Value::operator== 对 OBJECT 只比指针，所以内容相同
+    //      但来源不同的两个字符串会判为不等（常量池去重让字面量侥幸相等，
+    //      但 recv() 之类运行期产生的字符串就不行）。
+    static inline bool valuesEqual(const Value& x, const Value& y) {
+        if ((x.isInt() || x.isFloat()) && (y.isInt() || y.isFloat())) {
+            return toFloat(x) == toFloat(y);
+        }
+        if (x.type == ValueType::OBJECT && y.type == ValueType::OBJECT) {
+            const Object* sx = static_cast<const Object*>(x.getObject());
+            const Object* sy = static_cast<const Object*>(y.getObject());
+            if (sx && sy && sx->type == ObjectType::STRING &&
+                sy->type == ObjectType::STRING) {
+                return static_cast<const StringObject*>(sx)->str() ==
+                       static_cast<const StringObject*>(sy)->str();
+            }
+        }
+        return x == y;
+    }
+
     // 数值字符串化 —— 与 NativeBackend 的 eko_print_impl 对齐：
     // 整数值（绝对值 < 1e15）去尾零以整数形态打印；否则走默认 ostream 格式。
     static inline std::string formatNumber(double f) {
@@ -216,7 +239,7 @@ inline void VM::printValue(const Value& val) {
         } else if (obj->type == ObjectType::ARRAY) {
             ArrayObject* arr = static_cast<ArrayObject*>(obj);
             std::cout << "[";
-            for (uint32_t i = 0; i < arr->capacity; ++i) {
+            for (uint32_t i = 0; i < arr->length; ++i) {
                 if (i > 0) std::cout << ", ";
                 printValue(arr->get(i));
             }
@@ -243,7 +266,7 @@ inline std::string VM::valueToString(const Value& val) {
         } else if (obj->type == ObjectType::ARRAY) {
             ArrayObject* arr = static_cast<ArrayObject*>(obj);
             std::string s = "[";
-            for (uint32_t i = 0; i < arr->capacity; ++i) {
+            for (uint32_t i = 0; i < arr->length; ++i) {
                 if (i > 0) s += ", ";
                 s += valueToString(arr->get(i));
             }
@@ -409,7 +432,13 @@ inline int VM::run() {
             case OP_NEG_INT: {
                 uint8_t dst = readByte();
                 uint8_t src = readByte();
-                registers[dst] = Value::fromInt(-registers[src].getInt());
+                // 类型分派：FLOAT 求负仍是 FLOAT（与 VMOptimized 一致）。
+                // 原为 -getInt()，对 FLOAT 既截断又按整型读位模式。
+                if (registers[src].isFloat()) {
+                    registers[dst] = Value::fromFloat(-toFloat(registers[src]));
+                } else {
+                    registers[dst] = Value::fromInt(-registers[src].getInt());
+                }
                 break;
             }
 
@@ -425,7 +454,7 @@ inline int VM::run() {
                 uint8_t a = readByte();
                 uint8_t b = readByte();
                 registers[dst] = Value::fromBool(
-                    registers[a] == registers[b]);
+                    valuesEqual(registers[a], registers[b]));
                 break;
             }
 
@@ -434,7 +463,7 @@ inline int VM::run() {
                 uint8_t a = readByte();
                 uint8_t b = readByte();
                 registers[dst] = Value::fromBool(
-                    registers[a] != registers[b]);
+                    !valuesEqual(registers[a], registers[b]));
                 break;
             }
 
@@ -553,6 +582,14 @@ inline int VM::run() {
                 uint8_t src = readByte();
                 printValue(registers[src]);
                 std::cout << std::endl;
+                break;
+            }
+
+            // print 的非末位实参：值 + 一个空格，不换行（与 VMOptimized 一致）。
+            case OP_PRINT_ARG: {
+                uint8_t src = readByte();
+                printValue(registers[src]);
+                std::cout << ' ';
                 break;
             }
 
@@ -804,6 +841,25 @@ inline int VM::run() {
                             static_cast<uint32_t>(idx));
                         break;
                     }
+                    if (obj->type == ObjectType::STRING) {
+                        // 与 VMOptimized 的 op_get_elem 保持一致：按字节下标取
+                        // 完整 UTF-8 码点（续字节位置/越界返回 nil）。
+                        StringObject* str = static_cast<StringObject*>(obj);
+                        int64_t idx = static_cast<int64_t>(toFloat(registers[idxReg]));
+                        int64_t n = 0;
+                        if (idx >= 0 && idx < static_cast<int64_t>(str->length)) {
+                            n = StringObject::seqLenAt(str->chars, str->length,
+                                                       static_cast<uint32_t>(idx));
+                        }
+                        if (n > 0) {
+                            registers[dst] = Value::fromObject(
+                                StringObject::create(str->chars + idx,
+                                                     static_cast<uint32_t>(n), &gc));
+                        } else {
+                            registers[dst] = Value::fromNil();
+                        }
+                        break;
+                    }
                 }
                 registers[dst] = Value::fromNil();
                 break;
@@ -817,9 +873,22 @@ inline int VM::run() {
                 if (val.isObject()) {
                     Object* obj = static_cast<Object*>(val.getObject());
                     if (obj->type == ObjectType::ARRAY) {
-                        int64_t idx = registers[idxReg].getInt();
-                        static_cast<ArrayObject*>(obj)->set(
-                            static_cast<uint32_t>(idx), registers[valReg]);
+                        // 与 VMOptimized 的 op_set_elem 保持一致：越界下标改为
+                        // 原地扩容（ArrayObject 预留了 length*2+4 的余量），
+                        // 余量不够时才换新对象并写回 arrReg。
+                        int64_t idx = static_cast<int64_t>(toFloat(registers[idxReg]));
+                        ArrayObject* arr = static_cast<ArrayObject*>(obj);
+                        if (idx >= 0) {
+                            uint32_t u = static_cast<uint32_t>(idx);
+                            if (!arr->set(u, registers[valReg])) {
+                                ArrayObject* grown = ArrayObject::create(u + 1, &gc);
+                                for (uint32_t i = 0; i < arr->length; ++i) {
+                                    grown->set(i, arr->get(i));
+                                }
+                                grown->set(u, registers[valReg]);
+                                registers[arrReg] = Value::fromObject(static_cast<void*>(grown));
+                            }
+                        }
                     }
                 }
                 break;
@@ -832,9 +901,10 @@ inline int VM::run() {
                 if (val.isObject()) {
                     Object* obj = static_cast<Object*>(val.getObject());
                     if (obj->type == ObjectType::ARRAY) {
+                        // length 才是逻辑长度；capacity 含预分配余量
                         registers[dst] = Value::fromInt(
                             static_cast<int64_t>(
-                                static_cast<ArrayObject*>(obj)->capacity));
+                                static_cast<ArrayObject*>(obj)->length));
                     } else if (obj->type == ObjectType::MAP) {
                         registers[dst] = Value::fromInt(
                             static_cast<int64_t>(

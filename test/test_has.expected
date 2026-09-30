@@ -1,0 +1,15 @@
+has-hit: true true
+has-miss: false
+has-empty: false
+has-var: true
+has-in-expr: true false
+after-has-1: 42
+after-has-2: 43
+has-on-slice: false
+after-slice-has: 44
+loop 0 true false
+loop 1 true false
+loop 2 true false
+after-has-loop 45
+has-nested: true false
+done 46

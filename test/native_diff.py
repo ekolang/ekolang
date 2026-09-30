@@ -47,6 +47,34 @@ def has_input(filepath: str) -> bool:
         return True  # 读不了就当要跳过
 
 
+# ── 输出顺序无关的用例 ────────────────────────────────────────────────────
+UNORDERED_MARKER = "diff: unordered"
+UNORDERED_MARKER_CJK = "输出顺序无关"
+
+
+def is_unordered(filepath: str) -> bool:
+    """用例是否声明了「输出顺序无关」。
+
+    `go` 起的协程是真并发，打印顺序天生不确定 —— 这是语言语义的一部分，
+    不是缺陷。test_goroutine.eko 连跑 5 次能拿到 5 种不同的 worker 排列，
+    VM 侧同样如此。要求两个后端逐行一致等于要求「并发 = 确定性」，那是
+    自相矛盾的：真把 native 写成顺序执行（改前就是这样）虽然能对上，但
+    会让 test_net 死在 accept() 上，换来的是一个假的绿。
+
+    所以给这类用例一个显式声明：内容集合必须一致，顺序不校验。声明写在
+    源文件里（不另建清单），因为「为什么不校验顺序」是这个用例自身的性质，
+    放到外部配置里就会和源文件走散。
+
+    标记是注释，不影响语义；VM 和 native 都会照常忽略它。
+    """
+    try:
+        with open(filepath, encoding="utf-8", errors="replace") as f:
+            src = f.read()
+    except OSError:
+        return False
+    return UNORDERED_MARKER in src or UNORDERED_MARKER_CJK in src
+
+
 # ── 执行 ──────────────────────────────────────────────────────────────────
 def _run(args, timeout_s: int) -> tuple:
     """通用 subprocess 封装：用 utf-8+replace 避免 Windows GBK 解码崩溃。"""
@@ -60,17 +88,122 @@ def _run(args, timeout_s: int) -> tuple:
     return r.returncode, r.stdout, r.stderr
 
 
+# rc == 0xFFFFFFFF：Windows 上「子进程没被启动起来」的标准返回值。
+# ekoc 那边把它原样透传（main.cpp 的 native 路径是 `return r2`，r2 来自
+# std::system()，而 std::system() 在拉不起进程时返回 -1）；VM 路径不经
+# std::system，但同样的 Windows 竞态会让 popen/CreateProcess 拿不到结果，
+# 于是 run() 报 4294967295。两侧都撞得到，所以重试做在共用层。
+LAUNCH_FAILED = 4294967295
+
+
+def _run_with_retry(args, timeout_s: int, label: str) -> tuple:
+    """跑一次；若 rc 表示「exe 没能启动」，等一下重试一次。
+
+    不重试的后果是它伪装成语义失败：「exit code 不一致 VM=0 NAT=4294967295」。
+    而且纯看运气 —— 失败集合每轮都不一样，整个差分测试的通过率于是完全不可信。
+    实测一轮里 test_astar / test_int2 / test_lang_fixes / test_sample 同时中招，
+    每一个单独跑都完全正常。
+
+    重试过的事实打到 stderr，真出语义问题时这个信号还在，不会被吞掉。
+    """
+    rc, out, err = _run(args, timeout_s)
+    if rc != LAUNCH_FAILED:
+        return rc, out, err
+    time.sleep(1.0)
+    rc2, out2, err2 = _run(args, timeout_s)
+    if rc2 != LAUNCH_FAILED:
+        print(f"  [retry] {label}: 首次 rc={LAUNCH_FAILED}（exe 未能启动），"
+              f"重试后 rc={rc2}", file=sys.stderr)
+        return rc2, out2, err2
+    # 重试仍然起不来：如实返回，但把两轮的 stderr 都留着。
+    return rc2, out2, err2 + ("\n--- first attempt stderr ---\n" + err)
+
+
 def run_vm(eko_path: str, timeout_s: int) -> tuple:
     """VM 后端 — 返回 (rc, stdout, stderr)，超时抛 TimeoutExpired。"""
-    return _run([EKO, "--no-cache", eko_path], timeout_s)
+    return _run_with_retry([EKO, "--no-cache", eko_path], timeout_s,
+                            f"VM {os.path.basename(eko_path)}")
 
 
 def run_native(eko_path: str, timeout_s: int) -> tuple:
     """Native AOT 后端 — 通过 ekoc --target=native 编译+运行，捕获产物 stdout。"""
-    return _run([EKO, "--target=native", "--no-cache", eko_path], timeout_s)
+    return _run_with_retry([EKO, "--target=native", "--no-cache", eko_path],
+                           timeout_s, f"NAT {os.path.basename(eko_path)}")
 
 
 # ── 清理生成物 ────────────────────────────────────────────────────────────
+def _force_remove(f: str) -> bool:
+    """删一个生成物，Windows 上文件被仍存活的进程占用时会 PermissionError。
+
+    有些被测程序（socket / go / defer 那些）跑完不会自己退出，exe 还挂在
+    进程表里，Windows 就锁住文件不让删。清理失败不该让整个差分测试崩掉 ——
+    崩掉的话后面所有用例的结果都拿不到，那才是真正的信息损失。所以这里
+    杀掉同名进程再试，仍失败就只警告。
+
+    taskkill 之后**必须等**：Windows 杀进程时句柄的释放是异步的，立刻
+    os.remove 大概率还是 PermissionError。少了这个等待，残留的 .native.exe
+    会留在盘上，下一次 g++ 写不进去（ld: cannot open output file ...
+    Permission denied），ekoc 以 rc=1 退出 —— 于是差分测试报出一个
+    「exit code 不一致 VM=0 NAT=1」的假失败，而且失败集合每次运行都不同
+    （取决于上一轮残留了哪些 exe）。实测 test_print_multi.eko、test_range_simple.eko
+    都是这样被误判的，单独跑其实完全正常。
+    """
+    if not os.path.exists(f):
+        return True
+    name = os.path.basename(f)
+    for attempt in range(6):
+        try:
+            os.remove(f)
+            return True
+        except FileNotFoundError:
+            # taskkill 掉占用进程时，文件可能在我们两次 os.remove 之间自己
+            # 消失了（上一轮 taskkill 的延迟生效）。这算成功，不是错误 ——
+            # 只捕 PermissionError 会让整个 purge 崩掉，一个残留 exe 都清不完。
+            return True
+        except PermissionError:
+            pass
+        if sys.platform == "win32":
+            try:
+                subprocess.run(["taskkill", "/F", "/IM", name],
+                               capture_output=True, timeout=10)
+            except Exception:
+                pass
+        # 句柄释放是异步的，退避后重试
+        time.sleep(0.4 * (attempt + 1))
+    print(f"  [warn] 删不掉 {name}（进程仍占用），已跳过", file=sys.stderr)
+    return False
+
+
+def purge_stale_artifacts():
+    """开跑前扫掉上一次遗留的 .native.exe / .gen.cpp。
+
+    差分测试自身会中断（超时、Ctrl-C、我自己 kill 掉卡死的 ekoc），残留的
+    exe 既占着文件又会在下一轮让 g++ 链接失败。不先清掉的话，测出来的通过
+    率完全不可信。
+
+    注意 taskkill 的 /IM 必须是**精确映像名**，`*.native.exe` 这种通配符
+    它不认（会静默什么都不杀）。所以下面按 glob 出来的每个文件逐个精确杀。
+    """
+    killed = 0
+    for f in glob.glob(os.path.join(ROOT, "**", "*.native.exe"), recursive=True):
+        if sys.platform == "win32":
+            try:
+                subprocess.run(["taskkill", "/F", "/IM", os.path.basename(f)],
+                               capture_output=True, timeout=10)
+            except Exception:
+                pass
+        if _force_remove(f):
+            killed += 1
+    for pat in ("*.gen.cpp", "*.native.err.*.txt"):
+        for f in glob.glob(os.path.join(ROOT, "**", pat), recursive=True):
+            try:
+                os.remove(f)
+            except OSError:
+                pass
+    if killed:
+        print(f"[purge] 清理遗留生成物 {killed} 个", file=sys.stderr)
+
+
 def generated_files(eko_path: str):
     """给定 .eko 路径，返回应清理的 .gen.cpp / .native.exe 路径列表。"""
     base = os.path.splitext(eko_path)[0]
@@ -79,17 +212,19 @@ def generated_files(eko_path: str):
 
 def cleanup(eko_path: str):
     for f in generated_files(eko_path):
-        if os.path.exists(f):
-            os.remove(f)
+        _force_remove(f)
 
 
 def cleanup_all(test_dir: str):
     """清理 test/ 下所有遗留生成物。"""
     removed = 0
-    for pattern in ["*.gen.cpp", "*.native.exe"]:
+    # *.native.err.* 带上 pid 后缀（main.cpp 里为了避免重定向撞锁加的），
+    # 所以这里也要用 glob 而不是精确文件名。泄漏的这些文件本身无害
+    # （名字带 pid，不会被下次指向），但会堆在盘上。
+    for pattern in ["*.gen.cpp", "*.native.exe", "*.native.err.*.txt"]:
         for f in glob.glob(os.path.join(test_dir, pattern)):
-            os.remove(f)
-            removed += 1
+            if _force_remove(f):
+                removed += 1
     print(f"已清理 {removed} 个生成文件。")
 
 
@@ -147,7 +282,14 @@ def main():
         TIMEOUT_NAT = 180 if args.probe else 90
 
     # 扫描 .eko
-    eko_files = sorted(glob.glob(os.path.join(TEST_DIR, "*.eko")))
+    #
+    # 跳过 `_` 开头的文件：那是**临时草稿**的约定前缀（`_probe_*`、`_vr_*` 之类），
+    # 不是测试用例。它们在编辑过程中经常处于半成品状态 —— 比如被 PowerShell 的
+    # `Out-File -Encoding utf8` 写出了 BOM，两个后端都在 [1:1] 报「非法字符」；
+    # 或者内容刚好在改，差分跑到的是某个中间快照，退出码毫无意义。
+    # 这种文件混进正式计数只会让「84/86」里那 2 个失败看不出是真分歧还是噪声。
+    eko_files = sorted(f for f in glob.glob(os.path.join(TEST_DIR, "*.eko"))
+                       if not os.path.basename(f).startswith("_"))
     if args.filter:
         eko_files = [f for f in eko_files
                      if fnmatch.fnmatch(os.path.basename(f), args.filter)]
@@ -168,6 +310,11 @@ def main():
     failures = []
 
     t_start = time.time()
+
+    # 开跑前先清掉上一轮遗留的 exe / 僵尸进程，否则 g++ 会因为写不进去而
+    # 报 ld: cannot open output file，测出一堆假失败。
+    if not args.keep_cpp:
+        purge_stale_artifacts()
 
     for eko_path in eko_files:
         rel = os.path.relpath(eko_path, ROOT)
@@ -217,6 +364,14 @@ def main():
         # ── 比较 ──
         vm_norm = normalize(vm_out)
         nat_norm = normalize(nat_out)
+        # 声明了「输出顺序无关」的用例（协程并发打印）按多重集比：排序后逐行
+        # 对比。少任何一行、或多出一行，仍然会被抓出来。
+        unordered = is_unordered(eko_path)
+        if unordered:
+            vm_norm_cmp = "\n".join(sorted(vm_norm.split("\n")))
+            nat_norm_cmp = "\n".join(sorted(nat_norm.split("\n")))
+        else:
+            vm_norm_cmp, nat_norm_cmp = vm_norm, nat_norm
 
         # 若两端都失败 → 只要 rc 相同就算语义一致（报错信息另行检查）
         if vm_rc != 0 or nat_rc != 0:
@@ -232,23 +387,23 @@ def main():
                 continue
             else:
                 # 两边都失败且 rc 相同 → 视为一致（报错行为相同）
-                if vm_norm == nat_norm:
+                if vm_norm_cmp == nat_norm_cmp:
                     passed += 1
                     print(f"[PASS] {rel}  (双方 rc={vm_rc}, 输出一致)")
                 else:
                     failed += 1
-                    ln, vl, nl = first_diff(vm_norm, nat_norm)
+                    ln, vl, nl = first_diff(vm_norm_cmp, nat_norm_cmp)
                     msg = f"{rel}#L{ln}: VM[{vl}] NAT[{nl}]"
                     failures.append(msg)
                     print(f"[FAIL] {rel}  (双方 rc={vm_rc} 但输出不同, L{ln})")
                 continue
 
-        if vm_norm == nat_norm:
+        if vm_norm_cmp == nat_norm_cmp:
             passed += 1
-            print(f"[PASS] {rel}")
+            print(f"[PASS] {rel}" + ("  (顺序无关)" if unordered else ""))
         else:
             failed += 1
-            ln, vl, nl = first_diff(vm_norm, nat_norm)
+            ln, vl, nl = first_diff(vm_norm_cmp, nat_norm_cmp)
             msg = f"{rel}#L{ln}: VM[{vl}] NAT[{nl}]"
             failures.append(msg)
             print(f"[FAIL] {rel}  (L{ln}: VM[{vl}] vs NAT[{nl}])")

@@ -1,0 +1,148 @@
+=== 1. 容器是别名，赋值穿透可见 ===
+99
+99
+7
+42
+=== 2. append 返回新数组，不改原数组 ===
+[1, 2]
+[1, 2, 3]
+1
+=== 3. 字符串不可变 ===
+ab
+abc
+true
+a
+a
+true
+ab
+abQ
+=== 4. INT/NUM 穿过各种搬运 ===
+3
+3.5
+1
+1.5
+2
+2
+1.5
+1
+1.5
+2
+-3
+-3.5
+3
+3
+=== 5. 非数值的 asNum() 必须是 0 ===
+true
+false
+true
+false
+true
+false
+true
+false
+true
+true
+true
+false
+true
+true
+false
+true
+false
+true
+=== 6. 非数值的 asInt() 必须是 0 ===
+0
+0
+0
+0
+0
+0
+0
+0
+0
+0
+=== 7. isTrue 覆盖全部类型 ===
+ok-nil
+ok-0
+ok-0.0
+ok-1
+bad-empty
+ok-str
+ok-true
+ok-vec
+ok-map
+=== 8. len 覆盖全部类型 ===
+3
+0
+2
+0
+1
+0
+0
+0
+0
+=== 9. 数值跨 int/float 混比 ===
+true
+true
+true
+true
+1
+1
+=== 10. 除零与负数截断 ===
+0
+0
+0
+-3
+-3
+3
+-1
+1
+=== 11. 打印：整值浮点去 .0 ===
+2
+2.5
+-2
+1e+15
+1e+16
+0
+0
+0.333333
+=== 12. 索引越界 / 负下标 / 非数值下标 ===
+nil
+nil
+nil
+20
+a
+nil
+nil
+b
+nil
+nil
+=== 13. 容器的 == 比指针，不比内容 ===
+true
+false
+true
+true
+true
+false
+true
+false
+false
+false
+=== 14. 除法与 native 的数值特化交界 ===
+3
+1
+3
+1
+1
+0
+2
+3.75
+3.75
+0
+0
+1
+=== 15. 大整数不走 double ===
+9007199254740993
+4503599627370496
+9007199254740994
+4503599627370496

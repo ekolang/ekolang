@@ -1,2 +1,9 @@
 print(1+1);
-print(2/3);
+// 算术规则（0.2）：int op int -> int，/ 向零截断；任一为 float 才提升。
+print(2/3);      // int 整除 -> 0
+print(2.0/3);    // 夹带 float -> 0.666667
+print(2/3.0);    // 同上
+print(-7/2);     // 向零截断，不是向下取整
+print(7/-2);
+print(7*3);      // int 乘法保持 int
+print(7.5*2);    // 提升为 float

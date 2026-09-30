@@ -1,0 +1,333 @@
+// ============================================================
+// A* 寻路
+// ------------------------------------------------------------
+// 网格 + 曼哈顿启发 + 数组实现的开放集（线性扫描取最小 f）。
+//
+// 语言特性上真正需要注意的：
+//   * 算术规则是「int op int -> int，/ 向零截断；任一为 float 才提升」。
+//     所以网格下标 y*W+x 全程是 INT，g/f 里混着整点与小数但类型统一为
+//     FLOAT（启发值用除法算出来，必然是浮点），两者都能正常寻址。
+//   * **数字不能直接和字符串相加**，这是仍未修的语言缺陷，必须先 string()。
+//     严重性比早先注释写的「字符串被静默丢弃，得到 42」更高：实测
+//     print("n=" + 42) 得到的是 4597955193050 这种垃圾值，不是 42。
+//     左侧字符串被当成数值读了出来，静默产出错误结果。
+//
+// 下面几条注释曾经以「语言做不到」为理由绕路，如今理由已失效，代码已掰直：
+//   * 「% 要求 INT 操作数」—— 不成立。float 取模（23.0 % 5 → 3）正常，
+//     负数为 C 语义向零截断。colOf 因此从 `id - int(id/W)*W` 改回 `id % W`。
+//   * 「+ - * 在 INT 上仍是 INT，只有 / 是 FLOAT」—— 曾经四个运算全是 FLOAT；
+//     0.2 改成 int 优先后该描述才成立。
+//   * 「字符串不能按下标取字符」—— 已修，s[0] 现在返回长度为 1 的字符串。
+// ============================================================
+
+var W = 11
+var H = 7
+var N = 77
+var INF = 999999
+
+// 0 = 通路，1 = 墙
+var rows = [
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 0],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1],
+    [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+]
+
+// 四邻域偏移
+var DX = [1, 0, -1, 0]
+var DY = [0, 1, 0, -1]
+
+// ---- A* 状态（全部放全局；函数里可以写全局了）----
+var grid = []
+var g = []       // 起点到该格的最优代价
+var f = []       // g + h
+var par = []     // 前驱格子的 id
+var closed = []  // 是否已经扩展过
+var open = []    // 开放集：靠 openN 维护长度
+var openN = 0
+var expanded = 0
+var found = 0
+var path = []
+
+// 字符查表：0 空格 / 1 墙 / 2 通路 / 3 路径
+var GLYPH = [" ", "#", ".", "*"]
+
+// 造一个长度为 n、每格都是 v 的数组。
+// 这里原本用 `r = append(r, v)` 循环，理由是「对空数组做 a[i]=v 不会扩容」。
+// 两条都已失效：
+//   1) 数组越界赋值已修（length/capacity 分离 + 预分配余量），r[i]=v 现在
+//      能直接把空数组撑到 n 个元素；
+//   2) append 返回的是**新**数组（逐元素复制，与 VM 的 OP_APPEND 一致），
+//      循环 append 是 O(n²) 拷贝。open 那张表是 4*N=308 格，单这一处就要
+//      搬约 4.7 万次元素。
+// 所以直接按下标赋值：一次遍历，没有中间分配。
+func filled(n, v) {
+    var r = []
+    var i = 0
+    while (i < n) {
+        r[i] = v
+        i = i + 1
+    }
+    return r
+}
+
+// 把二维 rows 压成一维 grid
+func buildGrid() {
+    var y = 0
+    while (y < H) {
+        var row = rows[y]
+        var x = 0
+        while (x < W) {
+            grid = append(grid, row[x])
+            x = x + 1
+        }
+        y = y + 1
+    }
+}
+
+// 一维下标 = 行 * 宽 + 列。全文件统一走这个函数：早先这里只有 astar 的
+// 起点/终点在用，renderGrid / renderPath 把它内联成了 y*W+x，同一个式子在
+// 一份代码里出现两种写法，读的人得先确认「这俩是同一个东西吗」。
+func idx(y, x) {
+    return y * W + x
+}
+
+// id -> y
+// 早先这里写的是 int(id / W)，理由是「万一算术规则改回浮点优先，不至于让
+// 坐标打印成 3.36364」。但当前规则下 id/W 本身就是 INT（实测 30/11 == 2
+// 且 int(30/11) == 2），int() 是纯冗余，删掉。
+func rowOf(id) {
+    return id / W
+}
+
+// id -> x
+// 原先写成 `id - int(id / W) * W`，理由是「% 要求 INT 操作数」——
+// 这个理由是错的：实测 float 取模（`23.0 % 5` → 3）完全正常，
+// 负数也是 C 语义向零截断（`-37 % 11` → -4）。直接取模即可。
+func colOf(id) {
+    return id % W
+}
+
+func manhattan(y, x, gy, gx) {
+    return abs(y - gy) + abs(x - gx)
+}
+
+func initSearch() {
+    g = filled(N, INF)
+    f = filled(N, INF)
+    par = filled(N, -1)
+    closed = filled(N, 0)
+    // 开放集用「预分配数组 + openN 游标」而不是 append：append 每次返回
+    // 一个逐元素复制的新数组，把节点逐个 append 进去是 O(n²) 拷贝。
+    // 这里一次性开满 4*N 格（每格最多入队一次以上的冗余），之后只做原地
+    // 赋值 open[openN] = nid; openN = openN + 1，零分配。
+    open = filled(4 * N, 0)
+    openN = 0
+    expanded = 0
+    found = 0
+    path = []
+}
+
+// 开放集里 f 最小的那个，落在 bestReg；返回它的下标
+func bestOpenIndex() {
+    var best = 0
+    var i = 1
+    while (i < openN) {
+        if (f[open[i]] < f[open[best]]) {
+            best = i
+        }
+        i = i + 1
+    }
+    return best
+}
+
+// 从 goal 回溯到 start，把路径正序存进 path，返回路径长度（边数）
+func rebuild(goal) {
+    path = []
+    var cur = goal
+    var n = 0
+    while (cur != -1 && n < N) {
+        path = append(path, cur)
+        cur = par[cur]
+        n = n + 1
+    }
+    // path 是倒序的，翻过来
+    var lo = 0
+    var hi = len(path) - 1
+    while (lo < hi) {
+        var t = path[lo]
+        path[lo] = path[hi]
+        path[hi] = t
+        lo = lo + 1
+        hi = hi - 1
+    }
+    return len(path) - 1
+}
+
+func astar(sy, sx, gy, gx) {
+    initSearch()
+    var start = idx(sy, sx)
+    var goal = idx(gy, gx)
+    g[start] = 0
+    f[start] = manhattan(sy, sx, gy, gx)
+    open[0] = start
+    openN = 1
+
+    while (openN > 0) {
+        var bi = bestOpenIndex()
+        // swap-remove：**先**把要出队的节点取出来，再把末尾元素搬到 bi，
+        // 最后长度减一。顺序反了的话，当最小 f 不在末尾时会先把 open[bi]
+        // 覆盖掉、然后读到末尾那个节点，取出来的根本不是要扩展的节点。
+        var cur = open[bi]
+        openN = openN - 1
+        open[bi] = open[openN]
+
+        if (cur == goal) {
+            found = 1
+            return rebuild(goal)
+        }
+        // 已经在闭集里（被重复推入过），跳过
+        if (closed[cur] == 1) {
+            continue
+        }
+        closed[cur] = 1
+        expanded = expanded + 1
+
+        var cy = rowOf(cur)
+        var cx = colOf(cur)
+        var d = 0
+        while (d < 4) {
+            var ny = cy + DY[d]
+            var nx = cx + DX[d]
+            // 这里原本是四重嵌套 if，理由是「&& 串三个以上条件会报
+            // unexpected token '&&'」。parseAnd 改成左结合循环后链式已经可用
+            // （实测 4 个条件串联正常），嵌套没有理由了。
+            if (ny >= 0 && ny < H && nx >= 0 && nx < W) {
+                var nid = idx(ny, nx)
+                if (grid[nid] == 0 && closed[nid] == 0) {
+                    var ng = g[cur] + 1
+                    if (ng < g[nid]) {
+                        g[nid] = ng
+                        f[nid] = ng + manhattan(ny, nx, gy, gx)
+                        par[nid] = cur
+                        open[openN] = nid
+                        openN = openN + 1
+                    }
+                }
+            }
+            d = d + 1
+        }
+    }
+    // 开放集空了还没到终点：不可达
+    return -1
+}
+
+// ------------------------------------------------------------
+// 渲染
+// ------------------------------------------------------------
+// 注：这里取字走的是 **GLYPH 数组下标**，不是字符串下标。早先的注释把它
+// 说成「逐字取字符要为每格造一个临时 StringObject，收益不大」，张冠李戴——
+// 数组下标取的是现成元素，不新建对象。
+func renderGrid() {
+    var y = 0
+    while (y < H) {
+        var line = ""
+        var x = 0
+        while (x < W) {
+            if (grid[idx(y, x)] == 1) {
+                line += GLYPH[1]
+            } else {
+                line += GLYPH[2]
+            }
+            x = x + 1
+        }
+        print(line)
+        y = y + 1
+    }
+}
+
+func renderPath() {
+    var onPath = filled(N, 0)
+    var i = 0
+    while (i < len(path)) {
+        onPath[path[i]] = 1
+        i = i + 1
+    }
+    var y = 0
+    while (y < H) {
+        var line = ""
+        var x = 0
+        while (x < W) {
+            var id = idx(y, x)
+            var c = grid[id]
+            if (onPath[id] == 1) {
+                line += GLYPH[3]
+            } else if (c == 1) {
+                line += GLYPH[1]
+            } else {
+                line += GLYPH[2]
+            }
+            x = x + 1
+        }
+        print(line)
+        y = y + 1
+    }
+}
+
+// ------------------------------------------------------------
+// 主程序
+// ------------------------------------------------------------
+buildGrid()
+
+print("=== 地图（# 墙 / . 通路）===")
+renderGrid()
+
+var sy = 0
+var sx = 0
+var gy = 6
+var gx = 10
+print("=== 起点 (0,0)  终点 (6,10) ===")
+print("曼哈顿下界 = " + string(manhattan(sy, sx, gy, gx)))
+
+var steps = astar(sy, sx, gy, gx)
+print("=== A* 结果 ===")
+print("找到路径 = " + string(found))
+print("路径长度 = " + string(steps))
+print("扩展节点 = " + string(expanded) + " / " + string(N))
+print("=== 路径（* 为路径上的格子）===")
+if (found == 1) {
+    renderPath()
+    print("=== 路径坐标 ===")
+    var i = 0
+    while (i < len(path)) {
+        print(string(colOf(path[i])) + "," + string(rowOf(path[i])))
+        i = i + 1
+    }
+}
+
+// ---------------- 不可达的情形 ----------------
+print("=== 起点被墙封死时 ===")
+var k = 0
+while (k < N) {
+    grid[k] = 0
+    k = k + 1
+}
+// 第 0 行和第 0 列除起点 (0,0) 外全部封死 —— 起点成了孤岛
+var c = 0
+while (c < W) {
+    grid[c] = 1
+    c = c + 1
+}
+c = 0
+while (c < H) {
+    grid[c * W] = 1
+    c = c + 1
+}
+grid[0] = 0
+var s2 = astar(0, 0, 6, 10)
+print("找到路径 = " + string(found))
+print("路径长度 = " + string(s2))
+print("扩展节点 = " + string(expanded))

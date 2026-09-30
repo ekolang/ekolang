@@ -1,0 +1,60 @@
+// test_channels.eko —— channel 覆盖率测试
+//
+// 为什么需要这个文件：channel 语法在 test/ 下**零覆盖**，
+// 而它曾经是完全不可达的死代码（Lexer 认 `<-`、Compiler 有 OP_CHAN_SEND/RECVD，
+// 但没人验证过到底什么写法能走通）。
+//
+// **关键语法点**：`make` 的 channel 形式带类型参数，是 Go 语法不是 C 语法：
+//     make(chan int, 2)      ✅ 正确
+//     make(chan, 2)          ❌ 语法错误（编译器在 Compiler.hpp:765 按 chan T 解析）
+//     make(chan T, size)     只有这种能命中 OP_CHAN_MAKE
+//
+// 另一个坑：接收既可以作语句也可以嵌在表达式里，两条路径都要走到
+//     v := <-ch      语句式
+//     print(<-ch)    表达式式（Compiler.hpp:1185 parseNot 里处理）
+
+// ---- 1. 带缓冲 channel：单发单收 ----
+ch := make(chan int, 1)
+ch <- 42
+v := <-ch
+print("basic:", v)
+
+// ---- 2. 缓冲区容量 > 1：FIFO 顺序 ----
+ch2 := make(chan int, 3)
+ch2 <- 10
+ch2 <- 20
+ch2 <- 30
+print("fifo:", <-ch2, <-ch2, <-ch2)
+
+// ---- 3. 接收嵌在 print 参数里（表达式位置，不是语句位置）----
+// 这一条专门走 Compiler.hpp:1185 的 parseNot 分支
+ch3 := make(chan int, 1)
+ch3 <- 7
+print("expr:", <-ch3)
+
+// ---- 4. 接收结果参与算术：确认拿到的是真值不是对象引用 ----
+// 注意这里只收一次：缓冲区只有 1 格，收第二次会拿到 nil
+ch4 := make(chan int, 1)
+ch4 <- 6
+a := <-ch4
+b := a + 0
+print("arith:", a, b)
+
+// ---- 5. channel 在函数里创建并传出 ----
+// 注意：chan 是引用语义，传出去后原变量仍可用
+func mkChan() {
+    return make(chan int, 1)
+}
+ch5 := mkChan()
+ch5 <- 99
+print("viafunc:", <-ch5)
+
+// ---- 6. 同一个 channel 收发交替，验证不会串值 ----
+ch6 := make(chan int, 2)
+ch6 <- 1
+ch6 <- 2
+x1 := <-ch6
+ch6 <- 3
+x2 := <-ch6
+x3 := <-ch6
+print("interleave:", x1, x2, x3)

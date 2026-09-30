@@ -1,7 +1,15 @@
 # 02 · AST 与解析（Parser & AST）
 
 > 实施对照文档（2/10）。主文档：[语言开发路线图](../语言开发路线图.md)。
-> 模块位置：规划于 `interpreter/ast/`、`interpreter/parser/`（当前未建，由 `Compiler.hpp` 内联解析）。
+> 模块位置：规划 `interpreter/ast/`、`interpreter/parser/`。**parser 尚未接入 `Compiler.hpp` 编译流程**。
+
+> **实测核查（2026-09-29）**：这不是遗漏而是**原设计** —— 路线图第 31 行把「`Compiler`
+> 不解析源码文本，只消费 `Lexer.tokenize` 的 token」列为**已完成的架构决定**。
+> 因此 VM 与 native 走**两条互不相通的前端**：`Compiler.hpp`（2810 行，扫 token）中
+> `ast::` 出现 **0 次**，`NativeBackend.hpp`（1634 行）中 `ast::` 出现 **208 次**。
+>
+> 合并两条前端的前提是 AST 表达能力足够 —— 实测**尚不够**，缺口与「AST 虚高」节点
+> 逐条列在 [`docs/tech/12-ast-expressiveness.md`](12-ast-expressiveness.md)。
 
 ## 1. 定位
 独立的递归下降 Parser 产出 AST，解耦「识别语法」与「生成字节码」。AST 是模型理解程序结构的**显式中间形态**——比直接读字节码或原始文本更易被 LLM 推理（参考 Python 的 `ast` 模块被广泛用于代码分析/转换）。

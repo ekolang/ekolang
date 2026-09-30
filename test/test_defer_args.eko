@@ -1,0 +1,59 @@
+// defer 的四条语义，都对着 Go 的行为：
+//   1. LIFO（后注册的先执行）
+//   2. 实参在 defer 语句处求值（不是等到函数退出时才看变量）
+//   3. defer 是**函数级**的：`if` / `while` 块里注册的也在函数返回时才跑
+//   4. 提前 return 一样要跑
+func a1() { print("a1") }
+func a2() { print("a2") }
+func show(v) { print("show " + v) }
+func multi(p, q) { print("m " + p + "/" + q) }
+
+func lifo() {
+    defer a1()
+    defer a2()
+    print("in lifo")
+}
+
+func earlyBind() {
+    var x = 1
+    defer show(x)
+    x = 2
+    print("body x=" + x)
+}
+
+func argsAtRegister() {
+    var v = "V1"
+    defer multi(v, "lit")
+    v = "V2"
+    print("body v=" + v)
+}
+
+func inNestedBlocks() {
+    var n = 0
+    if n == 0 {
+        defer a1()
+    }
+    while n < 1 {
+        defer a2()
+        n = n + 1
+    }
+    print("in nested")
+}
+
+func withEarlyReturn() {
+    defer a1()
+    print("before return")
+    return
+}
+
+print("--lifo--")
+lifo()
+print("--earlyBind--")
+earlyBind()
+print("--args--")
+argsAtRegister()
+print("--nested--")
+inNestedBlocks()
+print("--earlyReturn--")
+withEarlyReturn()
+print("--end--")

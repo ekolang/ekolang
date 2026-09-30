@@ -1,0 +1,53 @@
+// 尾逗号：列表字面量、字典字面量都应与不带尾逗号完全等价。
+// 回归背景：原先数组字面量解析到 ',' 就无条件继续，导致对 ']' 再跑一次
+// parseExpression()，那次调用吃掉 ']'，随后收尾又吞掉下一条语句的首 token，
+// 解析错位（症状是下一条无关语句报 unexpected token '('；嵌套时还会挂死）。
+
+var plain = [1, 2, 3]
+var trail = [1, 2, 3,]
+print("plain = " + string(plain))
+print("trail = " + string(trail))
+
+// 跨行 + 尾逗号
+var mtrail = [
+    1,
+    2,
+    3,
+]
+print("mtrail = " + string(mtrail))
+
+// 嵌套：每一层都带尾逗号
+var nest = [[1, 2,], [3,],]
+print("nest = " + string(nest))
+print("nest[0][1] = " + string(nest[0][1]))
+print("len(nest[0]) = " + string(len(nest[0])))
+
+// 数组里混着带尾逗号的数组
+var mixed = [1, [2, 3,], 4,]
+print("mixed = " + string(mixed))
+print("len(mixed) = " + string(len(mixed)))
+
+// 空数组、单元素
+var empty = []
+var one = [7,]
+print("empty len = " + string(len(empty)))
+print("one = " + string(one))
+
+// 字典字面量的尾逗号
+var d1 = {"a": 1, "b": 2,}
+var d2 = {
+    "x": 1,
+    "y": 2,
+}
+print("d1 = " + string(d1))
+print("d2 = " + string(d2))
+print("d1[b] = " + string(d1["b"]))
+
+// 尾逗号不能影响元素个数：遍历一遍
+var sum = 0
+var i = 0
+while (i < len(trail)) {
+    sum = sum + trail[i]
+    i = i + 1
+}
+print("sum(trail) = " + string(sum))

@@ -1,0 +1,67 @@
+// 语义钉子：非数值参与算术时的行为。
+//
+// 背景：VM 的 op_add/sub/mul/div_int 在「已排除 FLOAT」的分支里直接调
+// Value::getInt()，而 Value 是 union —— 拿一个 Object* 的位模式当 int64 读，
+// 读出来的是堆地址本身。实测 `print(0 + [1,2])` 打印 2694666244416，
+// 而且每次运行都不一样（ASLR）。同一行 native 打印 0，两个后端都编译通过、
+// 都跑完了，只有这一个值不同 —— 最难查的那类差分分歧。
+//
+// 现在统一走 toInt()：非数值显式给 0，与 native 侧 eko_add 一致。
+// op_neg_int 本来就是这么写的，这次是把 add/sub/mul/div 补齐到同一规则。
+
+var arr = [1, 2]
+var m = {"a": 1}
+var s = "str"
+
+// ── 容器 / nil / bool 参与算术：一律按 0 ──
+print(0 + arr)
+print(arr + 0)
+print([1] + 2)
+print(2 + [1])
+print(0 + m)
+print(0 + nil)
+print(nil + nil)
+print(0 + true)
+print(0 + false)
+print(nil + 1)
+print(1 + nil)
+
+// ── 四则运算都要一致（不只加法）──
+print(0 - arr)
+print(0 * arr)
+print(0 / arr)
+print(arr / 0)
+print(0 / nil)
+print(0 / true)
+
+// ── 除数：拿 Object* 位模式当除数会骗过 `divisor != 0` 的除零保护 ──
+print(0 / arr)
+print(1 / arr)
+print(arr / arr)
+
+// ── 字符串仍然走拼接，不是加法 ──
+print(0 + s)
+print(0 - s)
+print(0 * s)
+print(0 / s)
+print("n=" + 42)
+print("n=" + 4.5)
+print(42 + "x")
+print("a" + 1 + "b" + 2 + "c")
+
+// ── 真数值不能被这次改动影响 ──
+print(1 + 2)
+print(9 - 4)
+print(2 * 3)
+print(7 / 2)
+print(7.0 / 2)
+print(7 % 3)
+print(-7 / 2)
+print(1.5 + 2.5)
+print(1.5 * 2.0)
+print(0.0 / arr)
+
+// ── nil 参与算术也要一致 ──
+print(nil * 3)
+print(nil / 3)
+print(-nil)

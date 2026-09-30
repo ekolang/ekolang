@@ -16,6 +16,8 @@ enum class ObjectType : uint8_t {
     FUNCTION,
     CLOSURE,
     CHANNEL,
+    SOCKET,   // 网络套接字（配合 runtime/ 的 park/resume I/O）
+    TASK,     // 协程句柄
 };
 
 // 8.3 VM 对象接入 GC：工厂函数在传入 gc 时改用 gc->allocateRaw 并把对象挂入 GC 链。
@@ -63,25 +65,60 @@ struct StringObject : Object {
 
     const char* c_str() const { return chars; }
     std::string str() const { return std::string(chars, length); }
+
+    // 从字节下标 i 开始的 UTF-8 码点长度；i 落在后续字节（0b10xxxxxx）上、
+    // 序列被截断、或越界时返回 0。用于 s[i] 取「完整一个字符」而不是「一个字节」。
+    static uint32_t seqLenAt(const char* s, uint32_t len, uint32_t i) {
+        if (i >= len) return 0;
+        unsigned char c = static_cast<unsigned char>(s[i]);
+        if (c < 0x80) return 1;              // ASCII
+        if (c < 0xC0) return 0;              // 续字节或非法起始字节
+        uint32_t n = (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
+        if (i + n > len) return 0;           // 被 '\0' 截断
+        for (uint32_t k = 1; k < n; ++k) {
+            if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return 0;
+        }
+        return n;
+    }
 };
 
 struct ArrayObject : Object {
+    // length   = 逻辑长度（元素个数），也就是 len() 的返回值
+    // capacity = 已分配的槽位数，>= length。两者分离是为了给下标写入留出
+    //            原地扩容的余量。
+    //
+    // 以前只有 capacity 且它同时充当长度，于是：
+    //   * `var b = []; b[0] = 5` 里 set() 发现 0 >= capacity(0) 就把赋值丢掉，
+    //     之后 len(b) 仍是 0、b[0] 也读不回 5 —— 数据凭空消失且无任何提示；
+    //   * 而 GC 把对象指针直接当分配基址（sweep 里 delete[] (char*)obj），
+    //     没有基址边表，所以「搬移元素、原地扩容」在当前 GC 下做不到，
+    //     只能换个对象 —— 那又会让 `q = p; p[3] = 4` 之后 q 看不到这次写入，
+    //     和界内写入（原地、别名可见）自相矛盾。
+    // 于是这里预分配 capacity = length*2 + 4 的槽位：常见的越界下标（空数组
+    // 写 [0]、3 元素数组写 [5]）都落在余量内，**对象身份不变、别名可见**。
+    // 只有下标远超余量时才需要换对象，那条路径由调用方（op_set_elem）处理。
+    uint32_t length;
     uint32_t capacity;
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
     Value elements[0];
 #pragma GCC diagnostic pop
 
+    // 逻辑长度 n 需要的槽位数（几何增长 + 固定余量）
+    static uint32_t slotsFor(uint32_t n) { return n * 2 + 4; }
+
     static ArrayObject* create(uint32_t cap) {
-        size_t total = sizeof(ArrayObject) + cap * sizeof(Value);
+        uint32_t alloc = slotsFor(cap);
+        size_t total = sizeof(ArrayObject) + alloc * sizeof(Value);
         char* mem = new char[total];
         ArrayObject* obj = reinterpret_cast<ArrayObject*>(mem);
         obj->type = ObjectType::ARRAY;
         obj->marked = 0;
         obj->size = static_cast<uint32_t>(total);
         obj->next = nullptr;
-        obj->capacity = cap;
-        for (uint32_t i = 0; i < cap; ++i) {
+        obj->capacity = alloc;
+        obj->length = cap;
+        for (uint32_t i = 0; i < alloc; ++i) {
             new (&obj->elements[i]) Value();
         }
         return obj;
@@ -91,13 +128,23 @@ struct ArrayObject : Object {
     static ArrayObject* create(uint32_t cap, GarbageCollector* gc);
 
     Value get(uint32_t index) const {
-        if (index < capacity) return elements[index];
+        if (index < length) return elements[index];
         return Value();
     }
 
-    void set(uint32_t index, Value val) {
-        if (index < capacity) elements[index] = val;
+    // 返回 true 表示写进去了（界内或落在预分配余量内，已顺带扩展 length）
+    bool set(uint32_t index, Value val) {
+        if (index < length) { elements[index] = val; return true; }
+        if (index < capacity) {           // 余量内：原地扩展，对别名可见
+            elements[index] = val;
+            length = index + 1;
+            return true;
+        }
+        return false;                      // 超出已分配槽位，调用方需换对象
     }
+
+    // 能否在**不换对象**的前提下写到这个下标
+    bool canGrowTo(uint32_t index) const { return index < capacity; }
 };
 
 struct MapObject : Object {
@@ -343,9 +390,31 @@ struct FunctionObject : Object {
     }
 };
 
+// 闭包捕获的「共享单元」（cell）。
+//
+// 为什么需要它：闭包要能**写回**外层变量，就必须和外层共用同一个存储位置。
+// 原来 ClosureObject 里放的是 `Value*` —— 创建闭包时把外层局部量的值**拷一份**
+// 进去。于是
+//     n := 0
+//     func inc() { n = n + 1 }
+//     inc(); inc()
+//     print(n)          // 期望 2，实际 0
+// 写只写进了闭包自己的副本，外层那个 n 一动不动。两个闭包之间也不共享：
+//     func inc() { n = n + 1 }   func dec() { n = n - 1 }
+// 各自持有一份 n 的快照，inc 和 dec 互相看不见。
+//
+// 改成共享单元之后，外层帧的槽位和闭包都指向同一个 Upvalue，读写自然互通。
+// 代价是外层帧的 LOAD_LOCAL / STORE_LOCAL 要能识别「这个槽已经被装箱」，
+// 从单元里读写而不是直接读写 call_stack —— 见 VMOptimized 的 op_load_local。
+struct Upvalue {
+    Value value;
+    explicit Upvalue(const Value& v) : value(v) {}
+};
+
 struct ClosureObject : Object {
     FunctionObject* func;
-    Value* upvalues;
+    // 每个元素是一个**共享**单元，不是值的副本。
+    Upvalue** upvalues;
     uint8_t upvalue_count;
     uint8_t fnIdx;  // 在 function_table 中的索引 (-1=未关联)
 
@@ -362,8 +431,12 @@ struct ClosureObject : Object {
         return obj;
     }
 
-    // 7.2 闭包捕获：拷贝编译期记录的 upvalue 列表，填充 upvalues
-    static ClosureObject* create(FunctionObject* fn, const Value* captured, uint8_t count) {
+    // 7.2 闭包捕获：把外层帧的**共享单元**接进来。
+    //
+    // 入参是单元指针数组（由 op_closure 从当前帧的 cells 里取），不是值数组。
+    // 单元由外层帧创建并持有，闭包只持引用 —— 所以外层函数返回后闭包仍然
+    // 能读到那个变量（Go 的闭包捕获语义）。
+    static ClosureObject* create(FunctionObject* fn, Upvalue** cells, uint8_t count) {
         ClosureObject* obj = new ClosureObject();
         obj->type = ObjectType::CLOSURE;
         obj->marked = 0;
@@ -372,10 +445,10 @@ struct ClosureObject : Object {
         obj->func = fn;
         obj->upvalue_count = count;
         obj->fnIdx = 0xFF;
-        if (count > 0 && captured) {
-            obj->upvalues = new Value[count];
+        if (count > 0 && cells) {
+            obj->upvalues = new Upvalue*[count];
             for (uint8_t i = 0; i < count; ++i) {
-                obj->upvalues[i] = captured[i];
+                obj->upvalues[i] = cells[i];
             }
         } else {
             obj->upvalues = nullptr;
@@ -408,6 +481,8 @@ inline const char* Value::typeName() const {
                 case ObjectType::FUNCTION: return "function";
                 case ObjectType::CLOSURE: return "closure";
                 case ObjectType::CHANNEL: return "channel";
+                case ObjectType::SOCKET: return "socket";
+                case ObjectType::TASK: return "task";
             }
             return "object";
         }
