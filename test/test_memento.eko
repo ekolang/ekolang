@@ -1,0 +1,314 @@
+// ============================================================================
+// 备忘录模式（Memento Pattern）—— eko 语言实现
+// ============================================================================
+//
+// 三个角色：
+//   Originator（订单草稿）—— 有状态，会被改
+//   Memento（快照）        —— 不可变，只存状态
+//   Caretaker（历史栈）    —— 存/取快照，自己不碰状态内容
+//
+// 经典形态：
+//   var m = originator.save()      caretaker.push(m)
+//   originator.restore(caretaker.pop())
+//
+// ----------------------------------------------------------------------------
+// 这个模式在 eko 上**能实现，但有一个必须先讲清的坑**，否则 undo 会静默失效：
+//
+//   快照必须是**深拷贝**。而 eko 的拷贝能力是分层的：
+//
+//   层 1  标量          → 直接赋值即可，本来就是值语义
+//   层 2  数组（元素是标量）→ `arr[0:len(arr)]` 就是**真拷贝**
+//   层 3  数组（元素是 map/数组）→ 上面那句**只拷外层槽位，内层仍共享引用**
+//   层 4  map           → 没有通用拷贝，必须逐字段手写
+//
+// 下面第 6、7 节把层 3 的坑**当场演示出来**：同一个程序，浅拷贝 undo 静默失败，
+// 逐元素重建 undo 正确。这比写十句"要注意深拷贝"有用。
+//
+// ----------------------------------------------------------------------------
+// 另一个语言边界（13 步文档 §11.2）：
+//   嵌套下标赋值不是合法语法，`d[0][0] = 9` 报语法错误。
+//   所以要改内层只能先接一个中间变量 —— 本文件所有内层修改都这么写。
+// ============================================================================
+
+
+// ============================================================================
+// Originator：订单草稿
+// ============================================================================
+
+func newOrder() {
+    return {
+        "id": "SO-1001",        // 标量
+        "qty": 1,               // 标量
+        "note": "",             // 标量
+        "tags": [],             // 层 2：标量数组
+        "items": []             // 层 3：map 数组（最难的那种）
+    }
+}
+
+func setQty(o, v) {
+    o["qty"] = v
+    return o
+}
+
+func addTag(o, v) {
+    o["tags"] = append(o["tags"], v)
+    return o
+}
+
+func addItem(o, sku, qty) {
+    o["items"] = append(o["items"], {"sku": sku, "qty": qty})
+    return o
+}
+
+
+// ============================================================================
+// Memento：快照。三个构造档位，逐级加深
+// ============================================================================
+
+// 档位 A：**只存引用**（错误示范）—— 键名和深拷贝版完全一样，
+// 但每个值都直接引用原件的数据。看着能跑，undo 之后其实什么都没恢复。
+func snapshotCheat(o) {
+    return {
+        "id": o["id"],
+        "qty": o["qty"],
+        "note": o["note"],
+        "tags": o["tags"],
+        "items": o["items"]
+    }
+}
+
+// 档位 B：标量 + 数组用了切片拷贝，但 items 用了切片（**内层仍共享**）
+// 这是最容易写出来的「半正确」版本。
+func snapshotShallow(o) {
+    return {
+        "id": o["id"],
+        "qty": o["qty"],
+        "note": o["note"],
+        "tags": o["tags"][0:len(o["tags"])],
+        "items": o["items"][0:len(o["items"])]      // <- 坑在这里
+    }
+}
+
+// 档位 C：真深拷贝 —— items 逐元素**重建新 map**
+func snapshotDeep(o) {
+    return {
+        "id": o["id"],
+        "qty": o["qty"],
+        "note": o["note"],
+        "tags": o["tags"][0:len(o["tags"])],
+        "items": copyItems(o["items"])
+    }
+}
+
+// 把 map 数组逐个搬进**全新的 map**
+// 只能手写：eko 没有 map 拷贝内建，嵌套下标赋值也写不出来。
+func copyItems(src) {
+    var out = []
+    var i = 0
+    while (i < len(src)) {
+        out = append(out, {
+            "sku": src[i]["sku"],
+            "qty": src[i]["qty"]
+        })
+        i = i + 1
+    }
+    return out
+}
+
+func restore(o, m) {
+    o["id"] = m["id"]
+    o["qty"] = m["qty"]
+    o["note"] = m["note"]
+    o["tags"] = m["tags"][0:len(m["tags"])]
+    o["items"] = copyItems(m["items"])
+    return o
+}
+
+
+// ============================================================================
+// Caretaker：历史栈。规矩是「只存只取，不看内容」
+// ============================================================================
+
+func newHistory() {
+    return {"stack": [], "pos": 0}
+}
+
+func push(h, m) {
+    // 丢掉 redo 分支
+    var kept = h["stack"][0:h["pos"]]
+    h["stack"] = append(kept, m)
+    h["pos"] = len(h["stack"])
+    return h
+}
+
+func canUndo(h) { return h["pos"] > 1 }
+func canRedo(h) { return h["pos"] < len(h["stack"]) }
+
+func undo(o, h) {
+    if (!canUndo(h)) { return o }
+    h["pos"] = h["pos"] - 1
+    return restore(o, h["stack"][h["pos"] - 1])
+}
+
+func redo(o, h) {
+    if (!canRedo(h)) { return o }
+    var m = h["stack"][h["pos"]]
+    h["pos"] = h["pos"] + 1
+    return restore(o, m)
+}
+
+
+// ============================================================================
+// 展示
+// ============================================================================
+
+func show(label, o) {
+    var lines = ""
+    var i = 0
+    while (i < len(o["items"])) {
+        lines = lines + o["items"][i]["sku"] + "x" + o["items"][i]["qty"] + " "
+        i = i + 1
+    }
+    print("  " + label + "  id=" + o["id"]
+          + " qty=" + o["qty"]
+          + " tags=" + o["tags"]
+          + " items=[" + lines + "]")
+}
+
+print("=== 1. 基本往返：存档 -> 改 -> 读档 ===")
+o1 := newOrder()
+addItem(addTag(setQty(o1, 3), "rush"), "widget", 2)
+addItem(o1, "gizmo", 5)
+show("存档时  ", o1)
+m1 := snapshotDeep(o1)          // 必须在改之前存
+addItem(setQty(o1, 99), "late", 7)
+show("改乱后  ", o1)
+restore(o1, m1)
+show("读档后  ", o1)
+print("  ^ 读档后与「存档时」逐字段一致，往返成立")
+
+print("=== 2. 快照与原件必须互不影响 ===")
+o2 := newOrder()
+addItem(addTag(setQty(o2, 1), "t1"), "a", 1)
+m2 := snapshotDeep(o2)
+show("快照时  o2", o2)
+addItem(addTag(setQty(o2, 50), "t2"), "b", 2)
+show("改后    o2", o2)
+restore(o2, m2)
+show("读档后  o2", o2)
+print("  ^ 回到只剩 a 的样子。说明后续修改没有污染已存的快照")
+
+print("=== 3. 档位 A：只存引用 —— 最阴险的一种错 ===")
+// snapshotCheat 用同样的键名，但每个值都直接引用原件的数据。
+o3 := newOrder()
+addItem(setQty(o3, 1), "a", 1)
+m3 := snapshotCheat(o3)
+show("存档时  o3", o3)
+
+// 3a. 只用 append 改 —— **看起来完全正常**，这是最危险的地方
+addItem(setQty(o3, 2), "b", 2)
+show("append后 o3", o3)
+restore(o3, m3)
+show("读档后  o3", o3)
+print("  ^ 读档居然是对的！原因是 append 不原地扩容，而是返回新数组再重新绑定，")
+print("    于是 o3[\"items\"] 换了个新数组，快照仍指着旧的。")
+print("    也就是说：**只要改动全是 append，错误的存档永远不会露馅**。")
+
+// 3b. 换成「就地改一个已有 item」—— 存档当场失效
+var i3 = m3["items"][0]
+i3["qty"] = 99
+addItem(o3, "c", 3)
+restore(o3, m3)
+show("读档后  o3", o3)
+print("  ^ b 不见了（append 挡住了），但 a 的数量被带成了 99 ——")
+print("    存档记录的其实是原件本身，原件一改，存档跟着改，undo 无从谈起")
+
+print("=== 4. 档位 B：标量/tags 拷对了，items 只拷了外层 ===")
+// 检验点不是「读档后长什么样」—— 两种档位的 restore 代码完全一样，
+// 从一份**已被改坏的**快照读，读出来当然一样。
+// 真正的区别是：**改快照会不会顺带改到原件**。
+o4 := newOrder()
+addItem(addTag(setQty(o4, 1), "t1"), "a", 1)
+m4 := snapshotShallow(o4)
+show("快照时  o4", o4)
+addItem(o4, "b", 2)
+// 故意去改快照内部那一个 item 的 qty
+var inner4 = m4["items"][0]
+inner4["qty"] = 777
+print("  已把 快照.items[0].qty 改成 777，现在看原件 o4 有没有跟着变：")
+show("此时    o4", o4)
+print("  ^ 如果这里已经是 a x777，说明 items 的内层 map 被共享了 —— 浅拷贝失败")
+
+print("=== 5. 档位 C：真深拷贝，同样的操作不影响原件 ===")
+o5 := newOrder()
+addItem(addTag(setQty(o5, 1), "t1"), "a", 1)
+m5 := snapshotDeep(o5)
+show("快照时  o5", o5)
+addItem(o5, "b", 2)
+var inner5 = m5["items"][0]
+inner5["qty"] = 777
+print("  同样把 快照.items[0].qty 改成 777，再看原件 o5：")
+show("此时    o5", o5)
+print("  ^ 这里仍是 a x1 —— 快照和原件彻底分开，深拷贝成立")
+print("  （顺带说明：故意改坏快照后，读档当然会读出 777，那是 restore 忠实，")
+print("    不是缺陷。Memento 要求快照不被**原件**改坏，不要求快照自己打不破）")
+
+print("=== 6. 用一份干净的快照验证读档正确 ===")
+o6 := newOrder()
+addItem(addTag(setQty(o6, 7), "keep"), "widget", 3)
+good := snapshotDeep(o6)
+addItem(addTag(setQty(o6, 0), "drop"), "junk", 9)
+show("改坏后  o6", o6)
+restore(o6, good)
+show("读档后  o6", o6)
+print("  ^ 只剩 widget，没有 junk —— 读档确实把状态还原了")
+
+print("=== 7. 完整的 undo / redo 流程 ===")
+doc := newOrder()
+addItem(setQty(doc, 1), "start", 1)
+hist := newHistory()
+push(hist, snapshotDeep(doc))
+addItem(setQty(doc, 2), "second", 2)
+push(hist, snapshotDeep(doc))
+addTag(setQty(doc, 3), "tagged")
+push(hist, snapshotDeep(doc))
+addItem(setQty(doc, 4), "fourth", 4)
+push(hist, snapshotDeep(doc))
+show("最终态", doc)
+print("  canUndo=" + canUndo(hist) + " canRedo=" + canRedo(hist))
+
+undo(doc, hist)
+show("undo 1", doc)
+undo(doc, hist)
+show("undo 2", doc)
+print("  canUndo=" + canUndo(hist) + " canRedo=" + canRedo(hist))
+redo(doc, hist)
+show("redo 1", doc)
+print("  canUndo=" + canUndo(hist) + " canRedo=" + canRedo(hist))
+
+print("=== 8. 撤销后再改 -> redo 分支应被丢弃 ===")
+undo(doc, hist)
+show("undo 后", doc)
+addItem(doc, "branch", 9)
+push(hist, snapshotDeep(doc))
+show("新分支", doc)
+print("  canRedo=" + canRedo(hist) + "  ^ 必须是 false，旧分支已被丢弃")
+print("  栈深=" + len(hist["stack"]) + " pos=" + hist["pos"])
+
+
+// ============================================================================
+// 诚实的代价
+// ============================================================================
+//
+// 1. **深拷贝必须手写**，且必须知道状态结构。eko 没有 map 拷贝内建，
+//    嵌套下标赋值又写不出来，所以 copyItems 只能逐元素重建。
+//    状态结构一变，拷贝函数就得跟着改 —— 编译器不会提醒你。
+//
+// 2. **快照是普通 map，任何人都能改**。Memento 该是不可变的，这里靠纪律。
+//    Go 靠类型系统（字段私有）；eko 一点保护都没有。
+//
+// 3. **Caretaker 只能存不能看**这条规矩同样靠自觉，
+//    因为 map 的一切字段都是公开可写的。
+//
+// 4. 数组用 `arr[0:len(arr)]` 拷贝是**真拷贝**（元素是标量时），
+//    这点是语言里唯一现成的拷贝原语，值得记住 —— 但它只对标量元素成立。

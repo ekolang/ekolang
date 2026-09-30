@@ -1,0 +1,17 @@
+# ekolang 源码约定: UTF-8 / LF。
+#
+# 背景同 Litematic-Viewer/.gitattributes —— 并发 session 用 PowerShell 重定向
+# (Set-Content / Out-File / `>`) 写文件会落到 UTF-16LE,git 判定为二进制,
+# diff 和行级回滚全部失效。PS 5.1 的默认输出编码就是这个。
+#
+# 写文件请用 Edit 工具或 `git apply`;确需 PS 写文件时显式 -Encoding utf8,
+# 并注意 PS 5.1 的 utf8 会带 BOM,写完删掉 BOM 或改用 [IO.File]::WriteAllText。
+
+*.eko       text eol=lf encoding=utf-8
+*.expected  text eol=lf encoding=utf-8
+*.cpp       text eol=lf encoding=utf-8
+*.hpp       text eol=lf encoding=utf-8
+*.h         text eol=lf encoding=utf-8
+*.py        text eol=lf encoding=utf-8
+*.ps1       text eol=crlf encoding=utf-8
+*.md        text eol=lf encoding=utf-8

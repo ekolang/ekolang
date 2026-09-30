@@ -1,0 +1,281 @@
+// ============================================================================
+// test_composite.eko —— 组合模式（Composite）
+// ----------------------------------------------------------------------------
+// 组合模式解决的问题：**让客户端对「叶子」和「整棵树」用同一段代码**。
+// 叶子和枝在数据结构上完全不同（一个有 size 值，一个有一组 children），
+// 但对客户端必须是同一种东西。
+//
+// 标准 GoF 靠虚函数实现统一：Leaf::operation() 和 Composite::operation()
+// 同签名，客户端写 `node->operation()` 根本不需要知道拿到的是哪个。
+//
+// eko 没有方法、没有 interface、没有多态。落地办法是三件事凑出来的：
+//
+//   1. **节点 = map**（叶子和枝同一个类型，这是「统一」的物质基础）
+//   2. **统一访问器 = 自由函数**，节点当参数传（替「方法」）
+//   3. **叶/枝判别 = has(n, "children")**（替「虚函数表」）
+//      —— 结构判据，看节点上**实际有什么**；
+//         不用 n["kind"] 之类自报标签（理由见第 6 节，那是个会骗人的坑）
+//
+// 代价（GoF 的核心收益在 eko 里拿不到的部分，见第 7 节）：
+//   - 没有多态，判别只能写在**聚合器内部**，而不是由语言保证
+//   - 一旦漏写一次判别，就是静默的错答案，不是编译错误
+// ============================================================================
+
+// ---- 节点构造：两种节点，同一个类型（map）------------------------------
+func leaf(name, size) {
+  return {"name": name, "size": size}
+}
+
+func branch(name, kids) {
+  return {"name": name, "children": kids}
+}
+
+// ---- 统一访问器：客户端能看到的**全部**接口 ----------------------------
+// 这几个函数就是本模式在 eko 里的全部「接口」。客户端不许写任何
+// `if (has(...))`，只调它们 —— 判别全部封在里面。
+
+// 聚合尺寸：叶子给自身，枝给子树之和
+func totalSize(n) {
+  if (has(n, "children")) {
+    s := 0
+    kids := n["children"]
+    for i := 0; i < len(kids); i = i + 1 {
+      s = s + totalSize(kids[i])
+    }
+    return s
+  }
+  return n["size"]
+}
+
+// 聚合节点数：叶子算 1，枝算 1 + 子树（枝本身也算一个节点）
+func nodeCount(n) {
+  if (has(n, "children")) {
+    c := 1
+    kids := n["children"]
+    for i := 0; i < len(kids); i = i + 1 {
+      c = c + nodeCount(kids[i])
+    }
+    return c
+  }
+  return 1
+}
+
+// 聚合树高：叶子 1，枝 1 + 最高子树
+func height(n) {
+  if (has(n, "children")) {
+    h := 0
+    kids := n["children"]
+    for i := 0; i < len(kids); i = i + 1 {
+      c := height(kids[i])
+      if (c > h) { h = c }
+    }
+    return 1 + h
+  }
+  return 1
+}
+
+// 渲染：同一个函数，叶子输出 `name(size)`，枝输出 `name[n 个子节点]`
+func render(n, indent) {
+  pad := ""
+  for i := 0; i < indent; i = i + 1 { pad = pad + "  " }
+  if (has(n, "children")) {
+    kids := n["children"]
+    print(pad, n["name"], "[", len(kids), "个子节点]")
+    for i := 0; i < len(kids); i = i + 1 {
+      render(kids[i], indent + 1)
+    }
+    return
+  }
+  print(pad, n["name"], "(", n["size"], ")")
+}
+
+// ============================================================================
+// 1. 最小实例：客户端代码里**一次类型判断都没有**
+// ============================================================================
+func minimal() {
+  print("=== 1. 统一访问器 ===")
+  // 一棵两层树
+  tree := branch("root", [
+    branch("left",  [leaf("l1", 10), leaf("l2", 20)]),
+    branch("right", [leaf("r1", 5)])
+  ])
+
+  // 下面是「客户端」。它拿到 tree、拿到 leaf，**处理方式完全一样**：
+  print("  tree  totalSize =", totalSize(tree))
+  print("  tree  nodeCount =", nodeCount(tree))
+  print("  tree  height    =", height(tree))
+  print("  l2    totalSize =", totalSize(tree["children"][0]["children"][1]))
+  print("  l2    height    =", height(tree["children"][0]["children"][1]))
+  print("  --- render(整棵树) ---")
+  render(tree, 1)
+  print("  --- render(单个叶子，客户端不需要改一行) ---")
+  render(leaf("lonely", 42), 1)
+}
+
+// ============================================================================
+// 2. 组合模式真正的价值：**加一种新聚合器，不用碰任何客户端**
+// ============================================================================
+func newAggregators() {
+  print("=== 2. 新增聚合器不动客户端 ===")
+  tree := branch("root", [
+    branch("left",  [leaf("l1", 10), leaf("l2", 20)]),
+    branch("right", [leaf("r1", 5)])
+  ])
+  // 上面已经用了 4 个聚合器（totalSize / nodeCount / height / render）。
+  // 如果节点是「类 + 虚函数」，加第 5 个要改基类和所有子类；
+  // 在 eko 里只要再加一个自由函数，**一行客户端代码都不用动**。
+  print("  maxLeaf(整棵树) =", maxLeaf(tree))
+  print("  leafOnlyCount   =", leafOnlyCount(tree))
+}
+
+// 第 5 个聚合器：树里最大的叶子
+func maxLeaf(n) {
+  if (has(n, "children")) {
+    m := 0
+    kids := n["children"]
+    for i := 0; i < len(kids); i = i + 1 {
+      c := maxLeaf(kids[i])
+      if (c > m) { m = c }
+    }
+    return m
+  }
+  return n["size"]
+}
+
+// 第 6 个聚合器：只数叶子，不数枝
+func leafOnlyCount(n) {
+  if (has(n, "children")) {
+    c := 0
+    kids := n["children"]
+    for i := 0; i < len(kids); i = i + 1 {
+      c = c + leafOnlyCount(kids[i])
+    }
+    return c
+  }
+  return 1
+}
+
+// ============================================================================
+// 3. 判别用的是「结构」而不是「标签」—— has() 骗不了人，kind 能骗人
+// ----------------------------------------------------------------------------
+// 直觉写法是给节点加个自报标签 `kind: "leaf" | "branch"`，然后判 kind。
+// 在 eko 里这是错的，因为 **没有类型检查**：标签是数据，谁都能写错，
+// 而且写错了不报编译错误，只是让聚合器走进错误的分支，给出错误的答案。
+// ============================================================================
+func structuralDiscrimination() {
+  print("=== 3. has() 是结构判据，kind 是自报标签 ===")
+
+  // 一个自称是「枝」、但身上根本没有 children 的节点。
+  liar := {"name": "liar", "kind": "branch", "size": 7}
+
+  print("  liar 的 kind      =", liar["kind"], "（自称 branch）")
+  print("  has(liar,children)=", has(liar, "children"), "（结构上它是叶子）")
+  print("  按 kind 判 → 会去读 liar[\"children\"]，得到 nil，聚合崩在别处")
+  print("  按 has  判 → 当叶子，totalSize =", totalSize(liar), "（正确降级）")
+  print("  同样地，一个 children 为空的真枝也不会被误判成叶子：")
+  empty := branch("empty", [])
+  print("    has(empty,children)=", has(empty, "children"),
+        "  totalSize =", totalSize(empty),
+        "  nodeCount =", nodeCount(empty),
+        "  height =", height(empty))
+}
+
+// ============================================================================
+// 4. eko 特有陷阱：map 是**引用语义**，所以「一棵树」不是拷贝
+// ----------------------------------------------------------------------------
+// 这是本模式在 eko 里最危险的地方。标准 GoF 里节点是 new 出来的对象，
+// 「放进另一棵树」就是「放进去」；eko 里 map 是引用，
+// **把一个已有节点 append 进新树，新树和原树共享同一个节点**。
+// 改一边，另一边跟着变 —— 这不是 bug，是 eko 的 map 语义，
+// 但它足以让「树」这个抽象在你没意识到的时候塌掉。
+// ============================================================================
+func aliasingTrap() {
+  print("=== 4. 引用语义：树与树共享节点 ===")
+
+  shared := leaf("shared", 3)
+  treeA := branch("A", [shared])
+  treeB := branch("B", [shared])
+
+  print("  初始   A =", totalSize(treeA), " B =", totalSize(treeB))
+  print("  改 shared 一次：")
+  shared["size"] = 100
+  print("  A =", totalSize(treeA), " B =", totalSize(treeB),
+        "  shared =", totalSize(shared))
+  print("  ^ 三者一起变。treeA 里那个「节点」和 treeB 里的是同一个对象。")
+
+  print("  同样的别名问题也发生在 map 字段上（不是只有 slice）：")
+  kid := leaf("kid", 1)
+  box1 := {"children": [kid]}
+  box2 := {"children": [kid]}
+  kid["size"] = 50
+  print("  box1 =", totalSize(box1), " box2 =", totalSize(box2))
+
+  print("  唯一可靠的解法是**手写深拷贝**，见下一节。")
+}
+
+// ---- 手写深拷贝：eko 没有 copy()/clone()，得自己递归 ----
+func deepCopy(n) {
+  if (has(n, "children")) {
+    kids := n["children"]
+    out := {"name": n["name"], "children": []}
+    for i := 0; i < len(kids); i = i + 1 {
+      out["children"] = append(out["children"], deepCopy(kids[i]))
+    }
+    return out
+  }
+  return {"name": n["name"], "size": n["size"]}
+}
+
+func deepCopyFixesIt() {
+  print("=== 5. 手写深拷贝后互不影响 ===")
+  shared := leaf("shared", 3)
+  treeA := branch("A", [shared])
+  treeB := branch("B", [deepCopy(shared)])
+
+  shared["size"] = 100
+  print("  shared =", totalSize(shared))
+  print("  A（用原对象）=", totalSize(treeA))
+  print("  B（用深拷贝） =", totalSize(treeB))
+  print("  ^ A 跟着变、B 不变。拷贝必须是递归的 ——")
+  print("    只拷一层（{\"name\":…,\"size\":…}）对有 children 的节点是无效的。")
+
+  print("  深拷贝本身也是聚合器的一种，和其他聚合器一样要判叶/枝：")
+  orig := branch("root", [branch("a", [leaf("x", 1), leaf("y", 2)]), leaf("z", 3)])
+  cp := deepCopy(orig)
+  print("    拷贝后 totalSize 相同 =", totalSize(orig) == totalSize(cp))
+  orig["children"][0]["children"][0]["size"] = 111
+  print("    改原树最深处：原 =", totalSize(orig), " 拷贝 =", totalSize(cp))
+}
+
+// ============================================================================
+// 6. 代价清单：这个模式在 eko 里拿到了什么、没拿到什么
+// ----------------------------------------------------------------------------
+// 拿到：
+//   ✔ 客户端对叶/枝零分支（这是组合模式 90% 的价值）
+//   ✔ 加聚合器不动客户端
+//   ✔ 递归聚合自然可写
+//
+// 没拿到（GoF 里靠语言保证的部分，这里靠约定）：
+//   ✘ 无 interface / 无多态 → 判别是**运行时**的 has()，不是编译期检查
+//   ✘ 聚合器漏写一次判别 = 静默错答案，编译器不会拦
+//   ✘ 无方法 → 访问器是自由函数，节点靠参数传；「属于某个节点的操作」
+//              和「作用于任意节点的操作」在语法上分不开
+//   ✘ 引用语义 → 树的「所有权」完全靠自觉，见第 4 节
+// ============================================================================
+func costOfNoMethods() {
+  print("=== 6. 无方法：聚合器只能写成自由函数 ===")
+  // 注意 render / totalSize 的签名：第一个参数就是节点。
+  // 在 Go 里这该是 `node.Size()`；在 eko 里它只能是 `totalSize(node)`，
+  // 代价是**任何东西都能当节点传进来**，编译器不管。
+  print("  totalSize(7) 会怎样？没类型系统，编译器不拦，运行期才炸。")
+  print("  这就是组合模式在 eko 里的真实成本：")
+  print("    结构上是清晰的，安全性上没有任何保证。")
+}
+
+minimal()
+newAggregators()
+structuralDiscrimination()
+aliasingTrap()
+deepCopyFixesIt()
+costOfNoMethods()
+print("全部通过")

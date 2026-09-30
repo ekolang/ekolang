@@ -10,8 +10,13 @@
 #   python test/native_diff.py --timeout-vm 60     自定义 VM 超时秒数
 #
 # 报告写入 test/native_diff_report.txt
+#
+# 产物位置：native 后端的 .gen.cpp / .native.exe / .native.err.txt 现在落在
+# <系统临时目录>/eko-native-<pid>/，由 ekoc 自己用完即弃（编译失败时为定位
+# 报错故意保留）。所以这个脚本基本不需要再为每个用例清理东西 —— 下面带
+# 「旧路径」字样的函数只为收拾历史遗留而保留。
 
-import os, subprocess, sys, glob, argparse, fnmatch, time
+import os, subprocess, sys, glob, argparse, fnmatch, time, tempfile, shutil
 
 # Windows 控制台默认 GBK，直接打印 ✗/⚠/✓ 等符号会抛 UnicodeEncodeError。
 # 尽量把 stdout/stderr 切到 UTF-8；失败则回退，避免汇总阶段崩溃。
@@ -23,7 +28,11 @@ except Exception:
     pass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EKO = os.path.abspath(os.path.join(ROOT, "interpreter", "ekoc.exe"))
+# 编译器路径。EKO_BIN 可以覆盖 —— 用来在**主 exe 正被别人的差分占用**时
+# 换一个二进制跑（Windows 上正在运行的 exe 是锁住的，链接不到它）。
+# 这也正是产物隔离要解决的场景：多个差分可以并存而互不干扰。
+EKO = os.path.abspath(os.environ.get("EKO_BIN")
+                      or os.path.join(ROOT, "interpreter", "ekoc.exe"))
 TEST_DIR = os.path.join(ROOT, "test")
 
 
@@ -132,6 +141,40 @@ def run_native(eko_path: str, timeout_s: int) -> tuple:
 
 
 # ── 清理生成物 ────────────────────────────────────────────────────────────
+def purge_temp_dirs(min_age_s: float = 3600.0) -> int:
+    """清掉崩溃 / 被杀 / --keep-cpp 留下的 <temp>/eko-native-<pid>/ 目录。
+
+    这些目录本身**无害**：名字带 pid，下一次运行永远不会指向它，也不再污染
+    仓库（这正是产物隔离的目的）。但会一直堆在盘上 —— 一轮 92 个用例就是
+    92 个目录。
+
+    只删 pid 形式且**至少 min_age_s 秒前**建的：正在跑的那一批目录 mtime 是
+    新的，被 --keep-cpp 留下的也是刚建的。宁可下次再扫一遍，也不能误删
+    别人正在用的目录。
+    """
+    root = tempfile.gettempdir()
+    now = time.time()
+    n = 0
+    try:
+        names = os.listdir(root)
+    except OSError:
+        return 0
+    for name in names:
+        if not name.startswith("eko-native-"):
+            continue
+        if not name[len("eko-native-"):].isdigit():
+            continue
+        d = os.path.join(root, name)
+        try:
+            if now - os.path.getmtime(d) < min_age_s:
+                continue
+            shutil.rmtree(d, ignore_errors=True)
+            n += 1
+        except OSError:
+            pass
+    return n
+
+
 def _force_remove(f: str) -> bool:
     """删一个生成物，Windows 上文件被仍存活的进程占用时会 PermissionError。
 
@@ -175,15 +218,21 @@ def _force_remove(f: str) -> bool:
 
 
 def purge_stale_artifacts():
-    """开跑前扫掉上一次遗留的 .native.exe / .gen.cpp。
+    """开跑前扫掉上一次遗留的产物。
 
-    差分测试自身会中断（超时、Ctrl-C、我自己 kill 掉卡死的 ekoc），残留的
-    exe 既占着文件又会在下一轮让 g++ 链接失败。不先清掉的话，测出来的通过
-    率完全不可信。
+    产物隔离之后，这一步从「必须做」降级成「顺手做」：
+      · 临时目录里的（<temp>/eko-native-<pid>/）：ekoc 自己会清理，只有崩溃
+        或被杀才留得下。留着也不会让这轮失败，纯粹是别让盘上堆太多。
+      · 源树里的（test/*.gen.cpp 等）：**旧版本**的遗留，产物隔离之后不会再
+        新产生。留着同样不影响这轮（名字不会再被指向），但会污染 git status，
+        所以继续清。
 
     注意 taskkill 的 /IM 必须是**精确映像名**，`*.native.exe` 这种通配符
     它不认（会静默什么都不杀）。所以下面按 glob 出来的每个文件逐个精确杀。
     """
+    ntemp = purge_temp_dirs()
+    if ntemp:
+        print(f"[purge] 清理临时产物目录 {ntemp} 个", file=sys.stderr)
     killed = 0
     for f in glob.glob(os.path.join(ROOT, "**", "*.native.exe"), recursive=True):
         if sys.platform == "win32":
@@ -201,31 +250,47 @@ def purge_stale_artifacts():
             except OSError:
                 pass
     if killed:
-        print(f"[purge] 清理遗留生成物 {killed} 个", file=sys.stderr)
+        print(f"[purge] 清理源树遗留生成物 {killed} 个（旧版本遗留）", file=sys.stderr)
 
 
 def generated_files(eko_path: str):
-    """给定 .eko 路径，返回应清理的 .gen.cpp / .native.exe 路径列表。"""
+    """**旧路径**：产物曾经落在源文件旁边。现在只在清历史遗留时还会命中。"""
     base = os.path.splitext(eko_path)[0]
     return [base + ".gen.cpp", base + ".native.exe"]
 
 
 def cleanup(eko_path: str):
+    """每个用例跑完后的清理。
+
+    产物隔离之后这里**基本是空操作**：三个产物全都进了 <temp>/eko-native-<pid>/，
+    ekoc 自己用完即弃；编译失败时为定位报错故意保留，但路径唯一，下一轮永远
+    不会指向它。
+
+    以前这里是整个差分测试最脆弱的一环：残留 exe 被没退干净的被测程序占着，
+    得靠 taskkill + 6 次指数退避重试去删，删不掉就打警告 —— 而删不掉的下场
+    是下一轮 g++ 链接失败（ld: cannot open output file），测出一堆假失败。
+    详见 _force_remove 的注释。
+
+    现在只顺手清一下旧版本留下的文件，纯属历史包袱清扫，不做任何重试。
+    """
     for f in generated_files(eko_path):
-        _force_remove(f)
+        try:
+            os.remove(f)
+        except OSError:
+            pass
 
 
 def cleanup_all(test_dir: str):
-    """清理 test/ 下所有遗留生成物。"""
+    """--clean：清源树遗留（当前版本不会再产生）+ 临时产物目录。"""
     removed = 0
-    # *.native.err.* 带上 pid 后缀（main.cpp 里为了避免重定向撞锁加的），
-    # 所以这里也要用 glob 而不是精确文件名。泄漏的这些文件本身无害
-    # （名字带 pid，不会被下次指向），但会堆在盘上。
+    # *.native.err.* 带 pid 后缀，是产物隔离之前的老形态；上面的
+    # <temp>/eko-native-*> 才是当前形态。两者都收，因为老文件可能还躺在盘上。
     for pattern in ["*.gen.cpp", "*.native.exe", "*.native.err.*.txt"]:
         for f in glob.glob(os.path.join(test_dir, pattern)):
             if _force_remove(f):
                 removed += 1
-    print(f"已清理 {removed} 个生成文件。")
+    removed += purge_temp_dirs(min_age_s=0.0)
+    print(f"已清理 {removed} 个生成文件/目录。")
 
 
 # ── 找出首个差异行 ────────────────────────────────────────────────────────
@@ -246,9 +311,10 @@ def main():
         description="T2: VM vs Native 差异回归测试 (eko 语言)"
     )
     parser.add_argument("--keep-cpp", action="store_true",
-                        help="保留 .gen.cpp / .native.exe")
+                        help="保留 .gen.cpp / .native.exe（在 <temp>/eko-native-<pid>/，"
+                             "路径由 ekoc 打印，不随本脚本清理）")
     parser.add_argument("--clean", action="store_true",
-                        help="清理 test/ 下所有 .gen.cpp / .native.exe 后退出")
+                        help="清理源树里的旧版遗留生成物 + <temp>/eko-native-*/ 后退出")
     parser.add_argument("--filter", type=str, default=None,
                         help="文件名 glob 过滤，如 'test_feature_*'")
     parser.add_argument("--probe", action="store_true",
@@ -311,8 +377,9 @@ def main():
 
     t_start = time.time()
 
-    # 开跑前先清掉上一轮遗留的 exe / 僵尸进程，否则 g++ 会因为写不进去而
-    # 报 ld: cannot open output file，测出一堆假失败。
+    # 开跑前扫一遍遗留产物。产物隔离之后这不再是「不做就会测出一堆假失败」
+    # 的硬性步骤（名字都带 pid，撞不上了），只是别让盘上和 git status 上
+    # 堆着旧版本留下的垃圾。
     if not args.keep_cpp:
         purge_stale_artifacts()
 

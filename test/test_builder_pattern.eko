@@ -54,7 +54,7 @@ func host(b, v) {
     return b
 }
 
-func port(b, v) {
+func setPort(b, v) {
     b["port"] = v
     return b
 }
@@ -115,7 +115,7 @@ func build(b) {
         return {"ok": false, "error": "host must not be empty"}
     }
 
-    // ---- 产出：一个字��都从 builder 里抄出来的新 map ----
+    // ---- 产出：一个字段都从 builder 里抄出来的新 map ----
     return {
         "ok": true,
         "host": b["host"],
@@ -135,13 +135,15 @@ func build(b) {
 
 // describe() 演示成品怎么被消费：只读，不改
 func describe(s) {
-    var scheme = "http"
+    var scheme = "http://"
     if (s["tls"]) {
-        scheme = "https"
+        scheme = "https://"
     }
-    print("  ", scheme, "://", s["host"], ":", s["port"],
-          " timeout=", s["timeout"], "s retries=", s["retries"],
-          " region=", s["region"], " tags=", s["tags"])
+    print("   " + scheme + s["host"] + ":" + s["port"]
+          + "  timeout=" + s["timeout"] + "s"
+          + "  retries=" + s["retries"]
+          + "  region=" + s["region"]
+          + "  tags=" + s["tags"])
 }
 
 func show(label, s) {
@@ -158,42 +160,110 @@ print("=== 1. 全部用默认值：一个字段都不用写 ===")
 show("[defaults]", build(newServer()))
 
 print("=== 2. 链式：单表达式搭出完整配置 ===")
-// 嵌套调用即链式，每一环的返回值喂给下一环
+// 真正的链：每一环的返回值喂给下一环，newServer() 只在链尾出现一次。
+// 注意每层都只有一个实参，所以层与层之间**不需要逗号**（写成逗号反而是语法错误）。
+// 这个嵌套深度本身就是可读性的代价 —— 见文件末尾「丢了什么」第 5 条。
 show("[full]", build(
-    host(newServer(), "db.internal")
-    port(port(newServer(), 5432), 5432)          // 故意建两个，第二个覆盖第一个
-    timeout(tls(retries(region(newServer(), "cn-east"), 3), true), 5)
-    tag(tag(newServer(), "primary"), "db")
+    host(
+        setPort(
+            timeout(
+                tls(
+                    retries(
+                        region(
+                            tag(
+                                tag(newServer(), "primary"),
+                                "db"),
+                            "cn-east"),
+                        3),
+                    true),
+                5),
+            5432),
+        "db.internal")
 ))
 
 print("=== 3. 只覆盖少数几个，其余吃默认值 ===")
 // 典型场景：同一个模板，只换两三个参数
-show("[override-1]", build(port(newServer(), 9090)))
+show("[override-1]", build(setPort(newServer(), 9090)))
 show("[override-2]", build(tls(timeout(newServer(), 120), true)))
 
 print("=== 4. 校验：非法配置被拒绝，不产出成品 ===")
-show("[bad-port-low]",  build(port(newServer(), 0)))
-show("[bad-port-high]", build(port(newServer(), 99999)))
+show("[bad-port-low]",  build(setPort(newServer(), 0)))
+show("[bad-port-high]", build(setPort(newServer(), 99999)))
 show("[bad-timeout]",   build(timeout(newServer(), -1)))
-show("[bad-host"],      build(host(newServer(), "")))
-show("[boundary-1"],    build(port(newServer(), 1)))
-show("[boundary-65535"], build(port(newServer(), 65535)))
+show("[bad-host]",      build(host(newServer(), "")))
+show("[boundary-1]",    build(setPort(newServer(), 1)))
+show("[boundary-65535]", build(setPort(newServer(), 65535)))
 
 print("=== 5. 成品与 builder 无关：改 builder 不影响已产出的成品 ===")
 // 这一条验证「分离构造与表示」不是嘴上说说
 b := newServer()
-b = port(b, 3000)
+b = setPort(b, 3000)
 first := build(b)
-b = port(b, 9000)          // 继续改同一个 builder
+b = setPort(b, 9000)          // 继续改同一个 builder
 second := build(b)
 show("[before-rebuild]", first)
 show("[after-rebuild]",  second)
 
-print("=== 6. 复用模板：同一个 builder 反复 build ===")
-base := tag(newServer(), "shared")
-show("[reuse-1]", build(port(base, 1111)))
-show("[reuse-2]", build(port(base, 2222)))
-show("[reuse-3]", build(base))
+print("=== 6. builder 是可变状态；成品是独立副本 ===")
+// 这一条把「builder 可变 / 成品不可变」这对关系说清楚：
+//
+//   · builder 可变：setter 原地改 map，所以后写的 setPort 会覆盖先写的
+//   · 成品独立：build() 逐字段搬进**新 map**，之后改 builder 动不到已产出的成品
+b6 := tag(newServer(), "shared")
+p1 := build(setPort(b6, 1111))
+p2 := build(setPort(b6, 2222))    // 同一个 b6，被就地改成 2222
+show("[from-same-builder-1]", p1) // 仍是 1111 —— p1 是独立副本
+show("[from-same-builder-2]", p2)
+
+// 反复 build 同一个 builder，结果稳定（build 是纯读，不消耗 builder）
+show("[rebuild-same]", build(b6))
+show("[rebuild-same]", build(b6))
+
+// 直接改成品，确认动不到 builder —— 这是「成品不可变」的实证
+p2["host"] = "MUTATED"
+p2["tags"] = ["hacked"]
+print("=== 7. 改成品之后，builder 和另一个成品都不受影响 ===")
+show("[builder-untouched]", build(b6))
+show("[other-product]", p1)
+
+print("=== 8. 已知局限：build 是浅拷贝，数组字段会串 ===")
+// 这一节不是演示优点，是暴露一个**必须知道**的坑。
+//
+// build() 逐字段把 builder 的值搬进新 map。标量字段搬的是值，安全；
+// 数组/map 这类容器字段搬的是**引用**，所以 build 之后再改那个数组，
+// 已经产出的成品**会跟着变**。
+b8 := tag(newServer(), "base")
+prod := build(b8)
+print("   build 之后，通过别名改 builder 的数组：")
+
+// 合法写法：先用一个普通变量接住数组，再改它
+var alias = b8["tags"]
+alias[0] = "MUTATED"
+print("     builder.tags =", b8["tags"])
+print("     prod.tags    =", prod["tags"], "   <<< 跟着变了，确实是浅拷贝")
+
+// 标量字段没有这个问题
+b8 = setPort(b8, 7000)
+print("     改 builder 的标量字段后，prod.port =", prod["port"], "  <<< 没变")
+
+print("=== 9. 为什么这个坑不容易踩到：两个语言特性挡住了大部分误用 ===")
+// 特性 A：append 不原地扩容，而是返回新数组
+b9 := tag(newServer(), "a")
+p9 := build(b9)
+var al9 = b9["tags"]
+al9 = append(al9, "x")
+print("   append 返回新数组 -> builder.tags =", b9["tags"], " 没被撑大")
+print("   （要踩到坑必须像上面那样显式 alias[0]=... 主动改元素）")
+
+// 特性 B：嵌套下标赋值根本不是合法语法
+//   b9 的 tags 字段做 [0] = "x" 这种链式赋值 -> 语法错误 unexpected token ']'
+//   所以「顺手写个链式赋值改深层字段」这条路被堵死了
+print("   嵌套下标赋值（b9 的 tags 字段再做 [0] = x）-> 语法错误，见上方注释")
+
+// 特性 C：没有数组深拷贝的手段。append([], a) 不是拷贝，是把 a 当一个元素包进去：
+print("   append([], [1,2]) =", append([], [1, 2]), "  <- 不是拷贝，是包一层")
+print("=>  结论：唯一的可靠纪律是 **build 之后不要再动 builder 的数组字段**。")
+print("    标量字段随便改，容器字段改之前先想清楚。")
 
 
 // ============================================================================

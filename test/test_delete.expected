@@ -1,0 +1,55 @@
+初始 len: 3
+delete(m, a) = true
+删除后 len: 2
+has a: false
+has b: true
+剩余内容: {b: 2, c: 3}
+读已删的 key: nil
+
+--- 不存在的 key ---
+delete(m, zzz) = false
+len 未变: 2
+
+--- 重复删除 ---
+第一次: true
+第二次: false
+len: 0
+
+--- 删除后重写 ---
+重写后值: 42
+len: 1
+has: true
+
+--- 变量 key ---
+delete(v, key) = true
+len: 2
+内容: {a: 1, c: 3}
+表达式 key: true -> len 1
+函数内 delete: true -> len 1
+
+--- 反复写删 100 轮 ---
+最终 len: 0
+has: false
+交替后 len: 0
+交替后内容: {}
+
+--- 嵌套 ---
+内层删前: 2
+delete = true
+内层删后: 1 {x: 1}
+外层 len: 2 外层内容: {left: {x: 1}, right: {z: 3}}
+另一支未受影响: {z: 3}
+
+--- 非 map ---
+delete(slice, 0) = false
+slice 未变: 3 [1, 2, 3]
+delete(string) = false
+delete(nil) = false
+
+--- 返回值用法 ---
+删除成功
+key 不存在，删除失败
+删掉了 2 个（期望 2）
+剩余: {k3: 3}
+
+delete 测试完毕

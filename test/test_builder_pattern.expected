@@ -1,0 +1,55 @@
+=== 1. 全部用默认值：一个字段都不用写 ===
+[defaults]
+   http://localhost:8080  timeout=30s  retries=0  region=cn-north  tags=[]
+=== 2. 链式：单表达式搭出完整配置 ===
+[full]
+   https://db.internal:5432  timeout=5s  retries=3  region=cn-east  tags=[primary, db]
+=== 3. 只覆盖少数几个，其余吃默认值 ===
+[override-1]
+   http://localhost:9090  timeout=30s  retries=0  region=cn-north  tags=[]
+[override-2]
+   https://localhost:8080  timeout=120s  retries=0  region=cn-north  tags=[]
+=== 4. 校验：非法配置被拒绝，不产出成品 ===
+[bad-port-low]
+   BUILD FAILED: port must be >= 1
+[bad-port-high]
+   BUILD FAILED: port out of range
+[bad-timeout]
+   BUILD FAILED: timeout must be >= 0
+[bad-host]
+   BUILD FAILED: host must not be empty
+[boundary-1]
+   http://localhost:1  timeout=30s  retries=0  region=cn-north  tags=[]
+[boundary-65535]
+   http://localhost:65535  timeout=30s  retries=0  region=cn-north  tags=[]
+=== 5. 成品与 builder 无关：改 builder 不影响已产出的成品 ===
+[before-rebuild]
+   http://localhost:3000  timeout=30s  retries=0  region=cn-north  tags=[]
+[after-rebuild]
+   http://localhost:9000  timeout=30s  retries=0  region=cn-north  tags=[]
+=== 6. builder 是可变状态；成品是独立副本 ===
+[from-same-builder-1]
+   http://localhost:1111  timeout=30s  retries=0  region=cn-north  tags=[shared]
+[from-same-builder-2]
+   http://localhost:2222  timeout=30s  retries=0  region=cn-north  tags=[shared]
+[rebuild-same]
+   http://localhost:2222  timeout=30s  retries=0  region=cn-north  tags=[shared]
+[rebuild-same]
+   http://localhost:2222  timeout=30s  retries=0  region=cn-north  tags=[shared]
+=== 7. 改成品之后，builder 和另一个成品都不受影响 ===
+[builder-untouched]
+   http://localhost:2222  timeout=30s  retries=0  region=cn-north  tags=[shared]
+[other-product]
+   http://localhost:1111  timeout=30s  retries=0  region=cn-north  tags=[shared]
+=== 8. 已知局限：build 是浅拷贝，数组字段会串 ===
+   build 之后，通过别名改 builder 的数组：
+     builder.tags = [MUTATED]
+     prod.tags    = [MUTATED]    <<< 跟着变了，确实是浅拷贝
+     改 builder 的标量字段后，prod.port = 8080   <<< 没变
+=== 9. 为什么这个坑不容易踩到：两个语言特性挡住了大部分误用 ===
+   append 返回新数组 -> builder.tags = [a]  没被撑大
+   （要踩到坑必须像上面那样显式 alias[0]=... 主动改元素）
+   嵌套下标赋值（b9 的 tags 字段再做 [0] = x）-> 语法错误，见上方注释
+   append([], [1,2]) = [[1, 2]]   <- 不是拷贝，是包一层
+=>  结论：唯一的可靠纪律是 **build 之后不要再动 builder 的数组字段**。
+    标量字段随便改，容器字段改之前先想清楚。

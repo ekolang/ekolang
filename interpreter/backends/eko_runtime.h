@@ -17,6 +17,7 @@
 #include <mutex>
 #include <thread>
 #include <atomic>
+#include <stdexcept>
 
 // 容器类型（数组 / 字典）；native 侧以堆对象持有，对齐 VM 的 LIST/DICTIONARY。
 struct EkoVec;
@@ -306,6 +307,26 @@ struct EkoVec { std::vector<EkoValue> items; };
 // 桶数固定 16：VM 的 MapObject::set() 在 entry_count 超过阈值时才扩容，
 // 而 set() 里根本没有扩容逻辑（只有 create() 接受 bucket_cap），
 // 实际运行的 map 桶数恒为 16。原生侧跟着用 16，桶号才对得上。
+// `__` 开头的键是**语言内建的**，不是程序数据：不参与 print、range、len。
+//
+// 只有一个用途：class 实例靠 `__type` 记着自己的类名，好让 `x.M()` 能在
+// 运行期分派（语言里没有指针也没有 vtable，实例就是个普通 map，唯一能当
+// 类型线索的就是这一个键）。把它藏起来，实例在用户眼里就等于「他自己写的
+// 那些字段的那个 map」。
+//
+// 与 VM 侧 core/Object.hpp 的 isHiddenKey 是同一套约定（__ 前缀）—— 两边必须一致，
+// 否则同一个实例在两个后端打印出不同内容、len 出不同数字。
+//
+// 函数名带 eko_ 前缀是为了不和 Object.hpp 那个重名：生成的 C++ 只包含本头
+// （刻意不依赖任何 VM 头文件），而 main.cpp 会同时 include 两者，同一 TU 里
+// 两份 inline 同名定义就是重定义错误。同样的道理让 MapObject / EkoMap 各有
+// 一份实现 —— 两条后端的数据模型本来就独立，不是重复。
+//
+// 函数名唯一，所以**不需要**宏守卫。（core/Object.hpp 那边有个
+// EKO_HIDDEN_KEY_DEFINED 守卫；共用一个宏名会让「谁先 include 谁生效」，
+// 而这里的两边函数名本来就不同，共用宏只会凭空让其中一个消失。）
+inline bool eko_is_hidden_key(const char* k) { return k && k[0] == '_' && k[1] == '_'; }
+
 struct EkoMap {
     static const size_t BUCKETS = 16;
     // 桶内是链表，**头插法** —— 与 VM 的 set() 里 `newEntry->next = buckets[idx];
@@ -347,11 +368,37 @@ struct EkoMap {
         return n;
     }
 
+    // 真删除：把键值对从桶里摘掉，返回是否删掉了。
+    // 必须是 erase 而不是「set(k, nil)」—— 后者条目还在，
+    // count()/has()/print 都会继续算它，验证不了删除是否成功。
+    bool erase(const std::string& k) {
+        auto& b = buckets[hashKey(k) % BUCKETS];
+        for (size_t i = 0; i < b.size(); ++i) {
+            if (b[i].first == k) { b.erase(b.begin() + i); return true; }
+        }
+        return false;
+    }
+
     // 按 VM 的打印/range 顺序产出：桶号升序，桶内链表顺序。
+    //
+    // 跳过 `__` 开头的内建键（目前只有 `__type`）。VM 侧同名循环里也有这个
+    // 跳过 —— 两边必须同步，否则同一个实例在两个后端打印出不同内容。
     template <class F>
     void forEachInVMOrder(F f) const {
         for (const auto& b : buckets)
-            for (const auto& kv : b) f(kv.first, kv.second);
+            for (const auto& kv : b) {
+                if (eko_is_hidden_key(kv.first.c_str())) continue;
+                f(kv.first, kv.second);
+            }
+    }
+
+    // 用户可见的条目数：len 用这个，不是 count()。
+    size_t visibleCount() const {
+        size_t n = 0;
+        for (const auto& b : buckets)
+            for (const auto& kv : b)
+                if (!eko_is_hidden_key(kv.first.c_str())) ++n;
+        return n;
     }
 };
 
@@ -747,8 +794,10 @@ inline EkoValue eko_set(const EkoValue& c, const EkoValue& k, const EkoValue& v)
 inline EkoValue eko_len(const EkoValue& v) {
     // VM 的 op_len 返回 Value::fromInt(...)，所以这里也必须是 integer()
     if (v.isVec()) return EkoValue::integer((long long)v.vecp()->items.size());
-    // VM 的 OP_LEN 对 MAP 返回 entry_count（VMOptimized.hpp:1316），不是桶数
-    if (v.isMap()) return EkoValue::integer((long long)v.mapp()->count());
+    // VM 的 OP_LEN 对 MAP 返回 visibleCount()（= entry_count 减去 `__` 内建键），
+    // 不是桶数、也不是裸的 entry_count —— 用 count() 会把 class 实例的
+    // `__type` 也算成「用户放进去的一个东西」，和打印结果对不上。
+    if (v.isMap()) return EkoValue::integer((long long)v.mapp()->visibleCount());
     if (v.isStr()) return EkoValue::integer((long long)v.asStr().size());
     return EkoValue::integer(0);
 }
@@ -766,6 +815,80 @@ inline EkoValue eko_len(const EkoValue& v) {
 inline EkoValue eko_has(const EkoValue& v, const EkoValue& key) {
     if (v.isMap()) return EkoValue::boolean_(v.mapp()->find(eko_to_string(key)) != nullptr);
     return EkoValue::boolean_(false);
+}
+
+// delete(m, k) -> bool：真摘掉这个键，返回是否删掉了。
+//
+// 与 VM 的 OP_MAP_DELETE 语义一致：非 map 一律 false，不崩。
+// 必须映射 —— 名字原样吐进 C++ 会撞上 C++ 的 delete 运算符，
+// 编译错误是 "type 'struct EkoValue' argument given to 'delete'"。
+inline EkoValue eko_map_delete(const EkoValue& v, const EkoValue& key) {
+    if (v.isMap()) return EkoValue::boolean_(v.mapp()->erase(eko_to_string(key)));
+    return EkoValue::boolean_(false);
+}
+
+// ---- 方法分派（class 方法）----
+//
+// 与 VM 侧同名机制一一对应：编译器把 `class C { func M(self, ...) }` 展开成
+// 全局函数 `C_M`，并把 `C::M -> C_M` 记进一张表；`x.M(a)` 在**运行期**按
+// 接收者的 `__type` 查这张表。
+//
+// 为什么要运行期：调用点只知道 `x` 是个表达式，编译器无从判断它是哪个类的
+// 实例。类名在数据里（`__type`），所以查表只能等运行期 —— 这也正是多态本身。
+//
+// 这里用 `std::function` 而不是函数指针：生成代码那边要为每个方法配一个
+// adapter（把 vector<EkoValue> 拆成具名参数），lambda 写起来短得多。
+
+// 方法表：type + name -> 实现。type 是 `__type` 的值，也是内建类型的名字
+// （"map" / "array" / "string" / ...），后者让 `class string { }` 也能用。
+inline std::vector<std::pair<std::string, std::function<EkoValue(
+    const EkoValue&, const std::vector<EkoValue>&)>>>& eko_method_registry() {
+    static std::vector<std::pair<std::string, std::function<EkoValue(
+        const EkoValue&, const std::vector<EkoValue>&)>>> reg;
+    return reg;
+}
+
+inline void eko_register_method(const char* type, const char* name,
+                                std::function<EkoValue(const EkoValue&,
+                                                      const std::vector<EkoValue>&)> fn) {
+    eko_method_registry().push_back({std::string(type) + "::" + name, std::move(fn)});
+}
+
+// 方法分派用的类型标签：map 上的 `__type` 优先，否则用固有类型名。
+// 与 VM 的 dispatchTypeTag（core/Object.hpp）同规则。
+inline std::string eko_dispatch_tag(const EkoValue& v) {
+    if (v.isMap()) {
+        if (EkoValue* t = v.mapp()->find("__type")) {
+            if (t->isStr()) return std::string(t->asStr());
+        }
+        return "map";
+    }
+    if (v.isVec()) return "array";
+    if (v.isStr()) return "string";
+    if (v.type() == EkoValue::T::NIL)  return "nil";
+    if (v.type() == EkoValue::T::BOOL) return "bool";
+    if (v.type() == EkoValue::T::INT)  return "int";
+    return "float";   // T::NUM（浮点）
+}
+
+// 造一个 class 实例：空 map + 保留键 `__type`。
+// 与 VM 的 OP_MAKE_TYPE 完全同构 —— 构造器是零参的，语言里没有带参构造器。
+inline EkoValue eko_make_type(const char* type) {
+    EkoMap* m = new EkoMap();
+    m->set("__type", EkoValue::string_(type));
+    return EkoValue::map(m);
+}
+
+inline EkoValue eko_method_call(const EkoValue& recv, const char* name,
+                                const std::vector<EkoValue>& args) {
+    const std::string key = eko_dispatch_tag(recv) + "::" + name;
+    for (const auto& kv : eko_method_registry()) {
+        if (kv.first == key) return kv.second(recv, args);
+    }
+    // 找不到就明确报错。绝不静默返回 nil —— 静默会让「方法名拼错」退化成
+    // 「调用返回 nil」，正是方法要消除的那类痛点。
+    throw std::runtime_error("no method '" + std::string(name) + "' on type '" +
+                             eko_dispatch_tag(recv) + "'");
 }
 
 // ── libm 数学函数 ────────────────────────────────────────────────────────

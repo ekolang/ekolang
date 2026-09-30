@@ -11,6 +11,9 @@
 #include <iostream>
 #include "compiler/Lexer.hpp"
 #include "ast/ast.hpp"
+// ekoIsTypeName：类型名的唯一判据。类型位置**必须**查这张表，
+// 否则 `chan bool` 里的 bool 会被当成变量引用（见 core/Builtins.hpp 的说明）。
+#include "core/Builtins.hpp"
 
 namespace parser {
 
@@ -57,6 +60,12 @@ private:
     const Token& advance() {
         if (!isAtEnd()) current++;
         return previous();
+    }
+    // 前瞻第 n 个 token（n=0 即 peek()）。越界时返回最后一个 token（END），
+    // 所以调用方不必自己判长度 —— 末尾只有 END 一个哨兵，越界也读得到它。
+    const Token& peekAt(size_t n) const {
+        size_t i = current + n;
+        return i < tokens.size() ? tokens[i] : tokens.back();
     }
     bool check(TokenKind k) const {
         return !isAtEnd() && peek().kind == k;
@@ -269,6 +278,13 @@ private:
     std::unique_ptr<ast::Stmt> varDeclaration(bool isConst) {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望变量名").text;
+        // `var ch chan int` / `var x bool = true` 的可选类型标注。
+        //
+        // atTypeAnnotation() 要求「标注后面必须是 = 或语句结束」，
+        // 所以 `var a = 1`、`var a, b := f()`、`var a` 三条既有路径
+        // 一个 token 都不会被多吃掉。
+        std::unique_ptr<ast::Expr> typeAnn;
+        if (atTypeAnnotation()) typeAnn = typeExpr();
         std::unique_ptr<ast::Expr> init;
         // `var a, b := expr` —— VM 上这**不是**解构，而是被拆成两段独立语句：
         //   1. `var a`     Compiler::parseVar（Compiler.hpp:1509）只认
@@ -367,7 +383,8 @@ private:
             init = expression();
         }
         if (check(TokenKind::SEMICOLON)) advance();
-        auto v = std::make_unique<ast::VarStmt>(name, isConst, std::move(init));
+        auto v = std::make_unique<ast::VarStmt>(name, isConst, std::move(init),
+                                                std::move(typeAnn));
         v->line = tok.line; v->column = tok.column;
         return v;
     }
@@ -752,12 +769,10 @@ private:
         // token），而 `a < -b` 是 `a` `<` `-` `b` 三个 token ——
         // 靠空格区分，与 Go 完全一样。我们不引入额外规则。
         if (match(TokenKind::CHAN_RECEIVE)) {
-            auto valTok = peek();
             auto value = expression();
             if (check(TokenKind::SEMICOLON)) advance();
             auto s = std::make_unique<ast::SendStmt>(std::move(expr), std::move(value));
             s->line = tok.line; s->column = tok.column;
-            (void)valTok;
             return s;
         }
 
@@ -944,6 +959,49 @@ private:
         auto expr = primary();
         while (true) {
             if (match(TokenKind::LPAREN)) {
+                // `make(chan T, n)` —— 全语言唯一一处历史上的类型位置写法。
+                //
+                // 在这里分派而不是让 `chan` 走到 primary()：`make` 的实参列表
+                // 是用 commaSeparated 逐个 expression() 解析的，而类型不是表达式。
+                // 归一成 MakeChanExpr（与 `chan(T,n)` 字面量**同一个节点**），
+                // 这样后端只需要写一遍发射逻辑。
+                //
+                // `make` 后面必须是 '('（已经在上面的 match 里消费掉了），
+                // 第一个实参是 chan 才走这条路径；`make([]int,3)` 之类
+                // 仍按普通实参解析并由后端决定如何处理。
+                if (auto* v = dynamic_cast<ast::VariableExpr*>(expr.get())) {
+                    if (v->name == "make" && check(TokenKind::CHAN)) {
+                        auto t = typeExpr();          // 吃掉 `chan T`
+                        // 归一化：MakeChanExpr::elemType **恒为元素类型**
+                        // （一个 TypeExpr(NAMED)），而不是 ChanType。
+                        // 不剥掉这层的话，同一个字段在两条路径上就是两种形状：
+                        //     make(chan int, 2)  -> elemType = ChanType{int}
+                        //     chan(int, 2)       -> elemType = TypeName int
+                        // 后端于是要写 `if (是 ChanType) 再取一层`，
+                        // 漏判一处就静默按错类型发射 —— 正是 ast.hpp 里
+                        // 反复警告的「一个节点挤两种语义」那类坑。
+                        std::unique_ptr<ast::Expr> elem;
+                        if (auto* ct = dynamic_cast<ast::TypeExpr*>(t.get())) {
+                            if (ct->kind == ast::TypeExpr::Kind::CHAN) {
+                                elem = std::move(ct->elem);
+                            } else {
+                                elem = std::move(t);
+                            }
+                        } else {
+                            elem = std::move(t);
+                        }
+                        std::unique_ptr<ast::Expr> cap;
+                        if (match(TokenKind::COMMA)) {
+                            if (!check(TokenKind::RPAREN)) cap = expression();
+                        }
+                        consume(TokenKind::RPAREN, "期望 ')' 结束 make");
+                        auto mc = std::make_unique<ast::MakeChanExpr>(
+                            std::move(elem), std::move(cap));
+                        mc->line = v->line; mc->column = v->column;
+                        expr = std::move(mc);
+                        continue;
+                    }
+                }
                 auto call = std::make_unique<ast::CallExpr>(std::move(expr));
                 call->line = previous().line; call->column = previous().column;
                 if (!check(TokenKind::RPAREN)) {
@@ -1000,6 +1058,68 @@ private:
         return expr;
     }
 
+    // ── 类型位置 ──────────────────────────────────────────────────
+    //
+    // `chan T` 或裸类型名。**类型语法在全语言只有这一个实现**，三个调用点共用：
+    //     make(chan T, n)   make 的类型参数位置
+    //     var ch chan T     变量声明的类型标注
+    //     chan(T, n)        channel 字面量
+    //
+    // 与 2026-09-30 之前最大的区别是**这里校验类型名**（ekoIsTypeName），
+    // 而不再是「看到标识符就吃掉」。此前 `make(chan bool, 1)` 之所以报
+    // 「Variable 'bool' not declared」，根因就是类型名从未被识别：
+    // `bool` 被当成一个待求值的变量引用送去了语义分析，而它恰好不在
+    // 内建转换函数表里（int/float64/string 在，所以那两个能蒙混过关）。
+    // 现在它在**语法层**就被认出是类型名。
+    //
+    // 返回 nullptr 表示「这里不是类型位置」，由调用方决定怎么报错 ——
+    // `chan` 后面跟错东西要报错（chan 是关键字，一定是类型位置），
+    // 而 `var a b` 里的 b 不是类型名，应该走原有的报错路径。
+    std::unique_ptr<ast::Expr> typeExpr() {
+        if (check(TokenKind::CHAN)) {
+            auto tok = advance();
+            // chan 是关键字，走到这儿必然是类型位置，所以必须给出可操作的报错，
+            // 而不是回退到「期望表达式」那种指不到问题的消息。
+            if (!check(TokenKind::IDENTIFIER) || !ekoIsTypeName(peek().text)) {
+                error(peek(), "chan 后面必须跟一个类型名（int / string / bool …）");
+                throw PanicError("type", peek().line, peek().column);
+            }
+            std::string elem = advance().text;
+            auto t = ast::TypeExpr::channel(ast::TypeExpr::named(elem));
+            t->line = tok.line; t->column = tok.column;
+            return t;
+        }
+        if (check(TokenKind::IDENTIFIER) && ekoIsTypeName(peek().text)) {
+            auto tok = advance();
+            return ast::TypeExpr::named(tok.text);
+        }
+        return nullptr;
+    }
+
+    // 当前位置能不能开始一个类型标注？`var` 的名字后面用。
+    //
+    // 必须确认「标注后面是 `=` 或语句结束」再吃，否则 `var a b` 这种
+    // 原本就应该报错的写法会被静默接受成「a 声明为 b 类型」。加上这条前瞻
+    // 之后，`var a = 1` / `var a, b := f()` / `var a` 三条路径完全不受影响。
+    bool atTypeAnnotation() const {
+        if (check(TokenKind::CHAN)) {
+            // `var ch chan int = …` / `var ch chan int`
+            const Token& afterElem = peekAt(2);
+            return afterElem.kind == TokenKind::ASSIGN ||
+                   afterElem.kind == TokenKind::SEMICOLON ||
+                   afterElem.kind == TokenKind::END ||
+                   afterElem.kind == TokenKind::RBRACE;
+        }
+        if (check(TokenKind::IDENTIFIER) && ekoIsTypeName(peek().text)) {
+            const Token& after = peekAt(1);
+            return after.kind == TokenKind::ASSIGN ||
+                   after.kind == TokenKind::SEMICOLON ||
+                   after.kind == TokenKind::END ||
+                   after.kind == TokenKind::RBRACE;
+        }
+        return false;
+    }
+
     std::unique_ptr<ast::Expr> primary() {
         auto tok = peek();
         if (match(TokenKind::INT)) {
@@ -1041,6 +1161,38 @@ private:
             }
             consume(TokenKind::RBRACKET, "期望 ']' 结束列表");
             return list;
+        }
+        // channel 字面量 `chan(T, n)`，以及裸类型表达式 `chan T`。
+        //
+        // 放在 primary() 而不是 call()：chan 是**关键字**不是函数名，
+        // 它没有标识符可匹配，只能在词法类别上分派。
+        if (match(TokenKind::CHAN)) {
+            auto tok = previous();
+            if (match(TokenKind::LPAREN)) {
+                auto elem = typeExpr();   // 已消费 LPAREN，typeExpr 只取 T
+                std::unique_ptr<ast::Expr> cap;
+                if (match(TokenKind::COMMA)) {
+                    if (!check(TokenKind::RPAREN)) cap = expression();
+                }
+                consume(TokenKind::RPAREN, "期望 ')' 结束 chan 字面量");
+                auto mc = std::make_unique<ast::MakeChanExpr>(std::move(elem),
+                                                              std::move(cap));
+                mc->line = tok.line; mc->column = tok.column;
+                return mc;
+            }
+            // 裸 `chan T`：这是**类型**不是值。仍然建出 TypeExpr，
+            // 让类型信息在 AST 里留痕（后端可以忽略，也可以报错）。
+            // 这里刻意不把它变成 MakeChanExpr —— `ch := chan int` 不该
+            // 悄悄造一个无缓冲 channel，那会凭空发明语义。
+            if (check(TokenKind::IDENTIFIER) && ekoIsTypeName(peek().text)) {
+                std::string elem = advance().text;
+                auto t = ast::TypeExpr::channel(ast::TypeExpr::named(elem));
+                t->line = tok.line; t->column = tok.column;
+                return t;
+            }
+            error(peek(), "chan 后面必须跟一个类型名（int / string / bool …）"
+                          "或 chan(T, n)");
+            throw PanicError("type", peek().line, peek().column);
         }
         if (match(TokenKind::LBRACE)) {
             auto map = std::make_unique<ast::MapExpr>();

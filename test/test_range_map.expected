@@ -1,0 +1,48 @@
+=== 1. Lexer 引号 ===
+  双引号里含单引号: it's fine
+  单引号里含双引号: say "hi"
+  成对单引号: 'quoted'
+  混合: a 'b' c
+
+=== 2. range over map ===
+  全局 map 单变量:
+    x = 1
+    x = 2
+    x = 3
+  全局 map 双变量:
+    a -> 1
+    b -> 2
+    c -> 3
+  局部字面量 单变量:
+    v = 10
+    v = 20
+  局部字面量 双变量:
+    x -> 10
+    y -> 20
+  局部逐条插入 双变量:
+    p -> 100
+    q -> 200
+  函数返回的 map:
+    m1 -> v1
+    m2 -> v2
+  map 参数:
+    a -> 1
+    b -> 2
+    c -> 3
+
+=== 3. range 里的 break / continue ===
+  break 跳出:
+    a -> 1
+  continue 跳过偶数:
+    v = 1
+    v = 3
+    v = 5
+  map 上 break:
+    n1 -> 1
+
+=== 4. switch 多语句分支 ===
+  switchMulti(1) ->      case 1 第一句
+     case 1 第二句
+one
+  switchMulti(9) ->      default 第一句
+other

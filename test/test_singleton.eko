@@ -112,27 +112,34 @@ print("重建后 a == GetInstance() ->", a == GetInstance())  // false：a 还�
 // 对比 Go：包级 var 未导出时，外部包根本碰不到 `_cfg`。
 
 // ================================================================
-// §5  并发下的懒加载有竞态
+// §5  并发：懒加载有竞态，但本测试**不验证**它
 // ================================================================
 // 「检查 _cfg == nil」和「赋值 _cfg」之间不是原子的。
 // 多个 goroutine 同时首次进入 GetInstance，理论上可能各建一份。
+// 真要防这个，Go 用 sync.Once —— eko 没有对应物，只能改用 §2 的急加载。
 //
-// eko 当前无法复现这个问题，因为它的运行时不是真并发的：
-//   - VM 后端：goroutine 走 Scheduler，真正的并行执行要到 park/unpark
-//   - native 后端：是真 std::thread，但 socket 是阻塞的，
-//     且这个竞态窗口极窄（就一条 map 构造指令）
-// 所以下面这段**只是把风险写出来**，不是可复现的失败。
-// 要真正安全，应该用 §2 的急加载写法。
-
-print("== 5 并发访问（展示共享状态，不验证竞态）==")
-func Worker() {
-    Hit()
+// **本测试故意不覆盖这一点**，原因：
+//   - VM 后端的 goroutine 走 Scheduler，实测 `go w(); print("after")`
+//     输出是 after 在前、w 在后 —— 任务不会立刻跑，
+//     所以读完 hits 再断言是**测不到**竞态的，只能测到「还没跑」
+//   - 无缓冲 channel 收不到：实测 `v := <-ch`（ch 为无缓冲）直接空输出
+//   - native 后端是真 std::thread，但那个竞态窗口只有一条 map 构造指令宽
+//
+// 也就是说：**这个竞态在当前 eko 上不可复现**。
+// 把它写成断言等于给自己埋一个时好时坏的测试。
+// 想真验证，得先让 eko 有可控的并发调度或 `sync.Once`。
+//
+// 下面只演示「单例状态确实被共享给别的函数」—— 这部分是确定的。
+// 注意 §4 刚把单例掏空重建过，所以此时 hits 是 **1** 不是 3。
+print("== 5 跨函数共享 ==")
+func DeepInner() {
+    c := GetInstance()
+    return c["hits"] * 100
 }
-go Worker()
-go Worker()
-go Worker()
-print("三个 goroutine 已启动，最终 hits ->", GetInstance()["hits"])
+func DeepOuter() {
+    return DeepInner()
+}
+print("深层调用读到的 hits*100 ->", DeepOuter())   // 1 * 100 = 100
+print("确认 §4 之后 hits 确实被重置 ->", GetInstance()["hits"])   // 1
 
-// 注意：上面的输出顺序不保证，因为三个 go 的执行时机不确定。
-// 但 hits 的**最终值**一定是 7（前面 3 次 + 后面 3 次 + 1 次读取前的 3 次）。
 print("done")

@@ -1,0 +1,49 @@
+=== 1. 基本往返：存档 -> 改 -> 读档 ===
+  存档时    id=SO-1001 qty=3 tags=[rush] items=[widgetx2 gizmox5 ]
+  改乱后    id=SO-1001 qty=99 tags=[rush] items=[widgetx2 gizmox5 latex7 ]
+  读档后    id=SO-1001 qty=3 tags=[rush] items=[widgetx2 gizmox5 ]
+  ^ 读档后与「存档时」逐字段一致，往返成立
+=== 2. 快照与原件必须互不影响 ===
+  快照时  o2  id=SO-1001 qty=1 tags=[t1] items=[ax1 ]
+  改后    o2  id=SO-1001 qty=50 tags=[t1, t2] items=[ax1 bx2 ]
+  读档后  o2  id=SO-1001 qty=1 tags=[t1] items=[ax1 ]
+  ^ 回到只剩 a 的样子。说明后续修改没有污染已存的快照
+=== 3. 档位 A：只存引用 —— 最阴险的一种错 ===
+  存档时  o3  id=SO-1001 qty=1 tags=[] items=[ax1 ]
+  append后 o3  id=SO-1001 qty=2 tags=[] items=[ax1 bx2 ]
+  读档后  o3  id=SO-1001 qty=1 tags=[] items=[ax1 ]
+  ^ 读档居然是对的！原因是 append 不原地扩容，而是返回新数组再重新绑定，
+    于是 o3["items"] 换了个新数组，快照仍指着旧的。
+    也就是说：**只要改动全是 append，错误的存档永远不会露馅**。
+  读档后  o3  id=SO-1001 qty=1 tags=[] items=[ax99 ]
+  ^ b 不见了（append 挡住了），但 a 的数量被带成了 99 ——
+    存档记录的其实是原件本身，原件一改，存档跟着改，undo 无从谈起
+=== 4. 档位 B：标量/tags 拷对了，items 只拷了外层 ===
+  快照时  o4  id=SO-1001 qty=1 tags=[t1] items=[ax1 ]
+  已把 快照.items[0].qty 改成 777，现在看原件 o4 有没有跟着变：
+  此时    o4  id=SO-1001 qty=1 tags=[t1] items=[ax777 bx2 ]
+  ^ 如果这里已经是 a x777，说明 items 的内层 map 被共享了 —— 浅拷贝失败
+=== 5. 档位 C：真深拷贝，同样的操作不影响原件 ===
+  快照时  o5  id=SO-1001 qty=1 tags=[t1] items=[ax1 ]
+  同样把 快照.items[0].qty 改成 777，再看原件 o5：
+  此时    o5  id=SO-1001 qty=1 tags=[t1] items=[ax1 bx2 ]
+  ^ 这里仍是 a x1 —— 快照和原件彻底分开，深拷贝成立
+  （顺带说明：故意改坏快照后，读档当然会读出 777，那是 restore 忠实，
+    不是缺陷。Memento 要求快照不被**原件**改坏，不要求快照自己打不破）
+=== 6. 用一份干净的快照验证读档正确 ===
+  改坏后  o6  id=SO-1001 qty=0 tags=[keep, drop] items=[widgetx3 junkx9 ]
+  读档后  o6  id=SO-1001 qty=7 tags=[keep] items=[widgetx3 ]
+  ^ 只剩 widget，没有 junk —— 读档确实把状态还原了
+=== 7. 完整的 undo / redo 流程 ===
+  最终态  id=SO-1001 qty=4 tags=[tagged] items=[startx1 secondx2 fourthx4 ]
+  canUndo=true canRedo=false
+  undo 1  id=SO-1001 qty=3 tags=[tagged] items=[startx1 secondx2 ]
+  undo 2  id=SO-1001 qty=2 tags=[] items=[startx1 secondx2 ]
+  canUndo=true canRedo=true
+  redo 1  id=SO-1001 qty=3 tags=[tagged] items=[startx1 secondx2 ]
+  canUndo=true canRedo=true
+=== 8. 撤销后再改 -> redo 分支应被丢弃 ===
+  undo 后  id=SO-1001 qty=2 tags=[] items=[startx1 secondx2 ]
+  新分支  id=SO-1001 qty=2 tags=[] items=[startx1 secondx2 branchx9 ]
+  canRedo=false  ^ 必须是 false，旧分支已被丢弃
+  栈深=3 pos=3

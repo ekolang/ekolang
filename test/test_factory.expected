@@ -1,0 +1,25 @@
+=== 0. 前提：map 能当对象 ===
+  引用语义: a.n = 99 （b 改了 a 也跟着变 => 是同一个对象）
+  嵌套 map: px | 数组: round
+
+=== 1. 简单工厂 ===
+  circle   -> circle area = 28.2743
+  square   -> square area = 16
+  triangle -> triangle area = 9
+  'circl'  -> unknown area = 0
+  ^ 拼错不报错，静默给 unknown —— 这就是字符串分派的代价
+
+=== 2. 工厂方法 ===
+  已注册: [circle, square]
+  批量造 4 个，type = circle square circle unregistered
+  面积合计 = 72.5486
+
+=== 3. 抽象工厂 ===
+  win   -> win 按钮 / win 复选框 / win 滚动条
+  mac   -> mac 按钮 / mac 复选框 / mac 滚动条
+  linux -> linux 按钮 / linux 复选框 / linux 滚动条
+  bsd   -> （空套件）
+
+=== 4. 三种形态的关系 ===
+  createShape('square') 造出来的对象，字段: square 4
+  createUIKit('mac') 造出来的套件，件数: 3

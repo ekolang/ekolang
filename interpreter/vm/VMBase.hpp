@@ -34,6 +34,9 @@ public:
     virtual void addConstant(const Value& val) = 0;
     virtual void setFunctions(const std::vector<FunctionEntry>& fns) = 0;
     virtual size_t addFunctions(const std::vector<FunctionEntry>& fns) = 0; // 追加函数表，返回起始索引
+    // 方法分派表：`ClassName::method` -> 函数表下标。由编译器在编译期建好，
+    // 运行期按接收者的类型标签查。空表 = 本模块没有方法（普通程序不受影响）。
+    virtual void setMethodTable(const std::unordered_map<std::string, uint8_t>& t) = 0;
     virtual void setGlobal(const std::string& name, const Value& val) = 0;
     virtual Value getGlobal(const std::string& name) = 0;
     virtual std::vector<std::string> getGlobalNames() const = 0;

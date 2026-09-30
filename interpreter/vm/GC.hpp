@@ -370,6 +370,7 @@ inline MapObject* MapObject::create(uint32_t bucket_cap, GarbageCollector* gc) {
     obj->buckets = reinterpret_cast<MapObject::Entry**>(obj + 1);
     obj->bucket_count = bucket_cap;
     obj->entry_count = 0;
+    obj->hidden_count = 0;
     for (uint32_t i = 0; i < bucket_cap; ++i) {
         obj->buckets[i] = nullptr;
     }

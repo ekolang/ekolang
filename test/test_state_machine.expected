@@ -1,0 +1,49 @@
+=== 信号灯状态机 ===
+初始状态: red
+发出 go:
+  [red]    收到 go -> 灯变绿，开始通行
+  现在是: green
+发出 slow:
+  [green]  收到 slow -> 黄灯闪烁，准备停车
+  现在是: yellow
+发出 stop:
+  [yellow] 收到 stop -> 红灯，回到待机
+  现在是: red
+在红灯状态发 stop（非法）:
+  !! 非法迁移： red -- stop -> 被忽略
+  状态未变: red
+迁移历史: [red--go-->green, green--slow-->yellow, yellow--stop-->red]
+
+=== 穷举全部 (状态, 事件) 组合 ===
+  合法: red -- go -> green
+  非法: red -- slow
+  非法: red -- stop
+  非法: red -- bogus
+  非法: green -- go
+  合法: green -- slow -> yellow
+  非法: green -- stop
+  非法: green -- bogus
+  非法: yellow -- go
+  非法: yellow -- slow
+  合法: yellow -- stop -> red
+  非法: yellow -- bogus
+
+=== 订单状态机 ===
+  订单 placed -- pay --> paid
+  订单 paid -- ship --> shipped
+  订单 shipped -- deliver --> done
+  !! 订单不可执行 refund （当前 done ）
+最终状态: done
+  !! 订单不可执行 ship （当前 done ）
+仍是终态: done
+
+  订单 placed -- cancel --> cancelled
+取消后状态: cancelled
+
+=== 守卫 ===
+  守卫通过，金额 100
+金额 0 时:
+  !! 守卫不通过：状态是 paid 不是 placed
+仍是: paid
+
+全部状态机演示完毕

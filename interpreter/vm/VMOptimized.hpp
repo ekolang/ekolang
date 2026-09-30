@@ -87,6 +87,9 @@ private:
 
     std::vector<VMBase::FunctionEntry> function_table;
 
+    // 方法分派表：`ClassName::method` -> 函数表下标。见 VMBase::setMethodTable。
+    std::unordered_map<std::string, uint8_t> method_table;
+
     // ── 执行状态全部托管给 cur（当前协程）──
     // 宏重定向见文件末尾 EKO_RUNTIME_REDIRECT 区块。
     // 共享部分（只读）留在 VM 上；可变部分（寄存器/栈/帧/pc）在每个协程里。
@@ -119,6 +122,10 @@ private:
     // 顶层（函数外）的 defer 由编译器直接报错，见 Compiler::parseDefer。
 
     uint8_t readByte() { return *ip++; }
+
+    // 从已 PUSH 好实参的调用栈上建帧并跳进函数体，返回新的 ip。
+    // 定义在类外（switch 的 case 之间放不了成员函数定义）。
+    uint8_t* enterFunction(uint8_t fnIdx, uint8_t argc, uint8_t dst);
 
     uint16_t readShort() {
         uint16_t val = *ip++;
@@ -216,6 +223,7 @@ private:
                     bool first = true;
                     for (uint32_t b = 0; b < m->bucket_count; ++b) {
                         for (auto* e = m->buckets[b]; e; e = e->next) {
+                            if (isHiddenKey(e->key)) continue; // `__type` 之类不显示
                             if (!first) std::cout << ", ";
                             std::cout << e->key << ": ";
                             printValue(e->value);
@@ -282,6 +290,7 @@ private:
                 bool first = true;
                 for (uint32_t b = 0; b < m->bucket_count; ++b) {
                     for (auto* e = m->buckets[b]; e; e = e->next) {
+                        if (isHiddenKey(e->key)) continue; // `__type` 之类不显示
                         if (!first) s += ", ";
                         s += e->key;
                         s += ": ";
@@ -521,6 +530,7 @@ public:
     }
 
     void setFunctions(const std::vector<VMBase::FunctionEntry>& fns) override { function_table = fns; }
+    void setMethodTable(const std::unordered_map<std::string, uint8_t>& t) override { method_table = t; }
     size_t addFunctions(const std::vector<VMBase::FunctionEntry>& fns) override {
         size_t offset = function_table.size();
         function_table.insert(function_table.end(), fns.begin(), fns.end());
@@ -633,6 +643,9 @@ public:
             set(Opcode::OP_CONCAT,         &&op_concat);
             set(Opcode::OP_INDEX,          &&op_index);
             set(Opcode::OP_HAS,            &&op_has);
+            set(Opcode::OP_MAP_DELETE,     &&op_map_delete);
+            set(Opcode::OP_MAKE_TYPE,      &&op_make_type);
+            set(Opcode::OP_METHOD_CALL,    &&op_method_call);
             // Go 风格特性
             set(Opcode::OP_PANIC,          &&op_panic);
             set(Opcode::OP_RECOVER,        &&op_recover);
@@ -1409,7 +1422,18 @@ public:
         if (val.isObject()) {
             Object* obj = static_cast<Object*>(val.getObject());
             if (obj->type == ObjectType::ARRAY) {
-                int64_t idx = toInt(registers[idxReg]);
+                // 下标必须是数字。`toInt` 对非数字一律给 0，于是 `ia["x"]`
+                // 会静默读**第 0 个元素** —— 一个拼错的键读出了别人的数据，
+                // 而且完全无声。越界/负数返回 nil 是本语言的老规矩，
+                // 类型不对也该走同一条路：返回 nil。
+                //
+                // （float 下标是允许的，会被截断：`ia[1.9]` 取 ia[1]。）
+                const Value& iv = registers[idxReg];
+                if (!isNumeric(iv)) {
+                    registers[dst] = Value::fromNil();
+                    DISPATCH();
+                }
+                int64_t idx = toInt(iv);
                 registers[dst] = static_cast<ArrayObject*>(obj)->get(
                     static_cast<uint32_t>(idx));
                 DISPATCH();
@@ -1424,7 +1448,13 @@ public:
                 // 直觉上的「取第 i 个字符」；对中文/emoji 既保证不吐出非法
                 // UTF-8，又不会把一个字符劈成两半。
                 StringObject* str = static_cast<StringObject*>(obj);
-                int64_t idx = toInt(registers[idxReg]);
+                // 同上：非数字下标返回 nil，不当 0 处理
+                const Value& iv = registers[idxReg];
+                if (!isNumeric(iv)) {
+                    registers[dst] = Value::fromNil();
+                    DISPATCH();
+                }
+                int64_t idx = toInt(iv);
                 int64_t n = 0;
                 if (idx >= 0 && idx < static_cast<int64_t>(str->length)) {
                     n = StringObject::seqLenAt(str->chars, str->length,
@@ -1436,6 +1466,36 @@ public:
                 } else {
                     registers[dst] = Value::fromNil();
                 }
+                DISPATCH();
+            }
+            if (obj->type == ObjectType::MAP) {
+                // **map 走「计算出来的 key」** —— 补 2026-09-29 修的坑。
+                //
+                // 此前 Compiler::parseIndexPostfix 只把**字符串字面量**当 map 的 key
+                // （走 OP_GET_FIELD + 常量下标），其余一律落到 OP_GET_ELEM 这条
+                // 数组路径。而 op_get_elem 当时只认 ARRAY / STRING，MAP 落到末尾
+                // 一律 nil —— 于是：
+                //     m["a"]      ✅ 1
+                //     m[k]        ❌ nil     ← k 是变量
+                //     m[k + ""]   ❌ nil
+                //     m[keys[i]]  ❌ nil
+                // 全部返回 nil，而且**不报错**。
+                // （有意思的是 has(m, k) 当时是对的 —— 它走的是另一条 opcode。）
+                //
+                // 现在按对象实际类型分派：MAP 就把索引值转成字符串去查表。
+                // 编译器不做类型分析，所以在 VM 这边分派是唯一稳妥的位置。
+                //
+                // **必须用 find（只查不建），不能用 getSlot**：getSlot 找不到
+                // 时会建槽并插入一个 nil，于是「读」这个操作把 map 改了 ——
+                //     m := {"a":1}; k := "zzz"
+                //     m[k]            -> nil
+                //     len(m)           -> 2   （凭空多一条）
+                //     has(m, "zzz")    -> true（存在性被读操作改了）
+                // native 后端不受影响，两边行为必须一致。
+                MapObject* m = static_cast<MapObject*>(obj);
+                std::string key = valueToString(registers[idxReg]);
+                const Value* slot = m->find(key.c_str());
+                registers[dst] = slot ? *slot : Value::fromNil();
                 DISPATCH();
             }
         }
@@ -1471,8 +1531,21 @@ public:
                 }
                 // idx < 0：负下标无处安放，保持原样不动（不做无提示的转换）
             }
-            // 注意：映射的键写入走 OP_SET_FIELD（字符串键），本指令只管
-            // 「数组 + 整数下标」，所以这里没有 MAP 分支。
+            if (obj->type == ObjectType::MAP) {
+                // **map 走「计算出来的 key」** —— 与 op_get_elem 的 MAP 分支配对。
+                //
+                // 原来的注释写着「映射的键写入走 OP_SET_FIELD（字符串键），
+                // 本指令只管数组 + 整数下标」。这个前提对**字符串字面量**成立，
+                // 对**变量 key** 不成立：
+                //     m["a"] = 1   ✅ 走 OP_SET_FIELD
+                //     m[k]   = 1   ❌ 走 OP_SET_ELEM，而这里没有 MAP 分支 => 静默丢弃
+                //
+                // getSlot 是非 const 版本，key 不存在时会**建槽并插入**，
+                // 正是写入该有的行为（对照 const 版只查不建）。
+                MapObject* m = static_cast<MapObject*>(obj);
+                std::string key = valueToString(registers[idxReg]);
+                *m->getSlot(key.c_str()) = registers[valReg];
+            }
         }
         DISPATCH();
     }
@@ -1494,10 +1567,12 @@ public:
                     static_cast<int64_t>(
                         static_cast<StringObject*>(obj)->length));
             } else if (obj->type == ObjectType::MAP) {
-                // 映射：以前没有这一支，len(m) 一律掉进 else 返回 0
+                // 映射：以前没有这一支，len(m) 一律掉进 else 返回 0。
+                // 用 visibleCount 而不是 entry_count —— class 实例的 `__type`
+                // 是内建键，不该被算成「用户放进去的第 N 个东西」。
                 registers[dst] = Value::fromInt(
                     static_cast<int64_t>(
-                        static_cast<MapObject*>(obj)->entry_count));
+                        static_cast<MapObject*>(obj)->visibleCount()));
             } else {
                 registers[dst] = Value::fromInt(0);
             }
@@ -1578,8 +1653,127 @@ public:
         DISPATCH();
     }
 
-    // === Go 风格特性实现 ===
+    op_map_delete: {
+        // OP_MAP_DELETE dst mapReg keyReg —— 三个操作数，无条件全读
+        // （理由同 op_has：少读一个字节就会让 ip 落到下一条指令中间）。
+        // dst 拿到 bool：这次到底有没有删掉东西。
+        //
+        // 为什么要返回值：`delete(m, k)` 静默成功的话，写错了 key 也没人知道。
+        // 返回 bool 让「删掉了 / 本来就没有」两件事在源码里可判定。
+        // 语言层面暂不把它暴露成第二个返回值（`n, ok := delete(m,k)`），
+        // 因为那需要多返回值 + 新语法；调用方目前拿不到，先只让指令自洽。
+        uint8_t dst = readByte();
+        uint8_t objReg = readByte();
+        uint8_t keyReg = readByte();
+        Value val = registers[objReg];
+        bool removed = false;
+        if (val.isObject()) {
+            Object* obj = static_cast<Object*>(val.getObject());
+            if (obj->type == ObjectType::MAP) {
+                std::string key = valueToString(registers[keyReg]);
+                removed = static_cast<MapObject*>(obj)->remove(key.c_str());
+            }
+        }
+        registers[dst] = Value::fromBool(removed);
+        DISPATCH();
+    }
 
+    op_make_type: {
+        // OP_MAKE_TYPE dst typeNameIdx
+        // 造一个 class 实例：空 map + 保留键 `__type`。
+        //
+        // 实例就是 map，不存在「对象头 + 字段表」那套东西 —— 所以
+        // `class Idle {}` 和 `x := {"a": 1}` 在运行期**没有任何区别**，
+        // 唯一区别就是这一个保留键。方法分派全靠它（见 dispatchTypeTag）。
+        uint8_t dst = readByte();
+        uint8_t nameIdx = readByte();
+        MapObject* obj = MapObject::create(4, &gc);
+        const Value& nv = constants[nameIdx];
+        obj->set("__type", nv);
+        registers[dst] = Value::fromObject(static_cast<void*>(obj));
+        DISPATCH();
+    }
+
+    op_method_call: {
+        // OP_METHOD_CALL dst recvReg nameIdx argc
+        // 运行期动态分派。栈上编译器已 PUSH 了：接收者、然后 argc 个实参，
+        // 所以帧的 locals[0] 是接收者、locals[1..argc] 是实参。
+        //
+        // 为什么必须运行期分派：调用点 `inst.Go(ev)` 只知道 `inst` 是个
+        // 表达式，编译器无从判断它是哪个类的实例。类名在数据里，所以查表
+        // 只能等到运行期。这正是「多态」的最小实现形态。
+        uint8_t dst = readByte();
+        uint8_t recvReg = readByte();
+        uint8_t nameIdx = readByte();
+        uint8_t argc = readByte();
+
+        const Value recv = registers[recvReg];
+        std::string tag = dispatchTypeTag(recv);
+        std::string methodName;
+        {
+            const Value& nv = constants[nameIdx];
+            if (nv.isObject()) {
+                Object* so = static_cast<Object*>(nv.getObject());
+                if (so && so->type == ObjectType::STRING) {
+                    methodName = static_cast<StringObject*>(so)->c_str();
+                }
+            }
+        }
+        // 找不到就**明确报错**，绝不静默返回 nil —— 静默会让「方法名拼错」
+        // 退化成「调用返回 nil」，正是我要在文档里指出的那类痛点。
+        auto mit = method_table.find(tag + "::" + methodName);
+        if (mit == method_table.end()) {
+            // 兜底：`x.m(...)` 也可能是「模块命名空间」——`import "math"` 之后
+            // `math` 是个普通 map，`math.add` 存的是**函数下标**（int），不是
+            // 函数值（语言里没有一等函数）。这条约定比方法老得多，不能因为
+            // 加了方法就把它打死。命中就走普通调用：函数下标取自字段，
+            // **接收者不当参数**（模块函数不知道有个 math 接收者）。
+            if (recv.isObject()) {
+                Object* robj = static_cast<Object*>(recv.getObject());
+                if (robj && robj->type == ObjectType::MAP) {
+                    const Value* slot =
+                        static_cast<const MapObject*>(robj)->find(methodName.c_str());
+                    if (slot && slot->isInt()) {
+                        uint8_t modIdx = static_cast<uint8_t>(slot->getInt());
+                        if (modIdx < function_table.size()) {
+                            // 摘掉编译器多 PUSH 的那个接收者。注意它在**栈底**
+                            // 那一侧（实参之上、之下）—— 栈是后进先出，pop_back()
+                            // 摘掉的是最后一个实参，不是接收者。
+                            call_stack.erase(call_stack.begin() +
+                                             (call_stack.size() - argc - 1));
+                            ip = enterFunction(modIdx, argc, dst);
+                            if (!running) return 0;
+                            DISPATCH();
+                        }
+                    }
+                }
+            }
+            std::cerr << "no method '" << methodName << "' on type '"
+                      << tag << "'" << std::endl;
+            running = false;
+            return 0;
+        }
+        uint8_t fnIdx = mit->second;
+        if (fnIdx >= function_table.size()) {
+            std::cerr << "OP_METHOD_CALL: bad function index #" << (int)fnIdx << std::endl;
+            running = false;
+            return 0;
+        }
+        const VMBase::FunctionEntry& fn = function_table[fnIdx];
+        if (fn.arity != argc + 1) {
+            std::cerr << "method " << tag << "::" << methodName
+                      << " expects " << (int)fn.arity << " args (incl. receiver), got "
+                      << (int)(argc + 1) << std::endl;
+            running = false;
+            return 0;
+        }
+
+        ip = enterFunction(fnIdx, argc + 1, dst);
+        if (!running) return 0;
+        DISPATCH();
+    }
+
+    // === Go 风格特性实现 ===
     op_panic: {
         uint8_t src = readByte();
         Value val = registers[src];
@@ -2162,6 +2356,38 @@ public:
                     ip = bytecode + endOffset;
                     DISPATCH();
                 }
+            } else if (obj->type == ObjectType::MAP) {
+                // 单变量 range map 产出**值**，不是键。这与 slice 分支一致
+                // （`for x := range [10,20]` 给 10、20，给的是元素本身），
+                // 也与 native 后端一致（实测 native 给值）。要拿键必须写两变量。
+                // 注意这与 Go 不同：Go 的 `for v := range m` 给键。
+                //
+                // 原来这里**没有 MAP 分支**，直接落到函数末尾的
+                // `ip = bytecode + endOffset` —— 循环体一次都不执行且不报错。
+                // 实测症状：`for x := range m` 静默迭代 0 次，而
+                // `for k, v := range m` 正常，遍历注册表的人会以为 map 是空的。
+                MapObject* m = static_cast<MapObject*>(obj);
+                uint8_t counterSlot = iterReg + 1;
+                int64_t idx = registers[counterSlot].isInt() ? registers[counterSlot].getInt() : -1;
+                idx++;
+                int64_t current = 0;
+                for (uint32_t b = 0; b < m->bucket_count; ++b) {
+                    for (auto* e = m->buckets[b]; e; e = e->next) {
+                        // 内建键（`__type`）不占可见下标，所以 range 的
+                        // 序号空间和 len 走的是同一套 —— 否则会出现
+                        // 「len 说 2，range 只能取出 1 个」这种自相矛盾。
+                        if (isHiddenKey(e->key)) continue;
+                        if (current == idx) {
+                            registers[valReg] = e->value;
+                            registers[counterSlot] = Value::fromInt(idx);
+                            DISPATCH();
+                        }
+                        current++;
+                    }
+                }
+                registers[counterSlot] = Value::fromInt(0);
+                ip = bytecode + endOffset;
+                DISPATCH();
             }
         }
         ip = bytecode + endOffset;
@@ -2185,6 +2411,7 @@ public:
                 int64_t current = 0;
                 for (uint32_t b = 0; b < m->bucket_count; ++b) {
                     for (auto* e = m->buckets[b]; e; e = e->next) {
+                        if (isHiddenKey(e->key)) continue; // 同上：与 len 保持一致
                         if (current == idx) {
                             StringObject* keyObj = StringObject::create(e->key, &gc);
                             registers[keyReg] = Value::fromObject(static_cast<void*>(keyObj));
@@ -2619,6 +2846,43 @@ public:
     GarbageCollector& getGC() { return gc; }
     const GarbageCollector& getGC() const { return gc; }
 };
+
+// 从已 PUSH 好实参的调用栈上建帧并跳进函数体，返回新的 ip。
+//
+// 抽出来是因为 OP_CALL / OP_CALL_VALUE / OP_METHOD_CALL 三处的建帧逻辑本来就是
+// 同一套，只有「帧宽是 argc 还是 argc+1」这一个差别（方法调用把接收者也算一个
+// 实参）。三份拷贝意味着三处都得记得同步 —— 而这正是上一轮 op_get_elem 那类
+// 「改一处漏两处」的来源。
+//
+// 失败（栈溢出）时把 running 置 false 并返回 0，由调用方负责 return。
+// 必须定义在下面那批 #undef 之前：这里用到的 ip / frames / call_stack /
+// running 全是宏。
+inline uint8_t* VMOptimized::enterFunction(uint8_t fnIdx, uint8_t argc, uint8_t dst) {
+    const VMBase::FunctionEntry& fn = function_table[fnIdx];
+    const size_t caller_reg_base = cur->reg_base;
+    size_t depth = frames.size() + 1;
+    cur->enterFrame(depth);
+
+    CallFrame frame;
+    frame.return_ip = ip;
+    frame.frame_pointer = call_stack.size() - argc;
+    frame.dst_reg = dst;
+    frame.nlocals = fn.nlocals;
+    frame.reg_base = depth * eko::EkoTask::WINDOW;
+    frame.caller_reg_base = caller_reg_base;
+
+    for (uint8_t i = argc; i < fn.nlocals; ++i) {
+        call_stack.push_back(Value::fromNil());
+    }
+
+    frames.push_back(frame);
+    if (frames.size() > MAX_FRAMES) {
+        std::cerr << "Call stack overflow" << std::endl;
+        running = false;
+        return 0;
+    }
+    return bytecode + fn.entry;
+}
 
 // 收尾：解除对全局名字的重定向。
 // 必须做 —— ip / frames / running / registers 都是极常见的标识符，

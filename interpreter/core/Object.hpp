@@ -20,6 +20,24 @@ enum class ObjectType : uint8_t {
     TASK,     // 协程句柄
 };
 
+// `__` 开头的键是**语言内建的**，不是程序数据：不参与 print、range、len。
+//
+// 目前只有 `__type` 一个 —— class 实例靠它记着自己的类名（见
+// dispatchTypeTag）。语言里没有指针也没有 vtable，实例就是一个普通 map，
+// 唯一的类型线索就是这个保留键。把它藏起来，实例在用户眼里就等于
+// 「他自己写的那些字段的那个 map」，不会有半路冒出来的 `{__type: Idle}`。
+//
+// 用 `__` 前缀（Python 的 dunder 风格）而不是别的，是为了让用户自己造元数据时
+// 有个明确的「这块别碰」信号；真想读 `m["__type"]` 仍然读得到。
+// 与 backends/eko_runtime.h 里那份定义**同名同体**，靠同一个宏去重。
+// main.cpp 会同时 include 这两个头，两份 inline 同名定义在同一 TU 里是重定义错误，
+// 会让整个项目编译不过（2026-09-30 13:44 实测）。
+// 这里只加宏守卫，不动函数体 —— 两份实现本来就完全一致，谁先被 include 谁生效。
+#ifndef EKO_HIDDEN_KEY_DEFINED
+#define EKO_HIDDEN_KEY_DEFINED
+inline bool isHiddenKey(const char* k) { return k && k[0] == '_' && k[1] == '_'; }
+#endif
+
 // 8.3 VM 对象接入 GC：工厂函数在传入 gc 时改用 gc->allocateRaw 并把对象挂入 GC 链。
 // 仅前向声明：方法体（调用 gc.mark/allocateRaw）在 Object.cpp 中定义，避免与 GC.hpp 循环包含。
 class GarbageCollector;
@@ -157,6 +175,11 @@ struct MapObject : Object {
     Entry** buckets;
     uint32_t bucket_count;
     uint32_t entry_count;
+    // `__` 开头的内建键条数（目前只有 `__type`）。len / range 看到的
+    // 是 entry_count - hidden_count，所以「用户以为的 map」和真实存储差这一条。
+    // 单独记一个计数而不是每次 len 现场扫桶链，是为了不把 O(1) 的 len
+    // 退化成 O(n) —— set/remove 里顺手维护，代价是两次比较。
+    uint32_t hidden_count;
 
     static MapObject* create(uint32_t bucket_cap = 16) {
         size_t total = sizeof(MapObject) + bucket_cap * sizeof(Entry*);
@@ -169,6 +192,7 @@ struct MapObject : Object {
         obj->buckets = reinterpret_cast<Entry**>(obj + 1);
         obj->bucket_count = bucket_cap;
         obj->entry_count = 0;
+        obj->hidden_count = 0;
         for (uint32_t i = 0; i < bucket_cap; ++i) {
             obj->buckets[i] = nullptr;
         }
@@ -215,7 +239,13 @@ struct MapObject : Object {
         newEntry->next = buckets[idx];
         buckets[idx] = newEntry;
         entry_count++;
+        if (isHiddenKey(key)) hidden_count++;
     }
+
+    // 用户可见的条目数：len / range 用这个，而不是 entry_count。
+    // 差的那几条是 `__type` 这类内建键 —— 它们是语言的实现细节，不该
+    // 出现在「我这个 map 有几个东西」这个问题里。
+    uint32_t visibleCount() const { return entry_count - hidden_count; }
 
     // 字段名哈希（与 set/get 同算法），供内联缓存复用偏移。
     static inline uint32_t hashKey(const char* key) {
@@ -248,6 +278,7 @@ struct MapObject : Object {
         newEntry->next = buckets[idx];
         buckets[idx] = newEntry;
         entry_count++;
+        if (isHiddenKey(key)) hidden_count++;
         return &newEntry->value;
     }
 
@@ -276,6 +307,25 @@ struct MapObject : Object {
         return nullptr;
     }
 
+    // 只查不建：找不到返回 nullptr。
+    //
+    // 必须与 getSlot 分开。getSlot 找不到时会**建槽并插入一个 nil**，
+    // 那是写入该有的行为；但读取用它就出事了：
+    //     m := {"a": 1}
+    //     k := "zzz"
+    //     print(m[k])     // nil  ← 看着对
+    //     print(len(m))    // 2    ← 多了一条！
+    //     print(has(m,"zzz"))  // true ← 更糟，读操作把存在性改了
+    // 一个「读」把 map 改了，后面所有遍历/长度/has 的结果都跟着错。
+    // （op_get_elem 的 MAP 分支踩过这个坑，见 VMOptimized 同处注释。）
+    const Value* find(const char* key) const {
+        uint32_t idx = bucketIndex(key, bucket_count);
+        for (Entry* entry = buckets[idx]; entry; entry = entry->next) {
+            if (std::strcmp(entry->key, key) == 0) return &entry->value;
+        }
+        return nullptr;
+    }
+
     bool has(const char* key) const {
         uint32_t hash = 0;
         for (const char* p = key; *p; ++p) {
@@ -288,6 +338,42 @@ struct MapObject : Object {
                 return true;
             }
             entry = entry->next;
+        }
+        return false;
+    }
+
+    // 删除一个 key。返回是否真的删掉了东西（key 不存在返回 false）。
+    //
+    // 为什么要**摘链并释放**，而不是只把 entry->value 置 nil：
+    //   - 只置 nil 的话 entry 还挂在桶链上，entry_count 不变，
+    //     于是 len(m) 仍然算它 —— 「删了但长度没变」，是假删除。
+    //   - has() 也会继续返回 true。
+    // 两者都会让「删除成功」这个结论无法验证。
+    //
+    // 释放方式与 MapObject::create 分配的形态对应：
+    //   Entry 是 `new Entry()`，key 是 `new char[...]`，两者都不受 GC 管辖，
+    // 所以这里必须手动 delete。**不能**碰 entry->value —— 里面的对象
+    // 由 GC 自己管，摘掉这个引用之后它自然变成不可达，交给 GC 回收。
+    //
+    // （顺带说明：GC::sweep 释放整块 map 内存时并**不**回收 Entry/key，
+    // 那是既有泄漏，不是这里引入的。这里正常释放反而比那条路径干净。）
+    bool remove(const char* key) {
+        uint32_t idx = bucketIndex(key, bucket_count);
+        Entry** link = &buckets[idx];
+        while (*link) {
+            if (std::strcmp((*link)->key, key) == 0) {
+                Entry* dead = *link;
+                *link = dead->next;
+                // 顺序要紧：hidden_count 得在 delete 之前判完，key 得在
+                // delete[] 之前判完 —— 都是 use-after-free。
+                bool hidden = isHiddenKey(dead->key);
+                delete[] dead->key;
+                delete dead;
+                entry_count--;
+                if (hidden) hidden_count--;
+                return true;
+            }
+            link = &(*link)->next;
         }
         return false;
     }
@@ -488,6 +574,32 @@ inline const char* Value::typeName() const {
         }
     }
     return "unknown";
+}
+
+// ---- 方法分派（class / 方法）的数据模型支撑 ----
+
+// 方法分派用的类型标签。`Value::typeName()` 给的是**固有**类型
+// （string / array / map / int / ...），但 class 造出来的实例自带
+// `__type`，那个才是分派依据 —— 否则所有 class 实例都只会被当成普通
+// map，永远找不到自己的方法。
+//
+// 返回 std::string 而不是 const char*：`__type` 存在堆上的 StringObject 里，
+// 没有可长期持有的裸指针（对象会被 GC 搬走或回收）。
+inline std::string dispatchTypeTag(const Value& v) {
+    if (v.isObject()) {
+        Object* obj = static_cast<Object*>(v.getObject());
+        if (obj && obj->type == ObjectType::MAP) {
+            // 用 find 而不是 get：读一个不存在的 `__type` 不该顺手把槽建出来。
+            const Value* t = static_cast<const MapObject*>(obj)->find("__type");
+            if (t && t->isObject()) {
+                Object* so = static_cast<Object*>(t->getObject());
+                if (so && so->type == ObjectType::STRING) {
+                    return std::string(static_cast<StringObject*>(so)->c_str());
+                }
+            }
+        }
+    }
+    return v.typeName();
 }
 
 #endif

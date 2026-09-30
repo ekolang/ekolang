@@ -43,6 +43,8 @@ private:
 
     // 函数表与调用栈（5.2 / 5.3）
     std::vector<VMBase::FunctionEntry> function_table;
+    // 方法分派表：`ClassName::method` -> 函数表下标。见 VMBase::setMethodTable。
+    std::unordered_map<std::string, uint8_t> method_table;
     std::vector<Value> call_stack; // 实参 + 局部变量按槽存放
 
     GarbageCollector gc;
@@ -99,6 +101,11 @@ private:
     bool trace_ = false;   // 8.x 调试跟踪开关：为 true 时向 stderr 输出每条指令轨迹
 
     uint8_t readByte() { return *ip++; }
+
+    // 从已 PUSH 好实参的调用栈上建帧并跳进函数体，返回新的 ip。
+    // 定义在类外（switch 的 case 之间放不了成员函数定义）。
+    // 与 VMOptimized::enterFunction 同一套逻辑 —— 影子实现必须同步。
+    uint8_t* enterFunction(uint8_t fnIdx, uint8_t argc, uint8_t dst);
     uint16_t readShort() {
         uint16_t val = *ip++;
         val |= (*ip++) << 8;
@@ -123,6 +130,7 @@ public:
 
     void addConstant(const Value& val);
     void setFunctions(const std::vector<VMBase::FunctionEntry>& fns) override { function_table = fns; }
+    void setMethodTable(const std::unordered_map<std::string, uint8_t>& t) override { method_table = t; }
     size_t addFunctions(const std::vector<VMBase::FunctionEntry>& fns) override;
     void setGlobal(const std::string& name, const Value& val);
     Value getGlobal(const std::string& name);
@@ -860,6 +868,19 @@ inline int VM::run() {
                         }
                         break;
                     }
+                    if (obj->type == ObjectType::MAP) {
+                        // map 走「计算出来的 key」：与 VMOptimized 的 op_get_elem
+                        // MAP 分支保持一致。编译器只把字符串字面量当 map key
+                        // （OP_GET_FIELD），变量 key 会落到本指令，
+                        // 没有这个分支就一律 nil。详见 VMOptimized 同处注释。
+                        // 用 find（只查不建）—— getSlot 会建槽插入 nil，
+                        // 那会让「读」操作改变 len 和 has。
+                        MapObject* m = static_cast<MapObject*>(obj);
+                        std::string key = valueToString(registers[idxReg]);
+                        const Value* slot = m->find(key.c_str());
+                        registers[dst] = slot ? *slot : Value::fromNil();
+                        break;
+                    }
                 }
                 registers[dst] = Value::fromNil();
                 break;
@@ -890,6 +911,15 @@ inline int VM::run() {
                             }
                         }
                     }
+                    if (obj->type == ObjectType::MAP) {
+                        // map 走「计算出来的 key」：与 VMOptimized 的 op_set_elem
+                        // MAP 分支保持一致。`m[k] = v`（k 是变量）会落到本指令，
+                        // 没有这个分支就静默丢弃写入。
+                        // getSlot 是非 const 版，key 不存在时建槽并插入。
+                        MapObject* m = static_cast<MapObject*>(obj);
+                        std::string key = valueToString(registers[idxReg]);
+                        *m->getSlot(key.c_str()) = registers[valReg];
+                    }
                 }
                 break;
             }
@@ -906,9 +936,10 @@ inline int VM::run() {
                             static_cast<int64_t>(
                                 static_cast<ArrayObject*>(obj)->length));
                     } else if (obj->type == ObjectType::MAP) {
+                        // visibleCount：class 实例的 `__type` 是内建键，不计入
                         registers[dst] = Value::fromInt(
                             static_cast<int64_t>(
-                                static_cast<MapObject*>(obj)->entry_count));
+                                static_cast<MapObject*>(obj)->visibleCount()));
                     } else if (obj->type == ObjectType::STRING) {
                         registers[dst] = Value::fromInt(
                             static_cast<int64_t>(
@@ -977,6 +1008,107 @@ inline int VM::run() {
                 break;
             }
 
+            case OP_MAP_DELETE: { // delete(m, k)：真摘链，dst 拿到是否删掉
+                // 与 VMOptimized 的 op_map_delete 保持一致。
+                uint8_t dst = readByte();
+                uint8_t mapReg = readByte();
+                uint8_t keyReg = readByte();
+                Value val = registers[mapReg];
+                bool removed = false;
+                if (val.isObject()) {
+                    Object* obj = static_cast<Object*>(val.getObject());
+                    if (obj->type == ObjectType::MAP) {
+                        std::string key = valueToString(registers[keyReg]);
+                        removed = static_cast<MapObject*>(obj)->remove(key.c_str());
+                    }
+                }
+                registers[dst] = Value::fromBool(removed);
+                break;
+            }
+
+            case OP_MAKE_TYPE: { // 造 class 实例：空 map + 保留键 `__type`
+                uint8_t dst = readByte();
+                uint8_t nameIdx = readByte();
+                MapObject* obj = MapObject::create(4, &gc);
+                obj->set("__type", constants[nameIdx]);
+                registers[dst] = Value::fromObject(static_cast<void*>(obj));
+                break;
+            }
+
+            case OP_METHOD_CALL: { // 运行期按接收者类型分派（见 VMOptimized::op_method_call）
+                uint8_t dst = readByte();
+                uint8_t recvReg = readByte();
+                uint8_t nameIdx = readByte();
+                uint8_t argc = readByte();
+
+                std::string tag = dispatchTypeTag(registers[recvReg]);
+                std::string methodName;
+                {
+                    Object* so = static_cast<Object*>(constants[nameIdx].getObject());
+                    if (so && so->type == ObjectType::STRING) {
+                        methodName = static_cast<StringObject*>(so)->c_str();
+                    }
+                }
+                auto mit = method_table.find(tag + "::" + methodName);
+                if (mit == method_table.end()) {
+                    // 兜底：模块命名空间（`math.add` 存的是函数下标）。
+                    // 见 VMOptimized::op_method_call 里同一处的理由。
+                    bool handled = false;
+                    if (registers[recvReg].isObject()) {
+                        Object* robj =
+                            static_cast<Object*>(registers[recvReg].getObject());
+                        if (robj && robj->type == ObjectType::MAP) {
+                            const Value* slot = static_cast<const MapObject*>(robj)
+                                                    ->find(methodName.c_str());
+                            if (slot && slot->isInt()) {
+                                uint8_t modIdx = static_cast<uint8_t>(slot->getInt());
+                                if (modIdx < function_table.size()) {
+                                    // 接收者在实参**下面**（栈底那侧），
+                                    // pop_back() 摘的是最后一个实参。
+                                    call_stack.erase(call_stack.begin() +
+                                                     (call_stack.size() - argc - 1));
+                                    uint8_t* nip = enterFunction(modIdx, argc, dst);
+                                    if (!running) break;
+                                    ip = nip;
+                                    handled = true;
+                                }
+                            }
+                        }
+                    }
+                    if (handled) break;
+                    if (trace_) {
+                        std::cerr << "no method '" << methodName << "' on type '"
+                                  << tag << "'" << std::endl;
+                    }
+                    running = false;
+                    break;
+                }
+                uint8_t fnIdx = mit->second;
+                if (fnIdx >= function_table.size()) {
+                    if (trace_) {
+                        std::cerr << "OP_METHOD_CALL: bad function index #" << (int)fnIdx
+                                  << std::endl;
+                    }
+                    running = false;
+                    break;
+                }
+                const VMBase::FunctionEntry& fn = function_table[fnIdx];
+                if (fn.arity != argc + 1) {
+                    if (trace_) {
+                        std::cerr << "method " << tag << "::" << methodName
+                                  << " expects " << (int)fn.arity
+                                  << " args (incl. receiver), got "
+                                  << (int)(argc + 1) << std::endl;
+                    }
+                    running = false;
+                    break;
+                }
+
+                ip = enterFunction(fnIdx, argc + 1, dst);
+                if (!running) break;
+                break;
+            }
+
             case OP_HALT:
                 running = false;
                 break;
@@ -1001,6 +1133,32 @@ inline int VM::run() {
     }
 
     return 0;
+}
+
+// 建帧并跳转。与 VMOptimized::enterFunction 同一套逻辑（影子实现要同步）。
+inline uint8_t* VM::enterFunction(uint8_t fnIdx, uint8_t argc, uint8_t dst) {
+    const VMBase::FunctionEntry& fn = function_table[fnIdx];
+
+    CallFrame frame;
+    frame.return_ip = ip;
+    frame.frame_pointer = call_stack.size() - argc;
+    frame.dst_reg = dst;
+    frame.nlocals = fn.nlocals;
+
+    for (uint8_t i = argc; i < fn.nlocals; ++i) {
+        call_stack.push_back(Value::fromNil());
+    }
+
+    frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
+    std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
+
+    frames.push_back(frame);
+    if (frames.size() > MAX_FRAMES) {
+        if (trace_) std::cerr << "Call stack overflow" << std::endl;
+        running = false;
+        return 0;
+    }
+    return bytecode + fn.entry;
 }
 
 #endif

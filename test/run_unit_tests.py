@@ -5,8 +5,9 @@
 import os, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-EKO = os.path.join(HERE, "..", "interpreter", "ekoc.exe")
-EKO = os.path.abspath(EKO)
+# EKO_BIN 可覆盖编译器路径（主 exe 被别人的差分占用时换一个二进制用）
+EKO = os.path.abspath(os.environ.get("EKO_BIN")
+                      or os.path.join(HERE, "..", "interpreter", "ekoc.exe"))
 
 def strip_cr(s: str) -> str:
     return s.replace("\r", "")

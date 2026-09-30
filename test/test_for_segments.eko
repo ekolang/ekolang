@@ -1,0 +1,118 @@
+// ============================================================================
+// test_for_segments.eko —— 三段式 for 的空段（2026-09-30 修）
+// ----------------------------------------------------------------------------
+// Go 允许三段里的任意一段留空，eko 原先要求三段都非空：
+//     for ; i < 3; i = i + 1 { }   ❌ Variable ';' not declared
+//     for i := 0; ; i = i + 1 { }  ❌ Variable '=' not declared（指向 post 段的 =）
+//     for i := 0; i < 3; { }       ❌
+//
+// 报错全部指不到真正的原因：用户在那几列上什么都没写，
+// 而错误信息指向一个 `;` 或 `=`。这是最贵的一类缺陷 ——
+// 用户会以为是自己语法写错了，去加括号、加表达式，越改越错。
+//
+// 这个缺陷修过两次、每次只修一半：
+//   第一次只修了 Compiler::parseFor（编译器侧分段判空），语义分析侧没动 ——
+//     于是 `--skip-semantic` 能跑、正常跑不能，看起来像「已经修好了」。
+//   第二次补上 SemanticAnalyzer::analyzeFor 之后，仍然只对 init 空段有效，
+//     因为 analyzeShortVarDecl 会吃掉尾部的 ';'，而紧跟其后那句无条件的
+//     `if (SEMICOLON) pos++` 把 cond 段的分号也吃掉了。
+// 本文件把四种组合全列出来，任何一半回退都会立刻失败。
+// ============================================================================
+
+// ---- 1. init 段留空（变量在循环外声明）----
+func initEmpty() {
+  print("-- init 留空 --")
+  i := 0
+  for ; i < 3; i = i + 1 {
+    print("   i =", i)
+  }
+}
+
+// ---- 2. cond 段留空（靠 break 退出）----
+func condEmpty() {
+  print("-- cond 留空 --")
+  for i := 0; ; i = i + 1 {
+    print("   i =", i)
+    if (i >= 2) { break }
+  }
+}
+
+// ---- 3. post 段留空（手动推进）----
+func postEmpty() {
+  print("-- post 留空 --")
+  for i := 0; i < 3; {
+    print("   i =", i)
+    i = i + 1
+  }
+}
+
+// ---- 4. 三段都非空（对照组：本来就该能用，不能被改坏）----
+//
+// 注意 `for i := 0; ...` 里的 `i` 作用域**限于该循环**（与 Go 一致，
+// 两后端都如此），所以第二个循环要用另一个变量，不能接着用 i。
+func allPresent() {
+  print("-- 三段齐全（对照）--")
+  for i := 0; i < 3; i = i + 1 {
+    print("   i =", i)
+  }
+  var j = 0
+  for j = 0; j < 3; j = j + 1 {
+    print("   j =", j)
+  }
+}
+
+// ---- 5. 带括号形式（括号可有可无）----
+func withParen() {
+  print("-- 带括号 --")
+  i := 0
+  for (; i < 3; i = i + 1) { print("   i =", i) }
+  for (i := 0; ; i = i + 1) {
+    print("   k =", i)
+    if (i >= 2) { break }
+  }
+  for (i = 0; i < 3; i = i + 1) { print("   m =", i) }
+}
+
+// ---- 6. 嵌套：内外两层各自留空不同的段 ----
+func nested() {
+  print("-- 嵌套 --")
+  for i := 0; i < 2; i = i + 1 {
+    for ; i < 4; i = i + 1 {
+      print("   i =", i, "（内层把 i 推到 4）")
+    }
+    print("   外层收尾 i =", i)
+  }
+}
+
+// ---- 7. 空段循环里用 continue / break ----
+func emptySegLoopCtl() {
+  print("-- 空段 + continue/break --")
+  n := 0
+  for ; n < 10; n = n + 1 {
+    if (n % 2 == 0) { continue }
+    print("   奇数 n =", n)
+    if (n >= 7) { break }
+  }
+  print("   最终 n =", n)
+}
+
+// ---- 8. while 写法的等价物（说明为什么还是想要 for 空段）----
+// 「先判条件再执行」用 while 写不出来，只能用 `for ; cond; {}`。
+func infiniteUntil() {
+  print("-- for ; cond; {} 当 while 用 --")
+  i := 0
+  for ; i < 3; {
+    print("   step", i)
+    i = i + 1
+  }
+}
+
+initEmpty()
+condEmpty()
+postEmpty()
+allPresent()
+withParen()
+nested()
+emptySegLoopCtl()
+infiniteUntil()
+print("全部通过")

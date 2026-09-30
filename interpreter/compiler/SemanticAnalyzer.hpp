@@ -28,6 +28,15 @@ enum class TypeKind : uint8_t {
     MAP,
     FUNCTION,
     CLASS,
+    // 2026-09-30 新增。channel 类型。
+    //
+    // 为什么以前不需要：channel 表达式此前**从未**被语义分析过 ——
+    // `make(chan int, 1)` 里的 `chan` 走的是 default 分支（pos++），
+    // 后面的类型名被当成变量引用单独分析。`make(chan bool, 1)` 因此报
+    // 「Variable 'bool' not declared」，而 `make(chan int, 1)` 能过
+    // 只因为 int 恰好在内建转换函数表里。
+    // 现在 `chan` 在这里被当成类型，channel 表达式才有类型可言。
+    CHANNEL,
 };
 
 struct Symbol {
@@ -559,7 +568,11 @@ public:
                 return analyzeGo(tokens, pos);
 
             case TokenKind::CHAN:
-                return pos + 1; // 简化：跳过 chan 声明
+                // 语句位置的 `chan`：吃掉**整个**类型，不是只跳过 chan 这一个
+                // token。原实现是 `return pos + 1`，把类型名留在原地，
+                // 于是它被外层当成一个变量引用去查符号表 ->
+                // `var ch chan int` 报「Variable 'int' not declared」。
+                return skipTypeExpr(tokens, pos);
 
             case TokenKind::RANGE:
                 return pos + 1; // 简化：跳过 range
@@ -567,6 +580,80 @@ public:
             default:
                 return pos + 1;
         }
+    }
+
+    // ── 类型位置 ──────────────────────────────────────────────────
+    //
+    // 本语言里类型语法只有两种：`chan T` 与裸类型名。这里是**唯一**的实现，
+    // 三个调用点共用：`make` 的类型实参、`var` 的类型标注、`chan(T,n)` 字面量。
+    //
+    // 关键设计：**按 ekoIsTypeName 判定类型名，而不是「见标识符就吃」**。
+    // 这正是 `make(chan bool, 1)` 报「Variable 'bool' not declared」的根因：
+    // 此前根本没有类型位置的概念，`chan` 走 default 分支被跳过，
+    // 紧跟其后的 `bool` 就被当成一个待求值的变量引用，于是查符号表落空。
+    // （`int` / `float64` / `string` 能过，纯粹因为它们同时是内建转换函数。）
+    size_t skipTypeExpr(const std::vector<Token>& tokens, size_t pos) {
+        if (pos >= tokens.size()) return pos;
+
+        if (tokens[pos].kind == TokenKind::CHAN) {
+            size_t start = pos;
+            pos++;
+            // `chan(T, n)` 字面量：chan 后面跟的是 '(' 而不是类型名
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN) {
+                int depth = 0;
+                while (pos < tokens.size() && tokens[pos].kind != TokenKind::END) {
+                    if (tokens[pos].kind == TokenKind::LPAREN) depth++;
+                    else if (tokens[pos].kind == TokenKind::RPAREN) {
+                        depth--;
+                        if (depth == 0) { pos++; break; }
+                    }
+                    pos++;
+                }
+                return pos;
+            }
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER &&
+                ekoIsTypeName(tokens[pos].text)) {
+                pos++;
+            } else {
+                // chan 是关键字，一定是类型位置，所以这里必须给出可操作的报错，
+                // 而不是让后面的 token 继续被当成变量引用（那会报出
+                // 「Variable 'xxx' not declared」这种指不到问题的消息）。
+                addError("chan 后面必须跟一个类型名（int / string / bool …）",
+                         tokens[pos].line, tokens[pos].column);
+            }
+            (void)start;
+            return pos;
+        }
+
+        if (tokens[pos].kind == TokenKind::IDENTIFIER &&
+            ekoIsTypeName(tokens[pos].text)) {
+            pos++;
+        }
+        return pos;
+    }
+
+    // `var name` 之后是不是一个类型标注？
+    //
+    // 必须确认「标注后面是 = 或语句结束」再吃，否则 `var a b` 这种
+    // 本该报错的写法会被静默接受成「a 是 b 类型」。
+    bool atTypeAnnotation(const std::vector<Token>& tokens, size_t pos) const {
+        if (pos >= tokens.size()) return false;
+        auto endsDecl = [&](size_t at) {
+            if (at >= tokens.size()) return true;
+            TokenKind k = tokens[at].kind;
+            return k == TokenKind::ASSIGN || k == TokenKind::SEMICOLON ||
+                   k == TokenKind::END || k == TokenKind::RBRACE;
+        };
+        if (tokens[pos].kind == TokenKind::CHAN) {
+            // `var ch chan int = …`：chan、T 都要在，后面的那个才是判定点
+            return (pos + 2 < tokens.size() && endsDecl(pos + 2)) ||
+                   (pos + 2 >= tokens.size());
+        }
+        if (tokens[pos].kind == TokenKind::IDENTIFIER &&
+            ekoIsTypeName(tokens[pos].text)) {
+            return endsDecl(pos + 1);
+        }
+        return false;
     }
 
     size_t analyzeVarDecl(const std::vector<Token>& tokens, size_t pos) {
@@ -580,6 +667,17 @@ public:
 
         const Token& nameTok = tokens[pos];
         pos++;
+
+        // `var ch chan int` / `var x bool = true` 的可选类型标注。
+        //
+        // 标注**不产生运行期语义**（本语言是动态类型，类型由初始化器决定），
+        // 这里只是把它**吃掉**：此前 `var ch chan int` 里的 `int` 会被
+        // 当成初始化表达式去查符号表，于是报「Variable 'int' not declared」。
+        // atTypeAnnotation() 要求标注后面必须是 `=` 或语句结束，
+        // 所以 `var a = 1` / `var a` 两条既有路径一个 token 都不会被多吃。
+        if (atTypeAnnotation(tokens, pos)) {
+            pos = skipTypeExpr(tokens, pos);
+        }
 
         Symbol sym;
         sym.name = nameTok.text;
@@ -868,8 +966,35 @@ public:
         if (hasParen) pos++;
 
         if (pos < tokens.size() && tokens[pos].kind != TokenKind::LBRACE) {
-            if (tokens[pos].kind == TokenKind::VAR) {
+            // 三段**各自都允许为空**（Go 允许）。原来三段无条件丢给
+            // analyzeAssignment / analyzeExpression，一进空段就把 `;` 或 `{`
+            // 当成表达式/赋值目标去解析，报出来的是莫名其妙且指不到位置的
+            //   「Variable ';' not declared」（指向第 5 列的 `;`，而用户
+            //   在那一列上什么都没写）。
+            //
+            // 编译器侧（Compiler::parseFor）早就分段判空修好了，只差语义分析这一侧，
+            // 于是 `--skip-semantic` 能跑、正常跑不能 —— 表现为「编译器已修好」
+            // 的假象。详见 13 步文档 §4.5。
+            //
+            // 判空只加在每段的**入口**，非空路径一个字节不动。
+
+            // init 段：`for ; cond; update {` —— 空段只吃掉 ';'，不解析
+            //
+            // 注意四条分支对**尾部分号**的处理不一样，这里不能统一写
+            // 「解析完再 if (SEMICOLON) pos++」：
+            //   analyzeVarDecl      —— 不吃 ';'
+            //   analyzeAssignment   —— 不吃 ';'
+            //   analyzeShortVarDecl —— **吃掉了尾部的 ';'**
+            // 原来那一句无条件 pos++ 是按前两者写的。碰到 `for i := 0; ; i = i + 1`
+            // 这种空 cond 时，init 已经把第一�� ';' 吃掉了，再 pos++ 就把
+            // **cond 段的 ';'** 吃掉，于是 cond 被拿去解析 post 段的 `i`，
+            // 报错落在 post 的 '=' 上：「Variable '=' not declared」——
+            // 错误信息既不指向真正的原因（空 cond），也不指向出问题的段。
+            if (tokens[pos].kind == TokenKind::SEMICOLON) {
+                pos++;                                     // 空段：吃掉本段的分号
+            } else if (tokens[pos].kind == TokenKind::VAR) {
                 pos = analyzeVarDecl(tokens, pos);
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) pos++;
             } else if (tokens[pos].kind == TokenKind::IDENTIFIER &&
                        pos + 1 < tokens.size() &&
                        tokens[pos + 1].kind == TokenKind::COLON_ASSIGN) {
@@ -879,21 +1004,27 @@ public:
                 // declare()，紧接着的条件表达式引用 i 就报
                 // "Variable 'i' not declared"（只有 `for (var i = 0; ...)`
                 // 那条路能用，因为 analyzeVarDecl 会 declare）。
-                pos = analyzeShortVarDecl(tokens, pos);
+                pos = analyzeShortVarDecl(tokens, pos);     // 已含尾部分号
             } else {
                 pos = analyzeAssignment(tokens, pos);
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) pos++;
+            }
+
+            // cond 段：`for init; ; update {` —— 空段不解析
+            if (pos < tokens.size() && tokens[pos].kind != TokenKind::SEMICOLON) {
+                TypeKind condType = TypeKind::UNKNOWN;
+                pos = analyzeExpression(tokens, pos, condType);
             }
             if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
                 pos++;
             }
 
-            TypeKind condType = TypeKind::UNKNOWN;
-            pos = analyzeExpression(tokens, pos, condType);
-            if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
-                pos++;
+            // post 段：`for init; cond; {` —— 空段不解析
+            if (pos < tokens.size() && tokens[pos].kind != TokenKind::SEMICOLON &&
+                tokens[pos].kind != TokenKind::LBRACE &&
+                tokens[pos].kind != TokenKind::RPAREN) {
+                pos = analyzeAssignment(tokens, pos);
             }
-
-            pos = analyzeAssignment(tokens, pos);
             if (hasParen && pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
                 pos++;
             }
@@ -981,6 +1112,27 @@ public:
                 }
             } else if (tokens[pos].kind == TokenKind::LBRACKET) {
                 pos++;
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::COLON) {
+                    // 出现在**赋值左侧**的切片：`a[1:2] = v`。
+                    // 这不是合法的赋值目标（切出的是新容器，改它没有意义），
+                    // 所以明确报错，而不是把它当普通下标跳过去 ——
+                    // 那样会留下 ':' 让后面的解析整体错位，
+                    // 报出来的位置和真正的问题对不上。
+                    addError("不能给切片赋值", tokens[pos].line,
+                             tokens[pos].column);
+                    // 仍然把这一段吃完，好让恢复点落在语句边界。
+                    pos++;
+                    if (pos < tokens.size() &&
+                        tokens[pos].kind != TokenKind::RBRACKET) {
+                        TypeKind highType = TypeKind::UNKNOWN;
+                        pos = analyzeExpression(tokens, pos, highType);
+                    }
+                    if (pos < tokens.size() &&
+                        tokens[pos].kind == TokenKind::RBRACKET) {
+                        pos++;
+                    }
+                    break;
+                }
                 TypeKind indexType = TypeKind::UNKNOWN;
                 pos = analyzeExpression(tokens, pos, indexType);
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::RBRACKET) {
@@ -989,6 +1141,35 @@ public:
             } else {
                 break;
             }
+        }
+
+        // 自增/自减作为语句：`i++` / `i--`
+        //
+        // 这里原来什么都没有，于是 `i++` 是**侥幸**能跑的：
+        // analyzeAssignment 查完名字、发现下一个 token 既不是赋值也不是 ';'，
+        // 就把位置留在 `++` 上返回；块级语句循环再把 `++` 当不认识的 token
+        // 逐个跳过。语句级 `i++` 因此碰巧正确。
+        //
+        // 但 `for` 的 update 段要求返回位置**精确落在循环体的 `{` 上**，
+        // 留在 `++` 上就整个错位：`for i := 0; i < n; i++ {` 会被解析成
+        // update 段是 `i`（没有运算符），后面 `++ { ... }` 全部当噪声，
+        // 最终报出一个指向别处的
+        //     错误 [6:20]: Variable 'i' not declared
+        // —— 行 6 列 20 是分号，'i' 却在别处。
+        //
+        // native 侧（parser + AST）四个 ++/-- 写法全都正确，所以这是
+        // 语义分析侧独有的缺陷。语义分析此前对 PLUS_PLUS / MINUS_MINUS
+        // 的出现次数是 0。
+        if (pos < tokens.size() &&
+            (tokens[pos].kind == TokenKind::PLUS_PLUS ||
+             tokens[pos].kind == TokenKind::MINUS_MINUS)) {
+            if (!sym) {
+                // 已在上面报过 "not declared"
+            } else if (sym->kind == SymbolKind::CONSTANT) {
+                addError("Cannot assign to constant '" + nameTok.text + "'",
+                         nameTok.line, nameTok.column);
+            }
+            pos++;
         }
 
         // 赋值运算符：= 或复合赋值 (+= -= *= /=)
@@ -1251,10 +1432,27 @@ public:
                 pos++;
                 break;
 
+            case TokenKind::CHAN:
+                // `chan T` / `chan(T, n)` —— 这是**类型**，不是变量引用。
+                //
+                // 此前没有这个 case：CHAN 落到下面的 default 只 pos++，
+                // 紧跟其后的类型名随后被 analyzeExpression 当成变量引用
+                // 独立分析，于是 `make(chan bool, 1)` 报
+                // 「Variable 'bool' not declared」（int/float64/string 能过
+                // 只因为它们同时是内建转换函数）。
+                pos = skipTypeExpr(tokens, pos);
+                type = TypeKind::CHANNEL;
+                break;
+
             case TokenKind::IDENTIFIER: {
                 // 内置函数不报未声明错误。判定复用 core/Builtins.hpp 的唯一清单，
                 // 保证「编译器认为是内置」与「语义分析认为已声明」永远一致。
-                if (!ekoIsBuiltin(tok.text)) {
+                //
+                // 类型名同样不报未声明：它是一个**类型标注**，
+                // 不是对某个变量的引用。判据是 ekoIsTypeName（类型表），
+                // 与上面那份内建函数表**刻意分开** —— 两者历史上是同一份，
+                // 于是「哪些名字算类型」被「哪些名字能当函数调」意外决定了。
+                if (!ekoIsBuiltin(tok.text) && !ekoIsTypeName(tok.text)) {
                     Symbol* sym = current_scope->find(tok.text);
                     if (!sym) {
                         addError("Variable '" + tok.text + "' not declared", tok.line, tok.column);
@@ -1304,8 +1502,21 @@ public:
                 type = TypeKind::UNKNOWN;
             } else if (tokens[pos].kind == TokenKind::LBRACKET) {
                 pos++;
-                TypeKind indexType = TypeKind::UNKNOWN;
-                pos = analyzeExpression(tokens, pos, indexType);
+                // 切片的 low **可以省略**（`a[:2]`），所以不能无条件直接
+                // analyzeExpression —— 那样会在 ':' 上走错分支。
+                // 与 Compiler::parseIndexPostfix 里那段同样的判定顺序。
+                if (pos < tokens.size() && tokens[pos].kind != TokenKind::COLON) {
+                    TypeKind indexType = TypeKind::UNKNOWN;
+                    pos = analyzeExpression(tokens, pos, indexType);
+                }
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::COLON) {
+                    pos++;                       // 消费 ':'
+                    if (pos < tokens.size() &&
+                        tokens[pos].kind != TokenKind::RBRACKET) {
+                        TypeKind highType = TypeKind::UNKNOWN;
+                        pos = analyzeExpression(tokens, pos, highType);
+                    }
+                }
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::RBRACKET) {
                     pos++;
                 }

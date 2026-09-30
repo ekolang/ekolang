@@ -1,0 +1,34 @@
+== 1 同一内在状态拿到同一对象 ==
+  a == b            -> true
+  a == 另一个 size  -> false
+  经 a 加 uses 后 b  -> 1
+== 2 共享收益 ==
+  再调 100 次 created 增量 -> 0
+  池里对象数                -> 2
+  （增量为 0：100 次调用没造出任何新对象）
+== 3 外在状态隔离 ==
+   draw(serif,10,20,red)
+   draw(serif,30,40,blue)
+== 4 错误写法：外在状态污染共享对象 ==
+  第一次用 red  -> draw(serif,red)
+  第二次用 blue -> draw(serif,blue)
+  再取一个看它记得的 -> blue
+  （上两行都该是 blue —— 说明 red 被覆盖了，这就是 bug）
+== 5 map 当 key 走内容相等 ==
+  k1 == k2（身份）      -> false
+  用 k2 查 reg（内容）   -> SHARED
+  内容不同则查不到       -> nil
+== 6 改 key 内容 -> 该 key 失效（条目仍在）==
+  改后用 stale 查        -> nil
+  用旧内容 {n:1} 查     -> V1
+  用新内容 {n:2} 查     -> nil
+  （所以 §0 用字符串 key：字符串内容不可变，天然没有这个问题）
+== 7 key 函数必须手写 ==
+  KeyOf(mono,12) -> mono:12
+  KeyOf(mono,14) -> mono:14
+  （字符串 key 天然不可变，所以 §6 的孤儿问题不会出现）
+== 8 key 漏字段 -> 撞车 ==
+  mono/12 建好后取 mono/14 -> 12
+  （上面是 12：mono/14 拿到了 mono/12 的对象，静默出错）
+  正确写法 KeyOf 两者不撞 -> mono:12 vs mono:14
+done

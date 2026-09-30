@@ -81,6 +81,27 @@ enum Opcode : uint8_t {
 
     OP_HAS = 0x90, // 7.4 容器区分：检测 map 是否含 key（与「值为 nil」区分）
 
+    // delete(m, k)：摘掉 map 里的一个 key。
+    //
+    // 为什么不复用 OP_SET_FIELD 写 nil：那只是「把这个 key 的值改成 nil」，
+    // entry 还挂在桶链上，len(m) 和 has(m, k) 都不变 —— 是假删除。
+    // 真删除必须摘链，所以需要一条独立指令。
+    OP_MAP_DELETE = 0x91,
+
+    // ---- 方法（class 方法的运行期分派）----
+    //
+    // 语言里现在**有**方法了，但数据模型里没有「对象」：没有指针、没有
+    // vtable、没有字段布局。所以一个实例就是一个普通 map，靠一个保留键
+    // `__type` 记着自己的类名；方法表是「Type.method -> 函数下标」。
+    //
+    // OP_MAKE_TYPE dst typeNameIdx：造一个实例（等价于调用类构造器）。
+    //   键 "__type" 存类名。`__` 开头的键**不参与** print / range / 遍历
+    //   （见 Object.hpp），所以它不会污染输出。
+    OP_MAKE_TYPE = 0x92,
+    // OP_METHOD_CALL dst recvReg nameIdx argc：按接收者的运行期类型分派。
+    //   栈上已 PUSH 了 recv + argc 个实参，函数把它们当 locals[0..argc]。
+    OP_METHOD_CALL,
+
     // Go 风格特性
     OP_PANIC = 0xA0,        // panic(val)
     OP_RECOVER,             // recover() -> 恢复 panic 的值

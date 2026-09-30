@@ -168,22 +168,27 @@ def make_baseline(dest_dir):
 
 
 def gen_cpp(probe, workdir):
-    """AOT the probe once and keep the generated C++ (same code for both builds)."""
+    """AOT the probe once and keep the generated C++ (same code for both builds).
+
+    产物不再落在 test/<probe>.gen.cpp，而是由 --artifacts 指定的位置（不加这个
+    开关就是 <系统临时目录>/eko-native-<pid>/，见 main.cpp 的 nativeArtifactDir）。
+    直接把 workdir 交给 --artifacts，于是这里恰好得到一个 <probe>.gen.cpp，
+    不用再猜路径、也不用去正则解析 ekoc 的中文输出（消息一改就静默失效）。
+
+    --emit-cpp 会在写完 .gen.cpp 之后立刻返回，根本不会去跑 g++，所以目录里
+    不会多出 .native.exe。而 --artifacts 指定时 ekoc 不删任何东西，所以这里
+    也不需要清理。
+    """
     cpp = os.path.join(workdir, probe + '.gen.cpp')
     r = subprocess.run([EKOC, '--target=native', '--emit-cpp', '--keep-cpp',
-                        '--no-cache', os.path.join('test', probe + '.eko')],
+                        '--artifacts', workdir, '--no-cache',
+                        os.path.join('test', probe + '.eko')],
                        capture_output=True, timeout=600, cwd=ROOT)
-    produced = os.path.join(ROOT, 'test', probe + '.gen.cpp')
-    if r.returncode != 0 or not os.path.exists(produced):
+    if r.returncode != 0 or not os.path.exists(cpp):
         sys.stdout.buffer.write(('AOT failed for %s:\n' % probe).encode())
+        sys.stdout.buffer.write(('  期望产物: %s\n' % cpp).encode('ascii', 'backslashreplace'))
         sys.stdout.buffer.write(r.stderr.decode('utf-8', 'replace')[:2000].encode('ascii', 'backslashreplace'))
         sys.exit(1)
-    shutil.copyfile(produced, cpp)
-    os.remove(produced)
-    for junk in (probe + '.native.exe',):
-        j = os.path.join(ROOT, 'test', junk)
-        if os.path.exists(j):
-            os.remove(j)
     return cpp
 
 

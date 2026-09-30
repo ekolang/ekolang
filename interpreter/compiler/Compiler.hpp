@@ -38,6 +38,18 @@ private:
     std::vector<FunctionInfo> functions;
     std::unordered_map<std::string, uint8_t> functionIndex; // name -> functions 下标
 
+    // 方法分派表：`ClassName::method` -> functions 下标。
+    //
+    // 为什么键里用 `::` 而不是函数名里那个 `.`：`Class.method` 同时也是
+    // 函数的注册名，而 `Class.method` 和 `ClassX.method` 这类名字在
+    // `A::B` 与 `A.B` 混用时可能撞车（`class A` + `class A::B`）。
+    // 分派表是给人看的、注册名是给编译器用的，两套命名空间分开更省心。
+    //
+    // 这张表是**运行期动态分派**的全部依据：接收者的类型是数据里带的
+    // （map 的 `__type` 键），编译器在调用点**不知道**它是哪个类，
+    // 所以没法静态解析成函数下标，只能把表交给运行期。
+    std::unordered_map<std::string, uint8_t> methodIndex_;
+
     // 当前正在编译的函数的局部变量/形参作用域（5.3）
     struct Scope {
         std::unordered_map<std::string, uint8_t> locals; // 名字 -> 局部槽
@@ -417,6 +429,11 @@ private:
         functions.push_back(info);
         functionIndex[fullName] = idx;
         functionUpvalues.push_back({});
+        // 记进方法表：`Class.method -> 函数下标`。
+        // 运行期 OP_METHOD_CALL 拿接收者的 `__type` 当类名拼出同样的键来查。
+        // （函数下标是字节码里的整数，不是名字 —— 所以这张表必须由编译器
+        //  在**编译期**建好，不能等运行期再按名字找函数。）
+        methodIndex_[className + "::" + nameTok.text] = idx;
 
         Scope saved = scope;
         scopeChain.push_back(saved);
@@ -441,10 +458,26 @@ private:
     }
 
     // 7.7 类定义（class 已由调用方消费）
+    //
+    // 这里做两件事，缺一不可：
+    //
+    //  1. **登记构造器**。`class Idle { ... }` 之后 `Idle()` 能造出一个实例。
+    //     之前 class 只是个空壳 —— 声明完什么都不产生，连符号都没有，
+    //     于是 `Idle()` 报 Variable 'Idle' not declared。构造器本体是编译器
+    //     现生成的一小段字节码：MAKE_TYPE + RETURN。
+    //
+    //  2. **收集方法**。parseMethod 把每个方法注册成 `Idle.Go` 这样的名字，
+    //     同时把 `Idle.Go -> 函数下标` 记进 methodIndex_，供运行期分派。
+    //     方法本体是普通函数，接收者占 locals[0]。
     inline void parseClassDef() {
         Token nameTok = nextToken(); // 类名（IDENTIFIER）
         if (nameTok.kind != TokenKind::IDENTIFIER) return;
         if (nextToken().kind != TokenKind::LBRACE) return; // 类体 '{'
+
+        // 登记构造器，让 `Idle()` 能用。prescanGlobals 整块跳过 class 声明、
+        // 也不登记类名，但构造器进的是 functionIndex 而不是 globalNames_ ——
+        // 表达式里的标识符归 parseFactor 管，不走预扫描，所以不需要额外登记。
+        registerTypeConstructor(nameTok.text);
 
         while (pos < tokens.size()) {
             Token t = nextToken();
@@ -457,6 +490,55 @@ private:
                 parseStatement();
             }
         }
+    }
+
+    // 为类 C 生成一个零参构造器函数 C，使 `x := C()` 造出带 `__type: "C"` 的实例。
+    //
+    // 生成的是真实字节码（MAKE_TYPE + RETURN）而不是内建特判，所以
+    // 构造器能像任何函数一样出现在 prescan / 前向引用 / 函数表里。
+    // arity = 0：语言没有带参数的构造器（`new C{...}` 是空壳）。
+    void registerTypeConstructor(const std::string& typeName) {
+        // 预扫描可能已经给这个名字留了占位槽（为了前向引用，见 prescanGlobals）。
+        // 那时要**回填同一个槽**，不能新 push 一个 —— 新 push 会让下标错位，
+        // 已经按旧下标发射的调用就打到别的函数上去了。
+        //
+        // 判据与 parseFunctionDef 一致：占位槽的 entry 恒为 0，且名字相符。
+        auto reserved = functionIndex.find(typeName);
+        bool hasReserved = reserved != functionIndex.end() &&
+                           reserved->second < functions.size() &&
+                           functions[reserved->second].entry == 0 &&
+                           functions[reserved->second].name == typeName;
+        if (reserved != functionIndex.end() && !hasReserved) return; // 已有真身
+
+        emit(OP_JUMP); emit(0); emit(0);
+        size_t jumpPos = bytecode.size() - 2;
+        uint16_t entry = static_cast<uint16_t>(bytecode.size());
+
+        uint8_t idx = hasReserved ? reserved->second
+                                  : static_cast<uint8_t>(functions.size());
+        FunctionInfo info;
+        info.name = typeName;
+        info.entry = entry;
+        info.arity = 0;
+
+        // 构造函数体：MAKE_TYPE 造实例，RETURN 交回去
+        uint8_t r = allocReg();
+        emit(OP_MAKE_TYPE);
+        emit(r);
+        emit(addStringConstant(typeName));
+        emit(OP_RETURN);
+        emit(r);
+
+        info.nlocals = 1;
+        info.upvalueCount = 0;
+        if (hasReserved) {
+            functions[idx] = info;   // 占位槽就地转正，名字和下标都不动
+        } else {
+            functions.push_back(info);
+            functionIndex[typeName] = idx;
+            functionUpvalues.push_back({});
+        }
+        patchJump(jumpPos);
     }
 
     // ---- 表达式解析 ----
@@ -646,21 +728,23 @@ private:
     uint8_t parseIndexPostfix(uint8_t base) {
         while (peek().kind == TokenKind::LBRACKET || peek().kind == TokenKind::DOT) {
             if (peek().kind == TokenKind::DOT) {
-                // 字典成员访问：base.field → GET_FIELD
+                // 字典成员访问 / 方法调用：base.field 或 base.method(args)
                 nextToken(); // 消费 '.'
                 if (peek().kind != TokenKind::IDENTIFIER) break;
                 std::string field = nextToken().text;
-                uint8_t keyIdx = addStringConstant(field);
-                uint8_t dst = allocReg();
-                emit(OP_GET_FIELD);
-                emit(dst);
-                emit(base);
-                emit(static_cast<uint8_t>(keyIdx));
-                base = dst;
-                // 方法调用：base.method(args)?
+
                 if (peek().kind == TokenKind::LPAREN) {
+                    // **方法调用**。注意这里必须在读字段**之前**判断：
+                    // 之前是先 OP_GET_FIELD 读出 `base.field` 再 OP_CALL_VALUE
+                    // 把它当函数值调用 —— 而语言里没有一等函数值，所以那条路
+                    // 必然走到 `OP_CALL_VALUE: non-integer function index`。
+                    // 既然 map 里本来也存不了函数，`.field(...)` 只可能是方法，
+                    // 判定放在这里没有歧义可言。
                     nextToken(); // 消费 '('
                     uint8_t argc = 0;
+                    // 接收者占 locals[0]，所以**先**把它 PUSH 上去，
+                    // 顺序不能和后面的实参调换。
+                    emit(OP_PUSH); emit(base);
                     while (peek().kind != TokenKind::RPAREN && peek().kind != TokenKind::END) {
                         uint8_t argReg = parseExpression();
                         emit(OP_PUSH); emit(argReg);
@@ -669,24 +753,42 @@ private:
                     }
                     nextToken(); // 消费 ')'
                     uint8_t callDst = allocReg();
-                    emit(OP_CALL_VALUE); emit(callDst); emit(base); emit(argc);
+                    emit(OP_METHOD_CALL);
+                    emit(callDst);
+                    emit(base);                        // 接收者寄存器（取类型标签用）
+                    emit(addStringConstant(field));      // 方法名
+                    emit(argc);                         // 显式实参个数（不含接收者）
                     base = callDst;
+                    continue;
                 }
-                continue;
-            }
-            nextToken(); // 消费 '['
-            if (peek().kind == TokenKind::STRING) {
-                // 字典字段访问：m["k"]
-                std::string key = nextToken().text;
-                if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
-                uint8_t keyIdx = addStringConstant(key);
+
+                uint8_t keyIdx = addStringConstant(field);
                 uint8_t dst = allocReg();
                 emit(OP_GET_FIELD);
                 emit(dst);
                 emit(base);
                 emit(static_cast<uint8_t>(keyIdx));
                 base = dst;
-            } else {
+                continue;
+            }
+            nextToken(); // 消费 '['
+            // 这里**曾经**有一个「下一个 token 是字符串字面量 ⇒ 当作 map 的
+            // 完整 key」的快捷分支（走 OP_GET_FIELD + 常量下标）。它是个
+            // 陷阱：判定只看**第一个** token，于是任何一个**以字符串字面量
+            // 开头**的表达式都会被误判成「key 就是这个字面量」：
+            //
+            //     m["a"]          ✅ 侥幸正确
+            //     m["a" + "b"]    ❌ 把 "+" 当成「容错」吃掉，剩下 "b"] 落在
+            //                        语句层，报 unexpected token ']'
+            //     m["k" + suffix] ❌ 同上
+            //
+            // 报错点在 `]`、真正的原因在 `+`，隔了好几个字符，很难对上；
+            // 而且它只影响 VM，native（走 parser/ast）是对的。
+            //
+            // 修法：**删掉这个快捷分支**，一律按表达式解析下标，由 VM 的
+            // op_get_elem 按对象实际类型分派（MAP 分支见 VMOptimized）。
+            // 代价是 `m["a"]` 从常量下标查表变成「先算出字符串再查表」，
+            // 慢一点但语义统一 —— 而正确性优先。
                 // `a[low:high]` 切片。OP_SLICE_EXPR 一直存在于 Opcode.hpp 和
                 // VMOptimized 的 dispatch 表里，但**从来没有被发射过** ——
                 // 也没有 AST 节点、没有 parser 产出，所以那条实现是死代码。
@@ -735,14 +837,14 @@ private:
                     nextToken(); // 消费 ']' 以便恢复
                     continue;
                 }
-                if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
-                uint8_t dst = allocReg();
-                emit(OP_GET_ELEM);
-                emit(dst);
-                emit(base);
-                emit(lowReg);
-                base = dst;
-            }
+            if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
+            uint8_t dst = allocReg();
+            // 统一走 OP_GET_ELEM：map / slice / string 由 VM 按对象实际类型分派。
+            emit(OP_GET_ELEM);
+            emit(dst);
+            emit(base);
+            emit(lowReg);
+            base = dst;
         }
         return base;
     }
@@ -947,8 +1049,23 @@ private:
             emit(dst);
             emit(0); // 0 个字段
         } else if (name == "delete" && argRegs.size() >= 2) {
-            // delete(map, key) - 简化实现
-            // 暂不实现
+            // delete(map, key) -> bool：真摘掉这个 key，返回是否删掉了。
+            //
+            // 之前这里是**一个空分支**（分支体只有两行注释），于是
+            //     delete(m, "a")
+            // 编译成什么都不发 —— 不报错、不删、也没有返回值。
+            // 编译器在调用位置已经把 dst 分配出去了，dst 里留着上一个
+            // 表达式的残值，所以 `x := delete(m,"a")` 还会拿到一个
+            // **来路不明的值**。静默空操作比报错危险得多：key 名写错、
+            // 变量名写错，全部无声通过。
+            //
+            // 用独立的 OP_MAP_DELETE 而不是「SET_FIELD 写 nil」：后者
+            // 只是把值改成 nil，entry 仍挂在桶链上，len(m) 与 has(m,k)
+            // 都不变 —— 是假删除。
+            emit(OP_MAP_DELETE);
+            emit(dst);
+            emit(argRegs[0]);
+            emit(argRegs[1]);
         } else if (name == "cap" && argRegs.size() >= 1) {
             // cap(slice) - 返回容量
             emit(OP_LEN); // 简化：用 len 代替 cap
@@ -1370,6 +1487,44 @@ private:
     }
 
     // Go 风格 switch 语句
+    // switch 的 case/default 体：吃**连续**语句，直到下一个 case/default/`}`。
+    //
+    // 原来这里调的是 parseBlockOrStatement()，它无花括号时只吃**一条**语句。
+    // 多出来的语句会落回 parseSwitch 的 else 分支 `pos--` —— 那个分支既不消费
+    // token 也不报错，于是外层 while 永远转下去，**编译器挂死**（不是运行期死循环，
+    // 是 ekoc 进程自己不出声）。
+    //
+    // 最小复现：`default:` 下面写两条语句就必挂：
+    //     default:
+    //       print("未知")     ← 这条被 parseBlockOrStatement 吃掉
+    //       return false      ← 这条落进 else 分支 → 挂死
+    // 加一对花括号（`default: { ... }`）就能过，所以现象很像「语法不支持」，
+    // 实际是编译器死循环。test_state_machine.eko 的 dispatch() 就是这个形状，
+    // 整个文件编译不出来（VM 侧表现为跑 30s 无任何输出）。
+    inline void parseSwitchBody() {
+        Token t = nextToken();
+        if (t.kind == TokenKind::LBRACE) {
+            parseBlock();
+            return;
+        }
+        pos--;
+        // 进度守卫：parseStatement() 若因为不认识的 token 而一个 token 都没吃，
+        // 这里必须退出，否则换成另一种形态的同一个死循环。
+        while (pos < tokens.size()) {
+            TokenKind k = peek().kind;
+            if (k == TokenKind::CASE || k == TokenKind::DEFAULT ||
+                k == TokenKind::RBRACE || k == TokenKind::END) {
+                break;
+            }
+            size_t before = pos;
+            parseStatement();
+            if (pos == before) {
+                reportError("case/default 分支里无法解析的 token");
+                break;
+            }
+        }
+    }
+
     inline void parseSwitch() {
         if (nextToken().kind != TokenKind::LPAREN) return;
         uint8_t cond = parseExpression();
@@ -1401,7 +1556,7 @@ private:
                 emit(0); emit(0);
                 falseJumps.push_back(bytecode.size() - 2);
 
-                parseBlockOrStatement();
+                parseSwitchBody();
                 emitJump(OP_JUMP);
                 exitJumps.push_back(bytecode.size() - 2);
             } else if (tok.kind == TokenKind::DEFAULT) {
@@ -1412,9 +1567,12 @@ private:
                 falseJumps.clear();
 
                 if (nextToken().kind != TokenKind::COLON) pos--;
-                parseBlockOrStatement();
+                parseSwitchBody();
             } else {
-                pos--;
+                // 不是 case/default/}/END，却也没被任何分支消费 —— 必须报错退出，
+                // 光 pos-- 会让这个 while 空转（死循环）。见 parseSwitchBody 的注释。
+                reportError("switch 里出现非法的 token");
+                break;
             }
         }
 
@@ -1815,16 +1973,46 @@ private:
         }
 
         // Standard for (init; cond; update) loop
+        //
+        // 三段**都允许为空**（Go 允许；eko 原先不允许，见 13 步文档 §4.5）。
+        // 原来三段无条件丢给 parseStatement() / parseExpression()，一进空段就拿
+        // ';' 当表达式去解析，报出来的是莫名其妙的「Variable ';' not declared」。
+        // 现在每段先 peek() 判一下是不是分隔符，是就跳过 —— **只在三段各自的
+        // 入口处加判空，不改动非空路径**，所以已有写法一个字节都不受影响。
         restorePos(sp);
         Token firstTk = peek();
         bool hasParen = (firstTk.kind == TokenKind::LPAREN);
         if (hasParen) nextToken(); // 消费 '('
-        parseStatement();                                    // init（自带 ';'）
+
+        // init 段：`for ; cond; update { }` —— 空段只消费 ';'，不解析语句
+        if (peek().kind == TokenKind::SEMICOLON) {
+            nextToken();
+        } else {
+            parseStatement();                                // init（自带 ';'）
+        }
         size_t loopStart = bytecode.size();
-        uint8_t cond = parseExpression();
+
+        // cond 段：`for init; ; update { }` —— 空段等价于恒真。
+        // isTrue() 对 bool 走 as_bool 分支（Value.hpp:78），所以直接发 true。
+        uint8_t cond;
+        if (peek().kind == TokenKind::SEMICOLON) {
+            cond = allocReg();
+            emit(OP_LOAD_CONST);
+            emit(cond);
+            emit(addConstant(Value::fromBool(true)));
+        } else {
+            cond = parseExpression();
+        }
         if (nextToken().kind != TokenKind::SEMICOLON) pos--; // ';'
+
+        // update 段：`for init; cond; { }` —— 空段不发射任何东西，
+        // 于是 updateCode 为空，continue 的落点自然落回循环头。
         size_t updateStart = bytecode.size();
-        parseStatement();                                    // update（停在 ')' 或 '{'）
+        if (peek().kind != TokenKind::SEMICOLON &&
+            peek().kind != TokenKind::LBRACE &&
+            peek().kind != TokenKind::RPAREN) {
+            parseStatement();                                // update（停在 ')' 或 '{'）
+        }
         std::vector<uint8_t> updateCode(bytecode.begin() + updateStart, bytecode.end());
         bytecode.resize(updateStart);
         if (hasParen) {
@@ -2055,26 +2243,47 @@ private:
         // 注意：调用方（parseStatement 的 IDENTIFIER 分支）已消费 '['
         uint8_t base = allocReg();
         loadName(name, base);
-        bool isMap = false;
-        uint8_t keyIdx = 0;
-        uint8_t idxReg = 0;
-        if (peek().kind == TokenKind::STRING) {
-            isMap = true;
-            std::string key = nextToken().text;
-            keyIdx = addStringConstant(key);
-        } else {
-            idxReg = parseExpression();
+        // 下标一律按表达式解析，**不再**对字符串字面量开快捷分支。
+        //
+        // 原来这里是 `if (peek().kind == STRING) { key = 字面量 } else { 表达式 }`，
+        // 与 parseIndexPostfix 里那个被删掉的快捷分支是同一个陷阱：只看第一个
+        // token，于是
+        //     m["a"] = 1        ✅
+        //     m["a" + "b"] = 1  ❌ "+" 被后面的「容错」吃掉，报
+        //                          unexpected token ']' at statement level
+        // 现在统一走 OP_SET_ELEM，VM 侧按对象实际类型分派（MAP 分支写
+        // 之前先 getSlot 建槽，非 const 版本正是写入该有的语义）。
+        uint8_t idxReg = parseExpression();
+        // 赋值左侧出现切片：`a[1:2] = v`。不是合法目标 —— 切出来的是
+        // **新**容器，`= v` 对它没有意义。
+        //
+        // 原来这里只有一句「容错」：读下标表达式之后发现下一个不是 ']' 就
+        // 当没事发生，于是 ':' 被当成赋值运算符读走，后面的 `[2]` 落到
+        // parseExpression 上，报
+        //     期望表达式（遇到 ']'）
+        // 报错位置在 `]`、真正的原因在 `:`，中间隔了 4 个字符，很难对上。
+        if (peek().kind == TokenKind::COLON) {
+            reportError("不能给切片赋值（切片产生新容器，不是可写目标）");
+            return;
         }
         if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
+        // 后面还接着 `[` 或 `.` ⇒ 这是**链式**赋值（`t["x"]["y"] = v`、
+        // `t["x"].y = v`）。本函数只处理一级，交给 parseMemberAssignment 走
+        // 统一导航逻辑 —— 否则第二个 `[` 会被当成值表达式解析，报
+        //     unexpected token ']' at statement level
+        // base 寄存器已经装好了 name，但那个函数会自己重新 load 一次，
+        // 所以这里让它从头开始（多一条 LOAD 是正确性的代价）。
+        if (peek().kind == TokenKind::LBRACKET || peek().kind == TokenKind::DOT) {
+            parseMemberAssignment(name, true, idxReg);
+            return;
+        }
         TokenKind opKind = nextToken().kind; // '=' 或复合赋值
         uint8_t val;
         if (isCompoundAssign(opKind)) {
+            // 复合赋值（m[k] += 1）要先读旧值。统一走 OP_GET_ELEM：
+            // map / slice / string 由 VM 按对象实际类型分派。
             uint8_t cur = allocReg();
-            if (isMap) {
-                emit(OP_GET_FIELD); emit(cur); emit(base); emit(keyIdx);
-            } else {
-                emit(OP_GET_ELEM); emit(cur); emit(base); emit(idxReg);
-            }
+            emit(OP_GET_ELEM); emit(cur); emit(base); emit(idxReg);
             uint8_t rhs = parseExpression();
             uint8_t dst = allocReg();
             emit(compoundToOp(opKind, false)); emit(dst); emit(cur); emit(rhs);
@@ -2082,16 +2291,14 @@ private:
         } else {
             val = parseExpression();
         }
-        if (isMap) {
-            emit(OP_SET_FIELD); emit(base); emit(keyIdx); emit(val);
-        } else {
-            emit(OP_SET_ELEM); emit(base); emit(idxReg); emit(val);
-            // SET_ELEM 可能在越界时扩容，并把**新数组**写回 base 寄存器。
-            // 必须再存回变量，否则 `var b = []; b[0] = 5` 写的是那个没人引用的
-            // 新数组，b 自己还是原来那个空的。map 走的是上面的 SET_FIELD，
-            // 不经过这里，所以这条 storeToName 不会影响映射。
-            storeToName(name, base);
-        }
+        // 统一走 OP_SET_ELEM，VM 侧按对象实际类型分派。
+        // map 分支用非 const 的 getSlot：key 不存在时建槽并插入 —— 正是写入语义。
+        emit(OP_SET_ELEM); emit(base); emit(idxReg); emit(val);
+        // SET_ELEM 可能在数组越界时扩容，并把**新数组**写回 base 寄存器。
+        // 必须再存回变量，否则 `var b = []; b[0] = 5` 写的是那个没人引用的
+        // 新数组，b 自己还是原来那个空的。
+        // map 是原地改的，不受扩容影响，但这条 storeToName 对它无害。
+        storeToName(name, base);
     }
 
     // 7.7 成员赋值（支持任意深度链式访问）：
@@ -2099,8 +2306,15 @@ private:
     //   obj.a.b = v        obj.a.b += v
     //   obj.x[idx] = v     obj.x["k"] += v
     //   obj.a.b[idx] = v   ...
+    //   obj["a"]["b"] = v  （纯下标链，由 parseIndexAssignment 转进来）
+    //
     // 调用方已消费首个 '.'，pos 位于第一个成员名。
-    void parseMemberAssignment(const std::string& name) {
+    // firstIsIndex=true 时第一级**已经**由调用方解析好（在 idxReg 里），
+    // 跳过「必须是 .member」的检查 —— 这样 `t["x"]["y"] = v` 这种纯下标链
+    // 能走同一套导航逻辑。之前它落到 parseIndexAssignment，只处理一级，
+    // 第二个 `[` 被当成值表达式，报 unexpected token ']'。
+    void parseMemberAssignment(const std::string& name, bool firstIsIndex = false,
+                               uint8_t firstIdxReg = 0) {
         uint8_t base = allocReg();
         int local = lookupLocal(name);
         if (scope.inFunction && local >= 0) {
@@ -2121,7 +2335,12 @@ private:
             return true;
         };
 
-        if (!readMemberName()) return; // 第一个成员名（必需）
+        if (firstIsIndex) {
+            Step s; s.isMember = false; s.fieldIdx = 0; s.idxReg = firstIdxReg;
+            steps.push_back(s);
+        } else if (!readMemberName()) {
+            return; // 第一个成员名（必需）
+        }
 
         TokenKind opKind = TokenKind::ASSIGN;
         bool done = false;
@@ -2130,13 +2349,10 @@ private:
             if (n.kind == TokenKind::DOT) {
                 if (!readMemberName()) return;
             } else if (n.kind == TokenKind::LBRACKET) {
-                Step s; s.isMember = false; s.idxReg = 0;
-                if (peek().kind == TokenKind::STRING) {
-                    s.isMember = true; // 字符串键 → 仍走 GET/SET_FIELD（MapObject 按字符串键）
-                    s.fieldIdx = addStringConstant(nextToken().text);
-                } else {
-                    s.idxReg = parseExpression();
-                }
+                // 一律按表达式解析下标，**不再**对字符串字面量开快捷分支 ——
+                // 否则 `t["a" + "b"]["c"] = v` 里的 "+" 会被「容错」吃掉。
+                // map / slice / string 由 VM 按对象实际类型分派。
+                Step s; s.isMember = false; s.fieldIdx = 0; s.idxReg = parseExpression();
                 if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
                 steps.push_back(s);
             } else {
@@ -2666,6 +2882,20 @@ public:
                     tokens[i + 1].kind == TokenKind::IDENTIFIER) {
                     reserveFunctionSlot(tokens[i + 1].text, i + 1);
                 }
+                // class 同理：`class A` 的构造器 A() 也要能前置引用。
+                //
+                // 状态机是这条规则的直接受益者 —— 每个状态类都要构造下一个状态：
+                //     class Red  { func Fire(self, ev) { ... return Green() } }
+                //     class Green { ... }
+                // 不预登记的话，编 Red 的方法体时 Green 还没进函数表，
+                // `Green()` 不被当成调用而是掉到 parseStatement 的兜底 →
+                //     错误 [7:17]: unexpected token '(' at statement level
+                // 报错指在 Red 里的那一行，真因却是**下一行**的 class 声明 ——
+                // 「循环依赖的状态机编不过」这种症状极难定位。
+                if (t.kind == TokenKind::CLASS && i + 1 < n &&
+                    tokens[i + 1].kind == TokenKind::IDENTIFIER) {
+                    reserveFunctionSlot(tokens[i + 1].text, i + 1);
+                }
                 // 整条声明（签名 + 函数体）都跳掉。这里只登记**顶层**的名字 ——
                 // globalNames_ 的定义就是「顶层（函数之外）声明过的变量名」，
                 // 函数体内的局部量由 declareLocal 管，两套作用域不能混。
@@ -2858,6 +3088,9 @@ public:
 
     // 暴露函数表供 VM 使用（5.2）
     const std::vector<FunctionInfo>& getFunctions() const { return functions; }
+    // 方法分派表：`ClassName::method` -> 函数下标。
+    // 运行期 OP_METHOD_CALL 靠它分派，VM 通过 Interpreter 拿到。
+    const std::unordered_map<std::string, uint8_t>& getMethodIndex() const { return methodIndex_; }
 
     // 10.3 反汇编：输出可读的字节码清单（opcode 助记符 + 操作数）
     void disassemble(std::ostream& out = std::cout) const {
@@ -2913,6 +3146,9 @@ public:
                 case 0x80: return 3;  // CONCAT dst a b
                 case 0x81: return 3;  // INDEX dst objReg idxReg
                 case 0x90: return 3;  // HAS dst mapReg keyReg
+                case 0x91: return 3;  // MAP_DELETE dst mapReg keyReg
+                case 0x92: return 2;  // MAKE_TYPE dst typeNameIdx
+                case 0x93: return 4;  // METHOD_CALL dst recvReg nameIdx argc
                 // Go 风格特性 (0xA0+)
                 case 0xA0: return 1;  // PANIC src
                 case 0xA1: return 0;  // RECOVER
@@ -3023,6 +3259,9 @@ public:
                 case 0x80: return "CONCAT";
                 case 0x81: return "INDEX";
                 case 0x90: return "HAS";
+                case 0x91: return "MAP_DELETE";
+                case 0x92: return "MAKE_TYPE";
+                case 0x93: return "METHOD_CALL";
                 case 0xA0: return "PANIC";
                 case 0xA1: return "RECOVER";
                 case 0xA2: return "DEFER_PUSH";

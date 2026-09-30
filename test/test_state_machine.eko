@@ -1,0 +1,536 @@
+// test_state_machine.eko —— 状态模式（State Pattern）实现
+//
+// ============================ 这个模式是什么 ============================
+//
+// 状态模式解决的是：「一个对象的行为随内部状态改变而改变」这件事，
+// 怎么在不写一堆 if/else 的前提下表达清楚。
+//
+// 不用模式时你会这么写：
+//     if (state == "idle")      { ... }
+//     else if (state == "running") { ... }
+//     else if (state == "closed") { ... }
+//
+// 问题不在 if 本身，而在于**「状态」和「每个状态该做什么」被搅在一起**：
+//   - 加一个状态要改所有 if 分支
+//   - 状态迁移规则散落在各个分支里，没人能一眼看出「从哪能到哪」
+//   - 状态一多，这个函数就没人敢动了
+//
+// 模式的做法是**把两者拆开**：
+//   1. 状态迁移表（transition table）单独一份，一眼看清合法路径
+//   2. 每个状态的行为单独一个函数
+//   3. 一个统一的分派入口，负责「查表 → 校验 → 调行为」
+//
+// ============================ 这个语言能做到什么程度 ============================
+//
+// **本文件分两半，请对照着读。**
+//
+// 前八部分是**降级实现** —— 那是本语言加方法之前唯一能写的写法：
+// 状态是「字符串标签」，行为是「平级的全局函数」，靠分派函数按标签 switch。
+// 它的代价，逐条说人话：
+//   - 拼错状态名**编译不报错**，只会落到 default 分支被忽略
+//   - 加一个状态要改**三个地方**：迁移表、状态列表、dispatch 的 switch
+//   - 每张表都得配一个自己的分派函数（dispatch / orderDispatch 几乎一样）
+//   - 守卫条件没法进表（表里只能放字符串），只能手写 if
+//
+// 第九部分**是方法版的同一个状态机**，用同一批事件跑一遍。差别不是风格，
+// 是上面那几条代价消失了 —— 具体怎么消失的，看第九部分里的注释。
+//
+// 详见 docs/tech/11-design-patterns.md（State）与
+// docs/tech/16-state-pattern-and-map-key-defect.md。
+//
+// 迁移表那份收益在**两半里都保住了** —— 那恰恰是这个模式最有价值的部分。
+
+// ---------------------------------------------------------------------
+// 第一部分：迁移表
+// ---------------------------------------------------------------------
+//
+// 迁移表是这个模式的核心资产：它把「从哪能到哪」从代码逻辑里抽出来，
+// 变成一份**数据**。于是「能不能这么转」变成了一个查表问题，
+// 而不是散落在 N 个 if 分支里的隐性知识。
+//
+// 注意 key 是嵌套 map：外层「当前状态」，内层「事件」。
+// 这份数据就是完整的规格说明 —— 读它的人不需要看任何函数。
+
+var TRAFFIC = {
+    "red":    { "go": "green" },
+    "green":  { "slow": "yellow" },
+    "yellow": { "stop": "red" }
+}
+
+// 用字符串数组把状态列出来，是为了能遍历打印。
+// map 没有稳定的遍历顺序（哈希表），所以不能靠 for range 遍历 map。
+var STATES = ["red", "green", "yellow"]
+
+// ---------------------------------------------------------------------
+// 第二部分：状态上下文
+// ---------------------------------------------------------------------
+//
+// 状态机需要「当前状态 + 上下文数据」一起带着走。
+// 本语言没有对象，用一个 map 当上下文。
+// map 是**引用语义**，所以传进函数后改的是同一份 —— 这一点是模式能成立的关键。
+
+func newCtx() {
+    return { "state": "red", "log": [] }
+}
+
+// ---------------------------------------------------------------------
+// 第三部分：每个状态的行为
+// ---------------------------------------------------------------------
+//
+// 标准模式里这是「状态对象的方法」。这里只能是平级函数，
+// 靠第一个参数 ctx 拿到上下文（对应方法里的 this）。
+
+func onRed(ctx, event) {
+    print("  [red]    收到", event, "-> 灯变绿，开始通行")
+}
+
+func onGreen(ctx, event) {
+    print("  [green]  收到", event, "-> 黄灯闪烁，准备停车")
+}
+
+func onYellow(ctx, event) {
+    print("  [yellow] 收到", event, "-> 红灯，回到待机")
+}
+
+// ---------------------------------------------------------------------
+// 第四部分：分派（模式的心脏）
+// ---------------------------------------------------------------------
+//
+// 这里是「行为绑定」退化最明显的地方：不能用 map 存函数
+// （本语言无一等函数值），只能手写一个 switch 把标签接回函数。
+//
+// 顺带说一个本语言一等公民做不到的事：
+//     var handlers = { "red": onRed, ... }     // ❌ 无一等函数值
+//     handlers[ctx.state](ctx, event)          // ❌ 语法根本不支持
+// 只能这样写。代价就是**加状态要同时改 TRAFFIC、STATES 和 dispatch 三个地方**，
+// 而标准模式只改一个类。
+
+func dispatch(ctx, event) {
+    state := ctx["state"]
+
+    // ---- 迁移合法性检查：查表 ----
+    // 这是降级实现里**保住了收益**的部分 —— 非法迁移在这里被拦住，
+    // 不依赖任何 if 分支里的顺序。
+    row := TRAFFIC[state]
+    next := row[event]
+
+    if (next == nil) {
+        print("  !! 非法迁移：", state, "--", event, "-> 被忽略")
+        return false
+    }
+
+    // ---- 行为分派：switch（注意条件必须带括号）----
+    switch (state) {
+    case "red":
+        onRed(ctx, event)
+    case "green":
+        onGreen(ctx, event)
+    case "yellow":
+        onYellow(ctx, event)
+    default:
+        // 降级的代价就在这个 default：状态名拼错不会编译报错，
+        // 只会走到这里。标准模式里状态是一个类型，拼错编译不过。
+        print("  !! 未知状态：", state)
+        return false
+    }
+
+    // ---- 状态推进 ----
+    ctx["state"] = next
+    ctx["log"] = append(ctx["log"], state + "--" + event + "-->" + next)
+    return true
+}
+
+// ---------------------------------------------------------------------
+// 第五部分：跑起来
+// ---------------------------------------------------------------------
+
+print("=== 信号灯状态机 ===")
+ctx := newCtx()
+print("初始状态:", ctx["state"])
+
+// 正常走一圈
+print("发出 go:")
+dispatch(ctx, "go")
+print("  现在是:", ctx["state"])
+
+print("发出 slow:")
+dispatch(ctx, "slow")
+print("  现在是:", ctx["state"])
+
+print("发出 stop:")
+dispatch(ctx, "stop")
+print("  现在是:", ctx["state"])
+
+// 非法迁移必须被拦住：红灯时不能直接 stop
+print("在红灯状态发 stop（非法）:")
+dispatch(ctx, "stop")
+print("  状态未变:", ctx["state"])
+
+print("迁移历史:", ctx["log"])
+
+// ---------------------------------------------------------------------
+// 第六部分：把「非法迁移」变成可枚举的
+// ---------------------------------------------------------------------
+//
+// 迁移表是数据，所以「哪些迁移非法」是可以**穷举**的，
+// 而不需要去读 N 个 if 分支。这是模式化之后直接得到的额外好处。
+
+print("")
+print("=== 穷举全部 (状态, 事件) 组合 ===")
+var EVENTS = ["go", "slow", "stop", "bogus"]
+
+for i := 0; i < len(STATES); i = i + 1 {
+    for j := 0; j < len(EVENTS); j = j + 1 {
+        s := STATES[i]
+        e := EVENTS[j]
+        row := TRAFFIC[s]
+        if (row[e] == nil) {
+            print("  非法:", s, "--", e)
+        } else {
+            print("  合法:", s, "--", e, "->", row[e])
+        }
+    }
+}
+
+// ---------------------------------------------------------------------
+// 第七部分：第二个状态机（订单生命周期）
+// ---------------------------------------------------------------------
+//
+// 状态机不是只能有一个。这里用一个更贴近业务的例子，
+// 顺带展示「同一个 dispatch 骨架可以换一张迁移表复用」。
+//
+// 注意：本语言没有闭包捕获（`return func(){...}` 会报语法错误），
+// 所以「把表当参数传进同一个 dispatch」是**做不到**的 ——
+// 只能为每张表写一个 dispatch。这是模式复用上的硬限制。
+
+var ORDER = {
+    "placed":   { "pay": "paid",    "cancel": "cancelled" },
+    "paid":     { "ship": "shipped", "refund": "refunded" },
+    "shipped":  { "deliver": "done", "return": "refunded" },
+    "cancelled": {},
+    "refunded": {},
+    "done":     {}
+}
+
+func orderDispatch(ctx, event) {
+    state := ctx["state"]
+    next := ORDER[state][event]
+    if (next == nil) {
+        print("  !! 订单不可执行", event, "（当前", state, "）")
+        return false
+    }
+    print("  订单", state, "--", event, "-->", next)
+    ctx["state"] = next
+    return true
+}
+
+print("")
+print("=== 订单状态机 ===")
+order := { "state": "placed", "history": [] }
+
+orderDispatch(order, "pay")
+orderDispatch(order, "ship")
+orderDispatch(order, "deliver")
+orderDispatch(order, "refund")   // 终态之后，只有被拒绝
+print("最终状态:", order["state"])
+
+// 终态再迁移必须是 no-op
+orderDispatch(order, "ship")
+print("仍是终态:", order["state"])
+
+// 取消路径
+print("")
+order2 := { "state": "placed", "history": [] }
+orderDispatch(order2, "cancel")
+print("取消后状态:", order2["state"])
+
+// ---------------------------------------------------------------------
+// 第八部分：状态机 + 守卫（guard）
+// ---------------------------------------------------------------------
+//
+// 真实状态机常有守卫条件：「只有金额 > 0 才能支付」。
+// 本语言能加，但**要手写 if** —— 没法把守卫表达成表里的一项，
+// 因为表里只能放字符串，放不了谓词（无一等函数）。
+//
+// 这是降级最实质的一处损失：迁移规则能数据化，**守卫条件不能**。
+
+func payWithGuard(ctx, amount) {
+    state := ctx["state"]
+    if (state != "placed") {
+        print("  !! 守卫不通过：状态是", state, "不是 placed")
+        return false
+    }
+    if (amount <= 0) {
+        print("  !! 守卫不通过：金额", amount, "不合法")
+        return false
+    }
+    print("  守卫通过，金额", amount)
+    ctx["state"] = "paid"
+    return true
+}
+
+print("")
+print("=== 守卫 ===")
+g := { "state": "placed" }
+payWithGuard(g, 100)
+print("金额 0 时:")
+payWithGuard(g, 0)      // 状态已不是 placed，被第一个守卫拦住
+print("仍是:", g["state"])
+
+print("")
+print("全部状态机演示完毕（前半：降级实现）")
+
+// =====================================================================
+// 第九部分：同一个状态机，改用方法
+// =====================================================================
+//
+// 前八部分用「字符串标签 + 平级函数 + switch」实现。降级说明里列了四条代价，
+// 这一部分把它们逐条消掉，并且**不新增任何全局分派函数**。
+//
+// ---------------------------------------------------------------------
+// 9.1 状态就是类，行为就是方法
+// ---------------------------------------------------------------------
+//
+// `class Red { func Fire(self, ev) {...} }` 里的 Fire 就是标准模式里
+// 「状态对象自己处理事件」的那个方法。本语言没有 `func (r Red) Fire()` 那种
+// receiver 语法（也不需要 —— `self` 就是普通形参），但效果一样：
+// **行为和数据长在一起**，而不是散在三个地方。
+//
+// Fire 的返回约定是这套设计的全部要点：
+//   - 返回一个**状态实例** = 这次事件合法，顺带把下一个状态给出来
+//   - 返回 nil            = 这次事件非法，调用方什么都不用做
+// 于是「合法性判断」和「状态推进」合成一个方法调用，调用方不再需要先查表
+// 再 switch 分派 —— 那两步本来就是同一件事被拆成了两半。
+
+class Red {
+    func Name(self) { return "red" }
+    func Fire(self, ev) {
+        if (ev != "go") { return nil }
+        print("  [red]    收到", ev, "-> 灯变绿，开始通行")
+        return Green()
+    }
+}
+
+class Green {
+    func Name(self) { return "green" }
+    func Fire(self, ev) {
+        if (ev != "slow") { return nil }
+        print("  [green]  收到", ev, "-> 黄灯闪烁，准备停车")
+        return Yellow()
+    }
+}
+
+class Yellow {
+    func Name(self) { return "yellow" }
+    func Fire(self, ev) {
+        if (ev != "stop") { return nil }
+        print("  [yellow] 收到", ev, "-> 红灯，回到待机")
+        return Red()
+    }
+}
+
+// ---------------------------------------------------------------------
+// 9.2 统一入口：一个 fire，两套状态族共用
+// ---------------------------------------------------------------------
+//
+// 这是方法版最实在的收益，而且是可以数出来的：
+//
+//   降级版：dispatch（红绿灯） + orderDispatch（订单）—— 两个几乎一样的函数，
+//           因为每张表都得配一个自己认得全部状态名的分派器。
+//   方法版：fire —— **一个**。它不认识任何状态名，只知道「问当前状态」。
+//
+// 不认识状态名不是缺陷，是**能力**：它对红绿灯和订单一视同仁，
+// 所以第二套状态机一行分派代码都不用写。
+
+func fire(ctx, event) {
+    cur := ctx["state"]           // 当前状态是个**实例**，不是字符串
+    nxt := cur.Fire(event)        // 行为绑定 = 方法分派，按运行期类型选实现
+    if (nxt == nil) {
+        print("  !! 非法迁移：", cur.Name(), "--", event, "-> 被忽略")
+        return false
+    }
+    ctx["state"] = nxt
+    ctx["log"] = append(ctx["log"], cur.Name() + "--" + event + "-->" + nxt.Name())
+    return true
+}
+
+print("")
+print("=== 方法版：红绿灯（和前面同一批事件）===")
+tl := { "state": Red(), "log": [] }
+fire(tl, "go")
+fire(tl, "slow")
+fire(tl, "stop")
+fire(tl, "go")
+
+print("在黄灯上按 slow：")
+fire(tl, "slow")            // 非法：Yellow 只认 stop
+print("状态未变:", tl["state"].Name())
+
+print("迁移历史:", tl["log"])
+
+// ---------------------------------------------------------------------
+// 9.3 加一个状态要改几个地方
+// ---------------------------------------------------------------------
+//
+// 降级版加状态 = 改 TRAFFIC + 改 STATES + 改 dispatch 的 switch（三处）。
+// 方法版加状态 = **加一个类**。下面这个 Off 是现场加的：
+//   - fire 一行没改
+//   - 红绿灯那三个类一行没改
+//   - 事件 "poweron" 是全新的，没有任何中央表登记过它
+// 入口照样能驱动它 —— 因为 fire 问的是「你认不认这个事件」，不是「我认不认」。
+
+class Off {
+    func Name(self) { return "off" }
+    func Fire(self, ev) {
+        if (ev != "poweron") { return nil }
+        print("  [off]    收到", ev, "-> 恢复供电，回到红灯")
+        return Red()
+    }
+}
+
+print("")
+print("=== 新加的 Off 状态：fire 没动过 ===")
+o := { "state": Off(), "log": [] }
+fire(o, "poweron")
+print("现在是:", o["state"].Name())
+fire(o, "stop")              // off 不认 stop，被拒
+print("仍是:", o["state"].Name())
+
+// ---------------------------------------------------------------------
+// 9.4 换一套完全不同的状态族，fire 照旧能用
+// ---------------------------------------------------------------------
+//
+// 订单状态机和红绿灯**没有任何共同点**：状态名不同、事件不同、状态数不同
+// （6 个 vs 3 个）、还有终态。降级版必须为它再写一个 orderDispatch，
+// 还要再写一张 ORDER 表。这里一个都不需要 —— 规则长在各自的类里。
+
+class Placed {
+    func Name(self) { return "placed" }
+    func Fire(self, ev) {
+        if (ev == "pay") { print("  订单", "placed --", ev, "-->", "paid"); return Paid() }
+        if (ev == "cancel") { print("  订单", "placed --", ev, "-->", "cancelled"); return Cancelled() }
+        return nil
+    }
+}
+
+class Paid {
+    func Name(self) { return "paid" }
+    func Fire(self, ev) {
+        if (ev == "ship") { print("  订单", "paid --", ev, "-->", "shipped"); return Shipped() }
+        if (ev == "refund") { print("  订单", "paid --", ev, "-->", "refunded"); return Refunded() }
+        return nil
+    }
+}
+
+class Shipped {
+    func Name(self) { return "shipped" }
+    func Fire(self, ev) {
+        if (ev == "deliver") { print("  订单", "shipped --", ev, "-->", "done"); return Done() }
+        if (ev == "return") { print("  订单", "shipped --", ev, "-->", "refunded"); return Refunded() }
+        return nil
+    }
+}
+
+// 三个终态：行为完全一样（什么都不做），但**名字不同**。
+// 降级版里它们在 switch 里是三个 case，或者得共用一个 case 再加判断 ——
+// 这里就是三个各自只有几行、彼此独立、一眼能数的类。
+class Done {
+    func Name(self) { return "done" }
+    func Fire(self, ev) { return nil }
+}
+
+class Cancelled {
+    func Name(self) { return "cancelled" }
+    func Fire(self, ev) { return nil }
+}
+
+class Refunded {
+    func Name(self) { return "refunded" }
+    func Fire(self, ev) { return nil }
+}
+
+print("")
+print("=== 订单状态机：复用了上面那个 fire，没新写分派 ===")
+order3 := { "state": Placed(), "log": [] }
+fire(order3, "pay")
+fire(order3, "ship")
+fire(order3, "deliver")
+fire(order3, "refund")       // 终态之后，只有被拒绝
+print("最终状态:", order3["state"].Name())
+
+print("终态再迁移必须是 no-op：")
+fire(order3, "ship")
+print("仍是终态:", order3["state"].Name())
+
+print("")
+print("取消路径：")
+order4 := { "state": Placed(), "log": [] }
+fire(order4, "cancel")
+print("取消后状态:", order4["state"].Name())
+
+// ---------------------------------------------------------------------
+// 9.5 内建类型也能挂方法（不只是自己定义的类）
+// ---------------------------------------------------------------------
+//
+// 方法分派是**按接收者的运行期类型**查表的，而类型标签对内建类型也有值
+// （string / array / map / int ...）。所以 `class string` 就能给字符串加方法，
+// 写法和自定义类一模一样：
+//
+//     "hello".Loud()
+//
+// 这比「给每个类写一个 ToString() 再靠类型 switch」少了一个必须手工维护的
+// 分派点 —— 因为派发是靠类型标签自动做的。
+//
+// 一个要注意的地方：`string` 本身是内建的类型转换函数（`string(x)`）。
+// 内建名优先于用户函数，所以 `class string` 里的 `string()` 构造器不会被
+// 真正用到 —— 但这不影响方法分派，方法表是按 `string::Loud` 这种键查的，
+// 和函数名是不是内建无关。想清楚这一点很重要：方法挂不上去的时候，
+// 排查方向应该是「类型标签对不对」，不是「函数名被谁遮住了」。
+
+class string {
+    func Loud(self) { return self + "!!!" }
+    func Centered(self, width) {
+        pad := int((width - len(self)) / 2)
+        s := ""
+        i := 0
+        while (i < pad) {
+            s = s + " "
+            i = i + 1
+        }
+        return s + self
+    }
+}
+
+print("")
+print("=== 内建类型上的方法 ===")
+print("\"go\".Loud()      ->", "go".Loud())
+print("Centered(20)     ->", "|" + "go".Centered(20) + "|")
+
+// ---------------------------------------------------------------------
+// 9.6 消掉的代价，逐条对照
+// ---------------------------------------------------------------------
+//
+// 上面不是「写法更顺眼」，是前面那份降级说明里列的每条代价都有了对应的
+// 消失方式。打印出来是为了让这个对照留在测试输出里，跑一遍就能看到。
+
+print("")
+print("=== 降级代价 → 方法版怎么消掉的 ===")
+
+print("① 拼错状态名不报错")
+print("   方法版里\"状态\"是一个类名。ctx.state 是 Placed() 还是 Placedd()")
+print("   根本写不出来 —— 类不存在就是编译错误，不存在\"落到 default\"这回事。")
+
+print("② 加状态要改三个地方")
+print("   方法版：加一个类。TRAFFIC / STATES / dispatch 的 switch 都不存在。")
+print("   本节的 Off 就是现场加的：fire 没动，那三个类也没动。")
+
+print("③ 每张表配一个分派函数")
+print("   方法版：一个 fire。红绿灯（3 态）和订单（6 态）共用同一个。")
+print("   分派是 fire 里那句 cur.Fire(event) —— 只有一个名字，靠类型选实现。")
+
+print("④ 守卫条件进不了表")
+print("   守卫现在是状态自己的 if，规则和状态住在一起。")
+print("   Fire 返回 nil 就是\"这次不行\"，不需要单独的 has 判断。")
+
+print("")
+print("全部状态机演示完毕（后半：方法版）")

@@ -1,0 +1,32 @@
+== 1 空 map 上的未命中读 ==
+  字符串字面量 读后 len/has -> nil 0 false
+  字符串变量   读后 len/has -> nil 0 false
+  int 常量     读后 len/has -> nil 0 false
+  int 变量     读后 len/has -> nil 0 false
+  map 变量     读后 len/has -> nil 0 false
+  （每行都应是  nil 0 false —— 读没留下任何东西）
+== 2 已有 1 条时的未命中读 ==
+  字符串字面量 读后 len/has -> nil 1 false
+  字符串变量   读后 len/has -> nil 1 false
+  int 常量     读后 len/has -> nil 1 false
+  int 变量     读后 len/has -> nil 1 false
+  map 变量     读后 len/has -> nil 1 false
+  （每行都应是  nil 1 false —— 那 1 条是原有的 a）
+== 3 未命中读后 range 枚举 ==
+  读一次不存在的 key -> nil
+  枚举到: a / 1
+  枚举条数 -> 1  len -> 1
+  （应只有 1 条：a / 1）
+== 4 读 miss 再写入 ==
+  先 miss 一次 -> nil
+  写入后 len/取值 -> 1 v1
+  再加一条后 len   -> 2
+  （应是 1 然后 2，不该被 nil 占位顶成 2 再 3）
+== 5 反复 miss 不增长 ==
+  连读 5 次后 len -> 0
+  （应为 0）
+== 6 读已有条目的 value ==
+  读 a / 读 zzz -> 1 nil
+  len 前/后      -> 2 2
+  （应相等：2 2）
+done

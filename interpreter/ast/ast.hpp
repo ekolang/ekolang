@@ -163,6 +163,88 @@ struct RecvExpr : Expr {
 // 判定（`a[0] = v` 合法、`a[1:2] = v` 不合法）、常量折叠上都不一样。
 // 挤进一个节点的话，每个后端都要到处判「这次到底是哪种」，漏判了就是
 // 静默走错分支。
+// ── 类型 ──────────────────────────────────────────────────────────
+//
+// 2026-09-30 新增。语言里**曾经完全没有类型节点**：`make(chan int, 2)` 里那个
+// `int` 是靠 parser 吃掉 token、不求值不建节点实现的（见 docs/tech/14 §2.2.1），
+// `var ch chan int` 则直接报「Variable 'int' not declared」。
+// 代价是类型信息在进后端之前就消失了 —— 后端拿到的只是「一个 int 大小的值」，
+// 而且「哪些名字算类型」被内建转换函数表意外决定（bool/float/int64 全都失效）。
+//
+// 只有两种形状，因为语言里**只有**这两种类型语法：
+//     NAMED   int / bool / string / ...   （内建类型名，core/Builtins.hpp 的
+//                                         ekoIsTypeName 是唯一判据）
+//     CHAN    chan T                     （T 本身是一个 TypeExpr）
+//
+// 刻意**不含** `[]T` / `map[K]V` / `func(...) T`：语言里没有这些语法，
+// VM 也不支持，凭空加节点就是凭空发明语义。要加时先确认 VM 支持什么。
+struct TypeExpr : Expr {
+    enum class Kind : uint8_t { NAMED, CHAN };
+    Kind kind;
+    std::string name;              // NAMED：类型名（已校验是合法类型名）
+    std::unique_ptr<Expr> elem;    // CHAN：元素类型（必填，是另一个 TypeExpr）
+    TypeExpr(Kind k, std::string n, std::unique_ptr<Expr> e)
+        : kind(k), name(std::move(n)), elem(std::move(e)) {}
+    static std::unique_ptr<TypeExpr> named(std::string n) {
+        return std::make_unique<TypeExpr>(Kind::NAMED, std::move(n), nullptr);
+    }
+    static std::unique_ptr<TypeExpr> channel(std::unique_ptr<Expr> e) {
+        return std::make_unique<TypeExpr>(Kind::CHAN, std::string(), std::move(e));
+    }
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        if (kind == Kind::NAMED) {
+            os << "{\"kind\": \"TypeName\", \"name\": \"" << jsonEscape(name) << "\"}";
+        } else {
+            os << "{\"kind\": \"ChanType\", \"elem\": ";
+            if (elem) elem->toJson(os, indent); else os << "null";
+            os << "}";
+        }
+    }
+    std::unique_ptr<Expr> clone() const override {
+        return std::make_unique<TypeExpr>(
+            kind, name, elem ? elem->clone() : nullptr);
+    }
+};
+
+// 造一个 channel：`make(chan T, n)` 与 `chan(T, n)` **归一成同一个节点**。
+//
+// 为什么两种写法一个节点：`chan(T, n)` 是 channel 字面量（你选定的语法），
+// `make(chan T, n)` 是全语言唯一一处**历史上**存在的类型位置写法。
+// 两者语义完全相同，后端不该为它们写两遍发射逻辑 —— 尤其是「缓冲区满了怎么办」
+// 这种必须两端一致的行为，写两遍就一定会漂。所以在这里收敛成一个。
+//
+// `capacity` 可空：为空 = 无缓冲 channel。VM 的 OP_CHAN_MAKE 总是带一个 size
+// 操作数（无缓冲就是 0），所以发射端负责把 null 补成常量 0。
+struct MakeChanExpr : Expr {
+    // 元素类型，**恒为 TypeExpr(Kind::NAMED)**。
+    //
+    // 这里刻意不让它装 ChanType：`make(chan int, 2)` 的类型位置整体是
+    // `chan int`，但造出来的是**一个 int 的 channel**，所以这个字段记的是
+    // 被包在里面的那个。若让它装 ChanType，同一个字段在
+    // `make(chan int, 2)` 与 `chan(int, 2)` 两条路径上就是两种形状，
+    // 每个后端都得写「是不是 ChanType？再取一层」，漏判一处就静默发射错。
+    std::unique_ptr<Expr> elemType;
+    std::unique_ptr<Expr> capacity; // 可空 = 无缓冲
+    MakeChanExpr(std::unique_ptr<Expr> t, std::unique_ptr<Expr> cap)
+        : elemType(std::move(t)), capacity(std::move(cap)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"MakeChan\", \"elemType\": ";
+        if (elemType) elemType->toJson(os, indent); else os << "null";
+        os << ", \"capacity\": ";
+        if (capacity) capacity->toJson(os, indent); else os << "null";
+        os << "}";
+    }
+    std::unique_ptr<Expr> clone() const override {
+        return std::make_unique<MakeChanExpr>(
+            elemType ? elemType->clone() : nullptr,
+            capacity ? capacity->clone() : nullptr);
+    }
+};
+
 struct SliceExpr : Expr {
     std::unique_ptr<Expr> object;
     std::unique_ptr<Expr> low;   // nullptr = 从头
@@ -384,13 +466,27 @@ struct VarStmt : Stmt {
     std::string name;
     bool isConst;
     std::unique_ptr<Expr> initializer; // 可空
-    VarStmt(std::string n, bool c, std::unique_ptr<Expr> init)
-        : name(std::move(n)), isConst(c), initializer(std::move(init)) {}
+    // 类型标注：`var ch chan int` 的 `chan int`。可空 = 没写标注。
+    //
+    // 2026-09-30 新增。**标注本身不产生任何运行期语义** —— 本语言是动态类型，
+    // 变量真正的类型由初始化器决定。所以这个字段的作用只有一个：
+    // 让 `var ch chan int` 能**被解析**，且解析器不会把 `chan int` 当成
+    // 初始化表达式去求值（那正是它此前报「Variable 'int' not declared」的原因）。
+    // 后端可以选择忽略它。
+    std::unique_ptr<Expr> typeAnnotation;
+    // 第 4 个参数带默认值：parser.hpp 之外的构造点（以及将来）不用改。
+    VarStmt(std::string n, bool c, std::unique_ptr<Expr> init,
+            std::unique_ptr<Expr> typeAnn = nullptr)
+        : name(std::move(n)), isConst(c), initializer(std::move(init)),
+          typeAnnotation(std::move(typeAnn)) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
         os << "{\"kind\": \"" << (isConst ? "Const" : "Var") << "\", \"name\": \""
-           << jsonEscape(name) << "\", \"init\": ";
+           << jsonEscape(name) << "\", \"type\": ";
+        if (typeAnnotation) typeAnnotation->toJson(os, indent);
+        else os << "null";
+        os << ", \"init\": ";
         if (initializer) initializer->toJson(os, indent);
         else os << "null";
         os << "}";

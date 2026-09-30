@@ -103,8 +103,12 @@ public:
                 o << ");\n";
             }
             // 类方法前向声明（与 VM 对齐：方法以 ClassName_method 注册为全局函数）
+            // 外加**零参构造器** ClassName()：`class C { }` 之后 `C()` 要能造出
+            // 一个带 `__type: "C"` 的实例，否则 class 只是个空壳。
+            // 以前 class 在 native 侧什么也不产生，`C()` 直接是未声明标识符。
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    o << "EkoValue " << c->name << "();\n";
                     for (auto& st : c->body->statements) {
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             o << "EkoValue " << (c->name + "_" + m->name) << "(";
@@ -189,8 +193,13 @@ public:
                 }
             }
             // 类方法定义（提到 main 之外，避免 C++ 不允许在函数内定义函数）
+            // 同一个循环里顺带生成零参构造器：本体就一句 eko_make_type。
+            int classCount = 0;
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    ++classCount;
+                    o << "EkoValue " << c->name << "() { return eko_make_type(\""
+                      << escape(c->name) << "\"); }\n";
                     for (auto& st : c->body->statements) {
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             std::string fullName = c->name + "_" + m->name;
@@ -201,8 +210,48 @@ public:
                     }
                 }
             }
+            // 方法注册表：`Class::method -> 实现`，供 eko_method_call 运行期查。
+            //
+            // 必须在方法**定义**之后（lambda 里要调 C_M），在 main 之前
+            // （main 开头就调它注册，晚于任何用户代码）。
+            if (classCount > 0) {
+                o << "\n// 方法分派表（对齐 VM 的 methodIndex_）\n";
+                o << "static void __eko_register_methods() {\n";
+                for (auto* s : topStmts) {
+                    if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                        for (auto& st : c->body->statements) {
+                            if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
+                                // 第一个形参是接收者，剩下的是显式实参。实参个数
+                                // 在编译期已知，所以直接按下标取；越界给 nil
+                                // （运行期 arity 检查交给 VM 侧，这里保持宽松）。
+                                o << "    eko_register_method(\"" << escape(c->name)
+                                  << "\", \"" << escape(m->name) << "\",\n"
+                                  << "        [](const EkoValue& self, const std::vector<EkoValue>& a) -> EkoValue {\n"
+                                  << "            return " << c->name << "_" << m->name << "(";
+                                for (size_t i = 0; i < m->params.size(); ++i) {
+                                    if (i) o << ", ";
+                                    if (i == 0) o << "self";
+                                    else o << "(a.size() > " << (i - 1) << " ? a[" << (i - 1) << "] : EkoValue())";
+                                }
+                                o << ");\n        });\n";
+                            }
+                        }
+                    }
+                }
+                o << "}\n\n";
+            }
 
             o << "int main() {\n";
+            // 整个程序体裹进 try：运行期错误（比如 `x.M()` 找不到方法）通过
+            // 抛异常上报。VM 那边是把错误打到 **stderr** 然后**正常退出**，
+            // 不抛不终止；不接住的话 C++ 会 terminate，输出变成
+            //     terminate called after throwing an instance of 'std::runtime_error'
+            // 外加 abort 的非零退出码 —— 和 VM 完全对不上，差分测试直接炸。
+            // 所以这里把异常转成同样的「stderr 一行 + 退出码 0」。
+            o << "    try {\n";
+            // 方法注册要先于**任何**用户代码（包括模块顶层初始化）：模块顶层
+            // 里就可能 `C().M()`，那时表还没填就找不到方法了。
+            if (classCount > 0) o << "    __eko_register_methods();\n";
             // 模块的顶层副作用先跑：VM 里模块是在 import 那一刻就跑完的
             // （loadModule 跑一个独立 VM），所以模块顶层语句必须排在导入方语句
             // 之前。modules 已是依赖序，被依赖者在前。
@@ -233,12 +282,14 @@ public:
             // 多调一遍（test_sample 打印两次 10 而 VM 只打印一次）。
             nb.setParams({});
             nb.analyze(topStmts);
-            nb.collectMapVars(topStmts);
             for (auto* s : topStmts) o << nb.emitStmt(*s, 1);
             // `go` 起的是真线程（见 eko_runtime.h 的协程运行时）。main 返回
             // 之前必须 drain，否则进程会在协程跑到一半时退出，表现为「输出
             // 少一半」。对应 VM 侧的 waitAllDone()。
             o << "    eko_join_all();\n";
+            o << "    } catch (const std::exception& ex) {\n";
+            o << "        std::cerr << ex.what() << std::endl;\n";
+            o << "    }\n";
             o << "    return 0;\n}\n";
 
             std::ofstream out(cppPath);
@@ -959,55 +1010,13 @@ private:
         return o.str();
     }
 
-    // range 的被迭代对象在编译期是不是**已知**的 map。
+    // 注：这里原来有一组「编译期猜 collection 是不是 map」的辅助函数
+    // （collIsMap / mapVars / collectMapVars）。它们已被 range 发射处的
+    // 运行期 `__coll.isMap()` 分流取代，所以一并删掉了 —— 留着会让下一个人
+    // 以为「编译期就知道类型」，从而在别处再犯一次同样的错。
     //
-    // 只在两种情形返回 true：字面量 map，或一个被喂过 map 字面量的变量。
-    // 判断不了就返回 false —— 走下标循环，行为退化成「map 的 range 拿不到
-    // 元素」，不会编译失败。宁可功能弱一点，也不要在判断不了时生成错代码。
-    bool collIsMap(const ast::Expr& e) {
-        if (dynamic_cast<const ast::MapExpr*>(&e)) return true;
-        if (auto* v = dynamic_cast<const ast::VariableExpr*>(&e))
-            return mapVars.count(v->name) > 0;
-        return false;
-    }
-
-    // 变量名集合：初始化为 map 字面量的变量。由 collectMapVars() 填一次。
-    std::set<std::string> mapVars;
-
-    // 记下「x := {..}」「var x = {..}」「x = {..}」里的 x。
-    void noteMapVar(const ast::Expr& target) {
-        if (auto* v = dynamic_cast<const ast::VariableExpr*>(&target)) mapVars.insert(v->name);
-    }
-
-    void collectMapVars(const std::vector<ast::Stmt*>& stmts) {
-        std::function<void(const ast::Stmt&)> walk = [&](const ast::Stmt& cur) {
-            if (auto* v = dynamic_cast<const ast::VarStmt*>(&cur)) {
-                if (v->initializer && dynamic_cast<const ast::MapExpr*>(v->initializer.get()))
-                    mapVars.insert(v->name);
-            } else if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(&cur)) {
-                if (sv->names.size() == sv->values.size() && !sv->names.empty()) {
-                    for (size_t i = 0; i < sv->names.size(); ++i)
-                        if (dynamic_cast<const ast::MapExpr*>(sv->values[i].get()))
-                            mapVars.insert(sv->names[i]);
-                }
-            } else if (auto* es = dynamic_cast<const ast::ExprStmt*>(&cur)) {
-                if (auto* a = dynamic_cast<const ast::AssignExpr*>(es->expression.get()))
-                    if (dynamic_cast<const ast::MapExpr*>(a->value.get())) noteMapVar(*a->target);
-            } else if (auto* is = dynamic_cast<const ast::IfStmt*>(&cur)) {
-                if (is->thenBranch) walk(*is->thenBranch);
-                if (is->elseBranch) walk(*is->elseBranch);
-            } else if (auto* bs = dynamic_cast<const ast::BlockStmt*>(&cur)) {
-                for (const auto& sub : bs->statements) walk(*sub);
-            } else if (auto* ws = dynamic_cast<const ast::WhileStmt*>(&cur)) {
-                walk(*ws->body);
-            } else if (auto* fs = dynamic_cast<const ast::ForStmt*>(&cur)) {
-                walk(*fs->body);
-            } else if (auto* rs = dynamic_cast<const ast::RangeStmt*>(&cur)) {
-                walk(*rs->body);
-            }
-        };
-        for (const auto& s : stmts) walk(*s);
-    }
+    // 教训：eko 的 map 是**运行期**才有类型的值，编译期猜不出来。猜不出来时
+    // 不要「退化到另一个实现」，那等于给用户一个静默的错误答案。
 
     // libm 内建：eko 名字 → eko_runtime.h 里的 inline 包装。
     //
@@ -1118,6 +1127,36 @@ private:
             return { emitAssign(*a), EmitRes::VALUE };
         }
         if (auto* c = dynamic_cast<const ast::CallExpr*>(&e)) {
+            // `x.M(args)` 是**方法调用**，不是「读 x.M 再当函数调」。
+            //
+            // 以前这里落到下面的 emitExprVal(callee) 分支，生成
+            //     eko_get(x, "M")(args)
+            // —— C++ 里不存在这种语法，g++ 直接编译失败。所以 class 的方法
+            // 在 native 侧从来没跑起来过（VM 侧也是坏的，两边一致地坏）。
+            //
+            // 走 eko_method_call：按接收者的 `__type` 在注册表里查，和 VM 的
+            // OP_METHOD_CALL 同一套语义。模块成员（`math.add`）不走这里 ——
+            // 上面 modulePrefix 那条分支已经把 `math.add` 静态映射成
+            // `math__add` 了，比运行期查表更直接。
+            if (auto* mem = dynamic_cast<const ast::MemberExpr*>(c->callee.get())) {
+                // 模块成员不走这里：`math.add` 已经在下面的 modulePrefix 分支
+                // 里被静态映射成 `math__add`，比运行期查表更直接。所以要先
+                // 排除「接收者就是个模块名」的情况。
+                const ast::VariableExpr* recvVar =
+                    dynamic_cast<const ast::VariableExpr*>(mem->object.get());
+                bool isModuleMember = recvVar && modulePrefix.count(recvVar->name) > 0;
+                if (!isModuleMember) {
+                    std::ostringstream call;
+                    call << "eko_method_call(" << emitExprVal(*mem->object)
+                         << ", \"" << escape(mem->member) << "\", std::vector<EkoValue>{";
+                    for (size_t i = 0; i < c->arguments.size(); ++i) {
+                        if (i) call << ", ";
+                        call << emitExprVal(*c->arguments[i]);
+                    }
+                    call << "})";
+                    return { call.str(), EmitRes::VALUE };
+                }
+            }
             std::string callee;
             if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
                 std::string name = ve->name;
@@ -1132,6 +1171,10 @@ private:
                 else if (name == "float64")   callee = "eko_float";
                 else if (name == "string")    callee = "eko_string";
                 else if (name == "append")    callee = "eko_append";
+                // delete 必须映射：名字原样吐进 C++ 会撞上 C++ 的 delete
+                // 运算符，g++ 报 "type 'struct EkoValue' argument given to
+                // 'delete', expected pointer"。与上面 socket 一组同理。
+                else if (name == "delete")    callee = "eko_map_delete";
                 // socket 一组。recv / send / close **必须**映射：漏掉任何一个
                 // 都会把名字原样吐进 C++，而 winsock2.h 里的 recv/send 恰好
                 // 声明成了能通过编译的形状，于是错误会推迟到运行期（把 EkoValue
@@ -1201,7 +1244,13 @@ private:
             if (auto* v = dynamic_cast<const ast::VariableExpr*>(d->target.get())) {
                 std::string n = vname(v->name);
                 if (intVars.count(v->name) || floatVars.count(v->name))
-                    return { "(" + n + (d->op == "++" ? "++" : "--"), EmitRes::VALUE };
+                    // 收尾的 ')' 不能少：少了会拼出 `(i++` 这种残缺表达式，
+                    // 调用方在后面接 ';' 就变成 `(i++;` —— g++ 报
+                    // "expected ')' before ';' token"，而这个错误指向的是
+                    // 临时目录里的 .gen.cpp，用户从没写过那个文件。
+                    // VM 侧同一段语法完全正常（i++ / i-- 作语句处处可用），
+                    // 所以这是纯 native 发射缺陷，不是语言限制。
+                    return { "(" + n + (d->op == "++" ? "++" : "--") + ")", EmitRes::VALUE };
                 std::string f = d->op == "++" ? "eko_add" : "eko_sub";
                 return { "([&]() -> EkoValue { EkoValue __o = (" + n + "); " +
                          n + " = " + f + "(" + n + ", " + one +
@@ -1493,44 +1542,60 @@ private:
             return o.str();
         }
         if (auto* rg = dynamic_cast<const ast::RangeStmt*>(&s)) {
-            // for k, v := range coll —— 展开成下标循环。
-            // 语义与 Go 相反：单变量是**值**，双变量才是 (下标, 值)。
+            // for k, v := range coll
+            // 语义与 Go 相反：单变量是**值**，双变量才是 (键/下标, 值)。
             // 迭代的是**快照**（先取 len），与 VM 一致。
+            //
+            // map 与数组走两条完全不同的循环，靠**运行期** __coll.isMap() 分流，
+            // 不再靠编译期猜。编译期猜原来是 collIsMap()：它只能认出「用 map
+            // 字面量初始化的变量」，于是函数参数、从函数返回的 map、
+            // `var m = {}` 后逐条插入的局部 map 全都判不出来 —— 而判不出来
+            // 时它选择「按下标循环」，对 map 就是逐项产出 (0, nil)、(1, nil)，
+            // **静默给出错答案**。实测同一段代码把 map 提到全局就完全正常。
+            //
+            // 运行期分流没有这个缺口：代价只是多一个 isMap() 判断。
+            //
+            // map 必须按 VM 的**桶遍历顺序**遍历 —— VM 侧是「桶号升序 + 桶内
+            // 链表」，而 map 的元素在 EkoMap 里不是连续数组，eko_index 拿不到第 i 项。
             std::ostringstream o;
             o << t << "{\n";
             o << I(ind + 1) << "EkoValue __coll = " << emitExprVal(*rg->collection) << ";\n";
-            o << I(ind + 1) << "long long __n = eko_len(__coll).asInt();\n";
-            // 数组/字符串按下标迭代，map 必须按 VM 的**桶遍历顺序**迭代 ——
-            // VM 侧是「桶号升序 + 桶内链表」（VMOptimized.hpp:1895），而 map
-            // 的元素在 EkoMap 里不是连续数组，eko_index 拿不到第 i 项。
-            // 若这里也走下标循环，`for k, v := range map` 会逐项拿到 nil。
-            bool isMapColl = collIsMap(*rg->collection);
-            if (isMapColl) {
-                o << I(ind + 1) << "long long __i = 0;\n";
-                // 走 eko_map_foreach 公开入口，不要写成 __coll.mapPtr->...：
-                // 那行把 EkoValue 的内部布局抄进了生成代码，EkoValue 一改
-                // 结构（比如压成 16 字节 tagged value）生成器就跟着编译不过。
-                o << I(ind + 1) << "eko_map_foreach(__coll, "
-                  <<         "[&](const std::string& __k, const EkoValue& __v) {\n";
-                if (!rg->keyVar.empty())
-                    o << I(ind + 2) << "EkoValue " << rg->keyVar << " = EkoValue::string_(__k);\n";
-                if (!rg->valueVar.empty())
-                    o << I(ind + 2) << "EkoValue " << rg->valueVar << " = __v;\n";
-                o << emitStmt(*rg->body, ind + 2);
-                o << I(ind + 2) << "++__i;\n";
-                o << I(ind + 1) << "});\n";
-                o << t << "}\n";
-                return o.str();
-            }
-            o << I(ind + 1) << "for (long long __i = 0; __i < __n; ++__i) {\n";
-            o << I(ind + 2) << "EkoValue __v = eko_index(__coll, EkoValue::integer(__i));\n";
+            o << I(ind + 1) << "if (__coll.isMap()) {\n";
+            // 先把 map 的项**摊平成一个 vector**，再用普通 for 循环跑循环体。
+            //
+            // 不能直接把循环体塞进 eko_map_foreach 的 lambda：循环体里可能有
+            // break / continue，而 C++ 里 lambda 内部的 break/continue 不属于
+            // 任何循环，g++ 直接报 "break statement not within loop or switch"，
+            // 整个文件编译失败。摊平多一次拷贝，换来 break/continue 能用 ——
+            // 循环体是用户写的，要求用户为了编译过而把 break 改写成标志位
+            // 是不可接受的。（实测 test_fixed_bugs.eko 就是这么炸的。）
+            //
+            // 走 eko_map_foreach 公开入口，不要写成 __coll.mapPtr->...：
+            // 那行把 EkoValue 的内部布局抄进了生成代码，EkoValue 一改
+            // 结构（比如压成 16 字节 tagged value）生成器就跟着编译不过。
+            o << I(ind + 2) << "std::vector<std::pair<std::string, EkoValue>> __ents;\n";
+            o << I(ind + 2) << "eko_map_foreach(__coll, "
+              <<             "[&](const std::string& __k, const EkoValue& __v) "
+              <<             "{ __ents.push_back(std::make_pair(__k, __v)); });\n";
+            o << I(ind + 2) << "for (size_t __e = 0; __e < __ents.size(); ++__e) {\n";
+            if (!rg->keyVar.empty())
+                o << I(ind + 3) << "EkoValue " << rg->keyVar << " = EkoValue::string_(__ents[__e].first);\n";
+            if (!rg->valueVar.empty())
+                o << I(ind + 3) << "EkoValue " << rg->valueVar << " = __ents[__e].second;\n";
+            o << emitStmt(*rg->body, ind + 3);
+            o << I(ind + 2) << "}\n";
+            o << I(ind + 1) << "} else {\n";
+            o << I(ind + 2) << "long long __n = eko_len(__coll).asInt();\n";
+            o << I(ind + 2) << "for (long long __i = 0; __i < __n; ++__i) {\n";
+            o << I(ind + 3) << "EkoValue __v = eko_index(__coll, EkoValue::integer(__i));\n";
             // 循环变量在循环体内**声明**：for 体自带作用域，每轮重新绑定，
             // 既避免了 C++ 的重复定义，也让闭包捕获到的是本轮的副本。
             if (!rg->keyVar.empty())
-                o << I(ind + 2) << "EkoValue " << rg->keyVar << " = EkoValue::integer(__i);\n";
+                o << I(ind + 3) << "EkoValue " << rg->keyVar << " = EkoValue::integer(__i);\n";
             if (!rg->valueVar.empty())
-                o << I(ind + 2) << "EkoValue " << rg->valueVar << " = __v;\n";
-            o << emitStmt(*rg->body, ind + 2);
+                o << I(ind + 3) << "EkoValue " << rg->valueVar << " = __v;\n";
+            o << emitStmt(*rg->body, ind + 3);
+            o << I(ind + 2) << "}\n";
             o << I(ind + 1) << "}\n";
             o << t << "}\n";
             return o.str();

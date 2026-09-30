@@ -2,11 +2,16 @@
 # 列: bench | cpp-O2(s) | eko(s) | eko -o(s) | native(s)
 # - eko(s)      : 字节码 VM (ekoc xxx.eko --no-cache)
 # - eko -o(s)   : 优化 VM (ekoc -o xxx.eko --no-cache)
-# - native(s)   : 原生 AOT 后端 (先 --target=native --keep-cpp 编译生成 .native.exe，再单独计时分离 g++ 开销)
+# - native(s)   : 原生 AOT 后端 (先 --target=native --keep-cpp --artifacts $nativeDir
+#                 编译生成 .native.exe，再单独计时以分离 g++ 开销)
 # - cpp-O2(s)   : 直接 g++ -O2 编译的 C++ 基准
 $cpp    = "test\bench_cpp.exe"
 $cppSrc = "test\bench_cpp.cpp"
 $eko    = "interpreter\ekoc.exe"
+# 原生产物的固定落点。用固定目录而不是默认的临时目录（<temp>/eko-native-<pid>/），
+# 因为下面靠「exe 是否已存在」来跳过重复编译，而临时目录每次都不同。
+# 这个目录不会被 ekoc 自动清理（--artifacts 指定时目录归调用方），要清就手动删。
+$nativeDir = "test\_native_bench"
 
 # 映射: probe_speed_*.eko 后缀 -> C++ bench 参数
 $map = @{
@@ -29,11 +34,14 @@ Write-Host ("-" * $header.Length)
 foreach ($k in $map.Keys) {
     $ekoFile = "test\probe_speed_$k.eko"
     $cppArg  = $map[$k]
-    $nativeExe = "test\probe_speed_$k.native.exe"
+    # 产物不再落在 test/ 旁边，而是 <系统临时目录>/eko-native-<pid>/（见 main.cpp
+    # 的 --artifacts）。默认的临时目录带 pid、每次都不同，所以「exe 已存在就跳过
+    # 编译」这个缓存必须换成一个**固定**目录才能成立。
+    $nativeExe = "$nativeDir\probe_speed_$k.native.exe"
 
     # 1) 原生 AOT：首次编译生成 .native.exe（含 g++ 开销，不计入计时）
     if (-not (Test-Path $nativeExe)) {
-        & $eko $ekoFile --target=native --keep-cpp > $null 2>&1
+        & $eko $ekoFile --target=native --keep-cpp --artifacts $nativeDir > $null 2>&1
     }
     if (-not (Test-Path $nativeExe)) {
         Write-Warning "native 产物缺失: $nativeExe"

@@ -1,0 +1,28 @@
+== 1 int/string 的 == 是内容相等 ==
+  1 == 1        -> true
+  2 == 2        -> true
+== 2 P1 内容相同 != 同一对象 ==
+  {} == {}          -> false
+  [1,2] == [1,2]    -> false
+  {a:1} == {a:1}    -> false
+  （三行全是 false：eko 没有结构相等，只有身份）
+== 3 P2 引用语义 ==
+  经 b 改之后 a["n"] -> 42
+  （a["n"] 变成 42，说明 b 就是 a，不是副本）
+== 4 P3 身份可判定 ==
+  p == p            -> true
+  p == q (q := p)   -> true
+  Make()==Make()     -> false
+== 5 嵌套身份 ==
+  同一 shared 挂两处 -> true
+  各自新建的两个     -> false
+== 6 单例的身份证明 ==
+  两次取值 ==        -> true
+  改 i1 后 i2 的 port -> 9999
+  Hit() 三次         -> 1 2 3
+  经同一实例改回 1   -> 1
+  全新 map 冒充单例  -> false
+== 7 == 判不了内容相等 ==
+  内容相同的两个 map, a == b -> false
+  逐字段比较 SameContent -> true
+done

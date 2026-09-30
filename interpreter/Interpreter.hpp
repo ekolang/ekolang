@@ -86,6 +86,9 @@ private:
         std::unordered_map<std::string, int> exportFnIndices;          // 导出名 → 模块函数表内的本地索引
         std::vector<uint8_t> moduleBytecode;                           // 模块的字节码（需追加到主 VM）
         std::vector<Value> moduleConstants;                            // 模块的常量池（需追加到主 VM）
+        // 模块的方法分派表。下标是**模块本地**的，合并时要加函数表偏移
+        // （见 run() 里合并 pending.functions 那段）。
+        std::unordered_map<std::string, uint8_t> methods;
     };
     std::vector<std::pair<std::string, PendingModuleFns>> pendingModules_;
 
@@ -196,6 +199,7 @@ private:
             fns.push_back(e);
         }
         modVM.setFunctions(fns);
+        modVM.setMethodTable(modCompiler.getMethodIndex());
 
         // 收集导出：扫描 export 语句标记的变量，或收集所有顶层全局变量
         std::unordered_map<std::string, Value> exports;
@@ -203,6 +207,7 @@ private:
         // 将模块的字节码、常量、函数表暂存（深拷贝常量池以避免 modVM GC 释放共享对象）
         PendingModuleFns pending;
         pending.moduleBytecode = modCompiler.getBytecode();
+        pending.methods = modCompiler.getMethodIndex();
         // 深拷贝常量池：StringObject 等堆对象需要独立副本，避免 modVM GC 析构时释放
         for (const auto& c : modCompiler.getConstants()) {
             if (c.isObject() && c.getObject()) {
@@ -450,6 +455,9 @@ public:
                         fns.push_back(e);
                     }
                     vm->setFunctions(fns);
+                    // 方法分派表：缓存里没单独存，从函数名反推（见
+                    // BytecodeFile::deriveMethodTable 的理由）
+                    vm->setMethodTable(BytecodeFile::deriveMethodTable(cached.functions));
                 }
                 vm->run();
                 captureVMError();
@@ -530,6 +538,10 @@ public:
             e.nlocals = f.nlocals;
             mergedFunctions.push_back(e);
         }
+        // 方法分派表。主程序的下标和 mergedFunctions 同序，直接用编译器的表；
+        // 模块的表在下面合并时要加偏移（模块函数是追加在主程序之后的）。
+        std::unordered_map<std::string, uint8_t> mergedMethods =
+            compiler.getMethodIndex();
 
         // 追加每个模块的常量和字节码，修正常量索引和函数偏移
         for (auto& [modName, pending] : pendingModules_) {
@@ -574,12 +586,18 @@ public:
             // 追加模块字节码
             mergedBytecode.insert(mergedBytecode.end(), pending.moduleBytecode.begin(), pending.moduleBytecode.end());
             // 追加模块函数条目（修正 entry 偏移）
+            uint8_t moduleFnBase = static_cast<uint8_t>(mergedFunctions.size());
             for (auto& fn : pending.functions) {
                 VMBase::FunctionEntry e;
                 e.entry = static_cast<uint16_t>(fn.entry + codeOffset);
                 e.arity = fn.arity;
                 e.nlocals = fn.nlocals;
                 mergedFunctions.push_back(e);
+            }
+            // 模块方法的下标要加上 base 才指向合并后函数表里的位置。
+            // 不加就是「跨模块调方法静默调到别人的函数上」—— 那种 bug 极难查。
+            for (const auto& [mkey, midx] : pending.methods) {
+                mergedMethods[mkey] = static_cast<uint8_t>(midx + moduleFnBase);
             }
             // 更新 moduleExports_ 中函数类型导出的索引
             for (auto& [expName, localIdx] : pending.exportFnIndices) {
@@ -594,6 +612,7 @@ public:
         }
         vm->load(mergedBytecode);
         vm->setFunctions(mergedFunctions);
+        vm->setMethodTable(mergedMethods);
 
         if (config.debug_mode) {
             std::cout << "\n=== Execution ===" << std::endl;
@@ -839,6 +858,7 @@ public:
             fns.push_back(e);
         }
         vm->setFunctions(fns);
+        vm->setMethodTable(BytecodeFile::deriveMethodTable(bc.functions));
         vm->run();
         captureVMError();
         return last_result;

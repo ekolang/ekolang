@@ -1,0 +1,20 @@
+== 1 懒加载 ==
+第一次  Hit -> 1
+第二次  Hit -> 2
+第三次  Hit -> 3
+== 2 急加载 ==
+Insert -> 1
+Insert -> 2
+Insert -> 3
+== 3 身份证明 ==
+a == b      -> true
+c == d      -> true
+两个单例互相独立 -> false
+改 a 之后 b 的 port -> 9999
+== 4 封装漏洞 ==
+掏空后再 Hit -> 1
+重建后 a == GetInstance() -> false
+== 5 跨函数共享 ==
+深层调用读到的 hits*100 -> 100
+确认 §4 之后 hits 确实被重置 -> 1
+done

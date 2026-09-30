@@ -1,0 +1,149 @@
+// ============================================================================
+// test_range_map.eko —— 2026-09-30 修的四个缺陷的回归测试
+// ----------------------------------------------------------------------------
+// 这一组测试看着琐碎，但每一个都对应一个「静默给错答案」而不是「报错」的缺陷。
+// 静默的缺陷最贵：用户会以为是自己写错了。
+//
+// 1. Lexer：双引号字符串里的单引号会提前结束字符串
+// 2. VM：`for x := range <map>` 一次都不迭代，也不报错
+// 3. native：`for ... range <局部 map>` 产出 (0, nil)、(1, nil)
+// 4. Compiler：`case`/`default` 下面写两条语句（不加花括号）会让编译器死循环
+// ============================================================================
+
+// ---------------------------------------------------------------------------
+// 缺陷 1：Lexer 把 ' 也当成字符串终止符
+// ---------------------------------------------------------------------------
+// 修复前：`print("'circl'")` 会在第一个 ' 处截断，剩下的 circl 被当成标识符，
+// 报出来的是完全指不到位置的「Variable 'circl' not declared」。
+func lexerQuote() {
+  print("  双引号里含单引号:", "it's fine")
+  print("  单引号里含双引号:", 'say "hi"')
+  print("  成对单引号:", "'quoted'")
+  print("  混合:", "a 'b' c")
+}
+
+// ---------------------------------------------------------------------------
+// 缺陷 2/3：range over map 的语义，两后端必须一致
+// ---------------------------------------------------------------------------
+// 语义（与 Go 不同，与 eko 自己的 slice 行为一致）：
+//   单变量 -> 值
+//   双变量 -> (键, 值)
+// 切片单变量给的也是「元素」而不是「下标」，所以 map 单变量给「值」是自洽的。
+
+var globalMap = {"a": 1, "b": 2, "c": 3}
+
+func rangeGlobal() {
+  print("  全局 map 单变量:")
+  for x := range globalMap { print("    x =", x) }
+  print("  全局 map 双变量:")
+  for k, v := range globalMap { print("   ", k, "->", v) }
+}
+
+// 修复前 native 对局部 map 产出 (0, nil) / (1, nil)。
+func rangeLocalLiteral() {
+  m := {"x": 10, "y": 20}
+  print("  局部字面量 单变量:")
+  for v := range m { print("    v =", v) }
+  print("  局部字面量 双变量:")
+  for k, v := range m { print("   ", k, "->", v) }
+}
+
+// 局部 map 先建空再逐条插入 —— 编译期完全看不出它是 map，
+// 修复前走的正是这条「猜不出来就按下标循环」的路径。
+func rangeLocalFilled() {
+  var m = {}
+  m["p"] = 100
+  m["q"] = 200
+  print("  局部逐条插入 双变量:")
+  for k, v := range m { print("   ", k, "->", v) }
+}
+
+// 从别的函数拿回来的 map —— 编译期同样看不出。
+func makeMap() {
+  return {"m1": "v1", "m2": "v2"}
+}
+
+func rangeFromCall() {
+  m := makeMap()
+  print("  函数返回的 map:")
+  for k, v := range m { print("   ", k, "->", v) }
+}
+
+// map 作为参数传进来 —— 最常见的写法，编译期无从判断。
+func rangeParam(m) {
+  print("  map 参数:")
+  for k, v := range m { print("   ", k, "->", v) }
+}
+
+// ---------------------------------------------------------------------------
+// range 循环体里的 break / continue
+// ---------------------------------------------------------------------------
+// 修复前 native 把循环体塞进 eko_map_foreach 的 lambda，g++ 报
+// "break statement not within loop or switch"，整个文件编译不过。
+
+func rangeBreak(m) {
+  print("  break 跳出:")
+  for k, v := range m {
+    if (v == 2) { break }
+    print("   ", k, "->", v)
+  }
+}
+
+func rangeContinue() {
+  s := [1, 2, 3, 4, 5]
+  print("  continue 跳过偶数:")
+  for v := range s {
+    if (v % 2 == 0) { continue }
+    print("    v =", v)
+  }
+}
+
+func rangeBreakMap() {
+  m := {"n1": 1, "n2": 2, "n3": 3}
+  print("  map 上 break:")
+  for k, v := range m {
+    if (v == 2) { break }
+    print("   ", k, "->", v)
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 缺陷 4：switch 的 case/default 多语句
+// ---------------------------------------------------------------------------
+// 修复前：编译器自己死循环（ekoc 进程不出声，不是程序运行期挂死）。
+// 加一对花括号能绕过去，所以现象很像「语法不支持」。
+func switchMulti(x) {
+  switch (x) {
+    case 1:
+      print("     case 1 第一句")
+      print("     case 1 第二句")
+      return "one"
+    default:
+      print("     default 第一句")
+      return "other"
+      print("     default 这句在 return 之后，仍然必须能编译")
+  }
+  return "unreachable"
+}
+
+print("=== 1. Lexer 引号 ===")
+lexerQuote()
+
+print("")
+print("=== 2. range over map ===")
+rangeGlobal()
+rangeLocalLiteral()
+rangeLocalFilled()
+rangeFromCall()
+rangeParam(globalMap)
+
+print("")
+print("=== 3. range 里的 break / continue ===")
+rangeBreak(globalMap)
+rangeContinue()
+rangeBreakMap()
+
+print("")
+print("=== 4. switch 多语句分支 ===")
+print("  switchMulti(1) ->", switchMulti(1))
+print("  switchMulti(9) ->", switchMulti(9))

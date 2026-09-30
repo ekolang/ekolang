@@ -7,12 +7,17 @@ build/
 *.lib
 *.dll
 *.log
+# 下面三条现在是**历史遗留**规则：native 产物已经隔离到
+# <系统临时目录>/eko-native-<pid>/，源树里不会再新产生（见 main.cpp 的
+# nativeArtifactDir）。保留是因为改动前留下的文件还可能躺在盘上。
 *.gen.cpp
 *.native.exe
 *.native.err.txt
-# g++ 的重定向目标改成带 pid 后缀后长这样（见 main.cpp / 1.2.1 节），
-# 上面那行只盖旧的固定名，会漏掉它们
+# 旧形态：g++ 的重定向目标曾经按 pid 加后缀（现在按目录隔离，文件名不带 pid）
 *.native.err.*.txt
+# bench.ps1 用 --artifacts 指定的固定产物目录（不能是临时目录，否则「exe 已存在
+# 就跳过编译」的缓存每次都不命中）
+test/_native_bench/
 test/bench_cpp.exe
 test/native_diff_report.txt
 CMakeCache.txt
@@ -21,6 +26,10 @@ cmake_install.cmake
 Makefile
 compile_commands.json
 .lgg_cache_*
+
+# Python 字节码缓存（test/ 下的 harness 脚本 import 后自动生成）
+__pycache__/
+*.pyc
 
 # 一次性探针的产物，不进版本库（文件本身留在盘上，不删）
 #   _*.out   探针重定向的输出

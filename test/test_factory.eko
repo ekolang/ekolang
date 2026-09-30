@@ -1,0 +1,278 @@
+// ============================================================================
+// 工厂模式（Factory Pattern）在 eko 中的三种形态
+// ----------------------------------------------------------------------------
+// 三种形态层层递进，也是 GoF 原始论文里的递进关系：
+//   1. 简单工厂   —— 一个函数，按参数决定造什么
+//   2. 工厂方法   —— 把"造哪一个"这件事本身变成可替换的东西
+//   3. 抽象工厂   —— 一次造一整族互相配套的产品
+//
+// eko 没有方法（无 receiver 语法）、没有继承、函数名不是值，
+// 所以三种形态全部是「全局函数 + map」的形态。下面每处降级都标了 [降级]。
+//
+// 关键前提（下面第 0 节实测）：map 是引用语义，可以当对象用。
+// ============================================================================
+
+
+// ---------------------------------------------------------------------------
+// 0. 前提验证：map 能当对象用吗？
+// ---------------------------------------------------------------------------
+// 工厂模式的前提是「造出来的东西得能被存起来、传下去、当字段读」。
+// eko 的 map 是引用语义，所以「对象」就是一个 map。
+// [实测] 下面这段是本文档的地基，如果它不成立整个工厂模式都无从谈起。
+
+func checkMapAsObject() {
+  var a = {"n": 1}
+  var b = a            // 引用拷贝，不是深拷贝
+  b["n"] = 99
+  print("  引用语义: a.n =", a["n"], "（b 改了 a 也跟着变 => 是同一个对象）")
+
+  // 字段可以放任何值：数字、字符串、嵌套 map、数组
+  var product = {
+    "kind": "circle",
+    "size": 5,
+    "meta": {"unit": "px"},
+    "tags": ["shape", "round"]
+  }
+  print("  嵌套 map:", product["meta"]["unit"], "| 数组:", product["tags"][1])
+}
+
+
+// ---------------------------------------------------------------------------
+// 1. 简单工厂（Simple Factory）
+// ---------------------------------------------------------------------------
+// 最朴素的一版：一个函数收一个字符串，返回对应的「产品」。
+// 产品统一形状：都有 "kind" 和 "area()" 需要的字段。
+// 客户端只知道 kind 字符串，不知道具体数字是怎么来的。
+
+func makeCircle() {
+  return {"kind": "circle", "r": 3.0}
+}
+
+func makeSquare() {
+  return {"kind": "square", "side": 4.0}
+}
+
+func makeTriangle() {
+  return {"kind": "triangle", "base": 6.0, "height": 3.0}
+}
+
+// 客户端不该知道 makeCircle 这些名字，只认 "circle" 这个标签。
+// [降级] 这里是字符串分派而不是多态分派：拼错 "circl" 不会编译报错，
+//        只会静默走到 default 分支。这是本模式在 eko 里的主要代价。
+func createShape(kind) {
+  switch (kind) {
+    case "circle":
+      return makeCircle()
+    case "square":
+      return makeSquare()
+    case "triangle":
+      return makeTriangle()
+    default:
+      return {"kind": "unknown", "r": 0.0}
+  }
+}
+
+// 产品自己带行为 —— 但 eko 没有方法，所以「行为」只能是另一个全局函数，
+// 由 kind 字符串分派。这是工厂模式在 eko 里最别扭的一处。
+func areaOf(shape) {
+  switch (shape["kind"]) {
+    case "circle":
+      return 3.14159 * shape["r"] * shape["r"]
+    case "square":
+      return shape["side"] * shape["side"]
+    case "triangle":
+      return shape["base"] * shape["height"] / 2.0
+    default:
+      return 0.0
+  }
+}
+
+
+// ---------------------------------------------------------------------------
+// 2. 工厂方法（Factory Method）
+// ---------------------------------------------------------------------------
+// 和简单工厂的区别：**造东西的决策被推迟了**。
+// 简单工厂是「客户端来问，你替我造」；
+// 工厂方法是「造哪个由子类/注册表决定」，简单工厂那一坨 switch 从调用点搬走了。
+//
+// eko 里没有继承，所以用「注册表 + 分派函数」顶替。
+// [降级] 工厂方法的经典形态是继承 AbstractFactory 并覆盖 createProduct()，
+//        eko 写不了；这里退化成一张 kind -> 分派分支的表。
+
+// 注册表：kind -> 造它的**全局函数名**。
+// [降级] 这里存的是字符串 "makeCircle"，不是函数本身。
+//        eko 的函数名不是值（`registry[k] = makeCircle` 会报
+//        「Variable 'makeCircle' not declared」），所以想动态调只能
+//        「查名字 + switch 跳过去」。加一种产品要改两个地方：
+//        加 makeXxx()，再往 switch 里加一条 case —— 这是本模式在 eko 里
+//        最大的折损，GoF 工厂方法本该是「加一个子类就完事」。
+var registry = {}
+
+func registerFactory(kind, makerName) {
+  registry[kind] = makerName
+}
+
+// 注册表里登记了哪些 kind。
+// 注意：eko 的 range 语义是「单变量 = 值，双变量 = (键, 值)」。
+// 所以想拿键**必须**写两个变量，写一个变量拿到的是 maker 名而不是 kind。
+// 这与 Go 的 `for k := range m`（给键）相反，是踩过才知道的地方。
+func registeredKinds() {
+  var out = []
+  for k, v := range registry {
+    out = append(out, k)
+  }
+  return out
+}
+
+// 真正的「工厂方法」：调用方不关心造什么，只管调 create()。
+// 造什么由注册表 + 分派决定。
+func create(kind) {
+  if (!has(registry, kind)) {
+    return {"kind": "unregistered", "r": 0.0}
+  }
+  switch (registry[kind]) {
+    case "makeCircle":   return makeCircle()
+    case "makeSquare":   return makeSquare()
+    case "makeTriangle": return makeTriangle()
+    default:             return {"kind": "unknown", "r": 0.0}
+  }
+}
+
+// 批量造：调用方完全不接触具体类型。
+func buildBatch(kinds) {
+  var batch = []
+  for i := 0; i < len(kinds); i = i + 1 {
+    batch = append(batch, create(kinds[i]))
+  }
+  return batch
+}
+
+
+// ---------------------------------------------------------------------------
+// 3. 抽象工厂（Abstract Factory）
+// ---------------------------------------------------------------------------
+// 简单工厂造**一个**产品；抽象工厂造**一族**互相配套的产品。
+// 典型场景：GUI 库要一次给出整套件（按钮 + 复选框 + 滚动条），
+// 且同一族内部风格必须一致 —— 你不会想要 Windows 风格的按钮配 GTK 风格的滚动条。
+//
+// 抽象工厂接口：createButton() / createCheckbox() / ...
+// 具体工厂：WinFactory / MacFactory / LinuxFactory
+//
+// [降级] 抽象工厂的标准收益是「换一族 = 换工厂对象，调用点一行不改」。
+//        eko 没有 interface 也没有方法，所以「工厂对象」只能是 map，
+//        调用点必须写成 ui["button"]() 这样的手工分派 —— map 里存不了函数，
+//        只能存 kind 标签再 switch。收益基本被吃掉，只剩下结构上的清晰。
+
+// 一个 UI 套件长什么样：三个件的 kind 标签，都带 "style" 表示风格。
+func winButton()  { return {"kind": "button",  "style": "win"} }
+func winCheck()   { return {"kind": "checkbox","style": "win"} }
+func winScroll()  { return {"kind": "scroll", "style": "win"} }
+
+func macButton()  { return {"kind": "button",  "style": "mac"} }
+func macCheck()   { return {"kind": "checkbox","style": "mac"} }
+func macScroll()  { return {"kind": "scroll", "style": "mac"} }
+
+func linuxButton() { return {"kind": "button",  "style": "linux"} }
+func linuxCheck()  { return {"kind": "checkbox","style": "linux"} }
+func linuxScroll() { return {"kind": "scroll", "style": "linux"} }
+
+// 具体工厂：返回一整套件。
+// 注意返回的 map 里每个值**又是一个 map** —— 抽象工厂的产品集合本身是个 map。
+func WinFactory() {
+  return {
+    "button":   winButton(),
+    "checkbox": winCheck(),
+    "scroll":   winScroll()
+  }
+}
+
+func MacFactory() {
+  return {
+    "button":   macButton(),
+    "checkbox": macCheck(),
+    "scroll":   macScroll()
+  }
+}
+
+func LinuxFactory() {
+  return {
+    "button":   linuxButton(),
+    "checkbox": linuxCheck(),
+    "scroll":   linuxScroll()
+  }
+}
+
+// 抽象工厂的分派点：按平台名选具体工厂。
+// [降级] 这就是文档里说的「按层名分派」—— 字符串分派，不是多态。
+func createUIKit(platform) {
+  switch (platform) {
+    case "win":   return WinFactory()
+    case "mac":   return MacFactory()
+    case "linux": return LinuxFactory()
+    default:      return {}
+  }
+}
+
+// 客户端只认套件的形状，不认具体工厂 —— 这是抽象工厂真正的收益：
+// 加一个 GTK 工厂，上面这个函数一行都不用改。
+func renderUI(kit) {
+  if (len(kit) == 0) {
+    return "（空套件）"
+  }
+  return kit["button"]["style"] + " 按钮 / "
+       + kit["checkbox"]["style"] + " 复选框 / "
+       + kit["scroll"]["style"] + " 滚动条"
+}
+
+
+// ===========================================================================
+// main
+// ===========================================================================
+
+func main() {
+  print("=== 0. 前提：map 能当对象 ===")
+  checkMapAsObject()
+
+  print("")
+  print("=== 1. 简单工厂 ===")
+  var c = createShape("circle")
+  var s = createShape("square")
+  var t = createShape("triangle")
+  var u = createShape("circl")          // 故意拼错
+  print("  circle   ->", c["kind"], "area =", areaOf(c))
+  print("  square   ->", s["kind"], "area =", areaOf(s))
+  print("  triangle ->", t["kind"], "area =", areaOf(t))
+  print("  'circl'  ->", u["kind"], "area =", areaOf(u))
+  print("  ^ 拼错不报错，静默给 unknown —— 这就是字符串分派的代价")
+
+  print("")
+  print("=== 2. 工厂方法 ===")
+  registerFactory("circle", "makeCircle")
+  registerFactory("square", "makeSquare")
+  print("  已注册:", registeredKinds())
+  var batch = buildBatch(["circle", "square", "circle", "trapezoid"])
+  var total = 0.0
+  for i := 0; i < len(batch); i = i + 1 {
+    total = total + areaOf(batch[i])
+  }
+  print("  批量造", len(batch), "个，type =", batch[0]["kind"], batch[1]["kind"],
+        batch[2]["kind"], batch[3]["kind"])
+  print("  面积合计 =", total)
+
+  print("")
+  print("=== 3. 抽象工厂 ===")
+  print("  win   ->", renderUI(createUIKit("win")))
+  print("  mac   ->", renderUI(createUIKit("mac")))
+  print("  linux ->", renderUI(createUIKit("linux")))
+  print("  bsd   ->", renderUI(createUIKit("bsd")))
+
+  print("")
+  print("=== 4. 三种形态的关系 ===")
+  // 抽象工厂也可以挂到简单工厂的注册表里 —— 这就是文档说的「简单工厂 + 策略」。
+  var made = createShape("square")
+  print("  createShape('square') 造出来的对象，字段:", made["kind"], made["side"])
+  var ui = createUIKit("mac")
+  print("  createUIKit('mac') 造出来的套件，件数:", len(ui))
+}
+
+main()

@@ -413,6 +413,8 @@ private:
     int64_t current_ival;
     int token_line;
     int token_column;
+    // 当前字符串的开引号字符（'"' 或 '\''）。STRING 状态只认它自己那一种。
+    char quote_char = '"';
     bool isHex;
 
     char peek() const {
@@ -650,6 +652,11 @@ private:
                         current_text += advance();
                     } else if (c == '"' || c == '\'') {
                         state = State::STRING;
+                        // 记住开引号是哪一个：字符串只能被**同种**引号关闭。
+                        // 否则 "it's fine" 会在第一个 ' 处提前结束，剩下的 it s fine
+                        // 被当成两个标识符，报出来的是莫名其妙的
+                        // 「Variable 'it' not declared」，错误信息指不到真正的行。
+                        quote_char = c;
                         advance();
                     } else if (c == '/' && peekNext() == '/') {
                         state = State::COMMENT_LINE;
@@ -744,7 +751,7 @@ private:
                     } else if (c == '\\') {
                         state = State::STRING_ESCAPE;
                         advance();
-                    } else if (c == '"' || c == '\'') {
+                    } else if (c == quote_char) {
                         addToken(TokenKind::STRING);
                         advance();
                         state = State::DONE;

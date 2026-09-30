@@ -9,6 +9,7 @@
 #include <fstream>
 #include <sstream>
 #include <functional>
+#include <unordered_map>
 
 // 字节码文件格式（5.5）：带源码哈希，命中校验可跳过编译。
 // 布局：MAGIC(4) | VERSION(1) | HASH_LEN(2) | HASH(HASH_LEN) | FUNCS(1)
@@ -103,6 +104,29 @@ public:
 
     // 9.5 字节码格式版本（缓存文件头写入，加载时校验，不匹配即视为失效）
     static uint8_t formatVersion() { return VERSION; }
+
+    // 从函数名反推方法分派表（`ClassName::method` -> 函数下标）。
+    //
+    // 缓存命中时用这个，而不是从缓存里再读一张表 —— 因为**表是可推导的**：
+    // 方法在函数表里本来就叫 `Class.method`，这个名字已经存在
+    // FunctionInfo::name 里了。类名和方法名都是标识符，都不含 '.'，所以
+    // 名字里恰好有一个 '.' 就一定是方法，加个 section 反而多一处会写错的代码。
+    //
+    // 前提：下标必须和最终 VM 函数表里的下标一致。缓存命中路径按
+    // cached.functions 的原序构造 function_table，所以这里用循环下标就对得上。
+    static std::unordered_map<std::string, uint8_t> deriveMethodTable(
+            const std::vector<FunctionInfo>& fns) {
+        std::unordered_map<std::string, uint8_t> t;
+        for (size_t i = 0; i < fns.size(); ++i) {
+            const std::string& n = fns[i].name;
+            size_t dot = n.find('.');
+            if (dot == std::string::npos || dot == 0 || dot + 1 >= n.size()) continue;
+            if (n.find('.', dot + 1) != std::string::npos) continue; // 两个点，不是方法
+            if (i > 0xFF) continue; // 函数下标是 uint8_t，超了本来也调不到
+            t[n.substr(0, dot) + "::" + n.substr(dot + 1)] = static_cast<uint8_t>(i);
+        }
+        return t;
+    }
 
     bool write(const std::string& filename,
                const std::string& source = "") const {

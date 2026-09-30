@@ -36,6 +36,51 @@ inline bool ekoIsBuiltin(const std::string& name) {
     return names.count(name) != 0;
 }
 
+// ── 类型名 ────────────────────────────────────────────────────────
+//
+// **类型名和内置函数是两件事，这里是类型名的唯一清单。**
+//
+// 为什么必须分开：2026-09-30 之前语言里**没有类型名表**，`int` / `float64` /
+// `string` 能出现在类型位置上，纯粹是因为它们**同时**登记在上面的转换函数表里
+// —— `SemanticAnalyzer` 遇到 IDENTIFIER 时会先问 `ekoIsBuiltin()`，是内置就跳过
+// 「未声明」检查。于是「哪些名字算类型」被「哪些名字能当函数调」意外地决定了：
+//
+//     make(chan int, 1)      ✅  int 在转换表里
+//     make(chan float64, 1)  ✅  同上
+//     make(chan string, 1)   ✅  同上
+//     make(chan bool, 1)     ❌  Variable 'bool' not declared
+//     make(chan float, 1)    ❌  Variable 'float' not declared
+//     make(chan int64, 1)    ❌  Variable 'int64' not declared
+//     make(chan any, 1)      ❌  Variable 'any' not declared
+//
+// 报错指向 `bool` 这个**类型名**，说它「未声明」—— 一个完全误导的位置，
+// 而用户无从得知真相只是「bool 不在转换函数表里」。
+// 同一张表还导致 `bool(1)` 不能用，而 `int(1.9)` 能用：类型系统的可用性
+// 取决于一张毫不相关的清单。
+//
+// 划清边界后，`ekoIsTypeName` 是类型的唯一判据，与转换函数表互不干涉。
+// 代价是要显式维护两份清单（一份函数、一份类型），换来的是两边可以各自演进：
+// 加一个 `uint32` 转换函数不会顺带发明 `uint32` 类型，反之亦然。
+//
+// **范围**：只登记内建类型名。`chan` 是关键字（TokenKind::CHAN），不走本表；
+// 用户声明的 `class X` / `type X` 也不在本表（那需要符号表，不是一张字面量表）。
+inline bool ekoIsTypeName(const std::string& name) {
+    static const std::unordered_set<std::string> names = {
+        // 整数。宽度后缀一律登记：**语义上它们都只是整数**，
+        // 本语言没有位宽相关的算术或溢出检查（见 SemanticAnalyzer 的 TypeKind），
+        // 所以 int8 == int64。把没登记的那个判成「不是类型」只会让
+        // `make(chan int32, 1)` 重新掉回「Variable 'int32' not declared」。
+        "int", "int8", "int16", "int32", "int64",
+        "uint", "uint8", "uint16", "uint32", "uint64",
+        "byte", "rune",
+        // 浮点。`float` 与 `float64` 同义（float 本来就是 float64 的别名）。
+        "float", "float32", "float64",
+        // 其余内建
+        "bool", "string", "any", "error", "void",
+    };
+    return names.count(name) != 0;
+}
+
 // 数学内建的参数个数：1 / 2 / 0（0 = 不是数学内建）。
 //
 // 单列一个函数而不是在 Compiler 里硬编码 if 链，是为了把「这个名字要几个

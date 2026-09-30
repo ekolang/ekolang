@@ -1,0 +1,47 @@
+=== 1. 统一访问器 ===
+  tree  totalSize = 35
+  tree  nodeCount = 6
+  tree  height    = 3
+  l2    totalSize = 20
+  l2    height    = 1
+  --- render(整棵树) ---
+   root [ 2 个子节点]
+     left [ 2 个子节点]
+       l1 ( 10 )
+       l2 ( 20 )
+     right [ 1 个子节点]
+       r1 ( 5 )
+  --- render(单个叶子，客户端不需要改一行) ---
+   lonely ( 42 )
+=== 2. 新增聚合器不动客户端 ===
+  maxLeaf(整棵树) = 20
+  leafOnlyCount   = 3
+=== 3. has() 是结构判据，kind 是自报标签 ===
+  liar 的 kind      = branch （自称 branch）
+  has(liar,children)= false （结构上它是叶子）
+  按 kind 判 → 会去读 liar["children"]，得到 nil，聚合崩在别处
+  按 has  判 → 当叶子，totalSize = 7 （正确降级）
+  同样地，一个 children 为空的真枝也不会被误判成叶子：
+    has(empty,children)= true   totalSize = 0   nodeCount = 1   height = 1
+=== 4. 引用语义：树与树共享节点 ===
+  初始   A = 3  B = 3
+  改 shared 一次：
+  A = 100  B = 100   shared = 100
+  ^ 三者一起变。treeA 里那个「节点」和 treeB 里的是同一个对象。
+  同样的别名问题也发生在 map 字段上（不是只有 slice）：
+  box1 = 50  box2 = 50
+  唯一可靠的解法是**手写深拷贝**，见下一节。
+=== 5. 手写深拷贝后互不影响 ===
+  shared = 100
+  A（用原对象）= 100
+  B（用深拷贝） = 3
+  ^ A 跟着变、B 不变。拷贝必须是递归的 ——
+    只拷一层（{"name":…,"size":…}）对有 children 的节点是无效的。
+  深拷贝本身也是聚合器的一种，和其他聚合器一样要判叶/枝：
+    拷贝后 totalSize 相同 = true
+    改原树最深处：原 = 116  拷贝 = 6
+=== 6. 无方法：聚合器只能写成自由函数 ===
+  totalSize(7) 会怎样？没类型系统，编译器不拦，运行期才炸。
+  这就是组合模式在 eko 里的真实成本：
+    结构上是清晰的，安全性上没有任何保证。
+全部通过
