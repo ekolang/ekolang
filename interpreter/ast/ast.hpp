@@ -513,6 +513,35 @@ struct FuncStmt : Stmt {
     }
 };
 
+// `struct Name { a int, b str }`
+//
+// 与 ClassStmt 的关键差别：class 体里装**方法**（运行期有函数体），
+// struct 体里装**字段声明**（只有名字和类型，自身不产生任何运行期代码）。
+// 字段存成有序 vector 而不是 map：实例化时要按声明顺序往实例里塞键，
+// 顺序错了会和 VM 侧的插入顺序不一致，print 的输出就分叉。
+struct StructStmt : Stmt {
+    struct Field {
+        std::string name;
+        std::string type;   // 原文照抄，不做校验 —— 类型系统还没有
+    };
+    std::string name;
+    std::vector<Field> fields;
+    StructStmt(std::string n, std::vector<Field> f)
+        : name(std::move(n)), fields(std::move(f)) {}
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Struct\", \"name\": \"" << jsonEscape(name)
+           << "\", \"fields\": [";
+        for (size_t i = 0; i < fields.size(); ++i) {
+            if (i) os << ", ";
+            os << "{\"name\": \"" << jsonEscape(fields[i].name)
+               << "\", \"type\": \"" << jsonEscape(fields[i].type) << "\"}";
+        }
+        os << "]}";
+    }
+};
+
 struct ClassStmt : Stmt {
     std::string name;
     std::unique_ptr<BlockStmt> body; // 方法定义在 body 中（FuncStmt）

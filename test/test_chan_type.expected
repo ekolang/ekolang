@@ -1,0 +1,13 @@
+int 族: 1 101 2 102 3 103
+int 族续: 4 104 5 105
+uint 族: 6 106 7 107 8 108
+uint 族续: 9 109 10 110
+byte/rune: 11 111 12 112
+浮点族: 1.5 2.5 3.5 4.5 5.5 6.5
+bool: true false
+string: hello world
+any/error: 7 8 9 10
+FIFO: 10 20 30
+过函数: true false
+标注无关: 83 1722
+chan-type 全部通过

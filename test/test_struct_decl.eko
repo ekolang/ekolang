@@ -1,75 +1,132 @@
-// test_struct_decl.eko —— struct 声明「静默截断函数」的回归测试
+// test_struct_decl.eko —— struct：声明 + 实例化 + 字段读写
 //
-// **这是本轮最严重的缺陷**：不报错、不崩溃、不警告，只是让 struct 之后的
-// 语句**静默消失**。
+// 本文件有三段历史：
 //
-// 根因：parseStructDef 把一个完整函数体**内联发射**到当前函数里，
-// 而体末尾带着一句 OP_RETURN —— 于是这句 OP_RETURN 把**外层函数**提前返回了：
+// 1. 最初只有「声明」。那时候 VM 侧的 OP_STRUCT_NEW 是半成品，native parser
+//    **完全不认识 struct 关键字**（报「期望表达式」，而且 synchronize() 找不到
+//    同步点会把整个文件吃掉）。所以这个文件是 VM 专属测试，native 差分必挂。
 //
-//     print(1)
-//     struct P { x int }
-//     print(2)        // 静默消失
+// 2. 补上实例化后暴露出 VM 侧两个静默错误（都不报错、不崩溃，只是数据是错的）：
+//    a) 字段表把**类型名**也收进去了。`struct Point { x int y int }` 的实例是
+//       `{x: nil, y: nil, int: nil}`，len == 3 —— `int` 成了一个字段。
+//       根因是 parseStructDef 原来「把体里所有 IDENTIFIER 都当字段」。
+//    b) `new(Point)` 的字段数被**硬编码成 0**，于是造出空对象 `{}`，
+//       两个字段凭空消失，类型实参被求值后整个丢掉。
 //
-// 顶层时它结束 main，函数里时它结束那个函数。
-// 修复前实测：顶层只输出 1；函数内输出 "a" 而 "b" 丢失。
+// 3. 现在两侧都补齐了：native 认 struct 关键字，VM 的字段表与 new() 都取真实
+//    声明。这个文件从「VM 专属」升级为「两端逐节一致」的回归测试。
 //
-// 修法：发射前先 emitJump(OP_JUMP) 跳过 struct 体，patchJump 落到体之后；
-//       FunctionInfo::entry 仍指向体内的 OP_STRUCT_NEW（万一将来有人真调它也对）。
-//
-// 注意：native 后端**完全不认识 struct 关键字**（parser 报「表达式语法错误」），
-// 所以本文件是 VM 专属测试，native 差分会报失败，属已知能力缺口。
+// 还有一个**只有把 struct 打印出来才会暴露**的一致性陷阱：
+// VM 侧 OP_STRUCT_NEW 原来按 `fieldCount * 2 + 4` 开桶，native 侧 EkoMap
+// 恒定 16 桶。map 的遍历顺序（print / range）是「桶号升序 + 桶内头插链序」，
+// 桶数不同 → 同一组键落进不同桶 → 打印顺序不同。两者只在 fieldCount == 6
+// 时偶然相等。下面 §4 用 8 字段的 Wide 钉住这一点。
 
-print("st-1", 1)
-struct P1 { x int }
-print("st-2", 2)
-print("st-3", 3)
+// ───────────────────────── §1 声明与实例化 ─────────────────────────
+struct Point { x int y int }
+p := Point()
+print("s1-decl", p)              // {x: nil, y: nil}
+print("s1-len", len(p))          // 2 —— 不是 3，类型名没有混进字段表
+
+// 字段读写
+p.x = 10
+p.y = 20
+print("s1-x", p.x)               // 10
+print("s1-y", p.y)               // 20
+print("s1-all", p)               // {x: 10, y: 20}
+print("s1-has", has(p, "x"))     // true
+
+// 读一个没声明过的字段 -> nil（不是报错）
+print("s1-missing", p.nope)      // nil
+
+// ───────────────────────── §2 new(Type) 与 P() 等价 ─────────────────────────
+q := new(Point)
+print("s2-new", q)               // {x: nil, y: nil}
+q.x = 1
+q.y = 2
+print("s2-set", q)               // {x: 1, y: 2}
+
+// 两个实例**互不共享**状态（每次构造都是新的 map）
+q.x = 100
+print("s2-iso-p", p.x)           // 10 —— 不能被 q.x 影响
+print("s2-iso-q", q.x)           // 100
+
+// new 写在 struct 声明**之前**也要能查到字段表
+r := new(Early)
+print("s2-fwd", r)               // {k: nil}
+struct Early { k int }
+
+// ───────────────────────── §3 类型在前 / 逗号分隔的写法 ─────────────────────────
+struct Person { str name, int age }
+who := Person()
+print("s3-empty", who)           // {name: nil, age: nil}
+who.name = "Alice"
+who.age = 25
+print("s3-set", who)             // {name: Alice, age: 25}
+print("s3-len", len(who))        // 2
 
 // 连续多个 struct
 struct A { x int }
-print("st-after-A", 4)
 struct B { y int }
-print("st-after-B", 5)
+print("s3-a", A())               // {x: nil}
+print("s3-b", B())               // {y: nil}
 
-// 多字段（跨行）
-struct Wide {
-    alpha int
-    beta int
-    gamma int
-}
-print("st-after-wide", 6)
+// ───────────────────────── §4 8 字段：桶数一致性 ─────────────────────────
+// 这一节是 §3 那个桶数陷阱的钉子。8 个字段时 VM 若仍按 2N+4=20 开桶，
+// 打印顺序会与 native 的 16 桶不同（{d,e,f,g,h,a,b,c} vs {a,...,h}）。
+struct Wide { a int b int c int d int e int f int g int h int }
+w := Wide()
+print("s4-wide", w)
+print("s4-len", len(w))          // 8
+w.d = 4
+print("s4-set", w)               // 只有 d 变了，顺序不变
 
-// struct 在函数里：**不能**截断该函数
+// ───────────────────────── §5 声明不得截断外层函数 ─────────────────────────
+// 这是本文件最初的回归点：parseStructDef 曾把整个 struct 体**内联发射**到
+// 当前函数里，而体末尾带着一句 OP_RETURN，于是它把**外层函数**提前返回了：
+//     print(1); struct P { x int }; print(2)   // 2 静默消失，无任何信号。
+// 下面几处 struct 都出现在「后面还有语句」的位置。
+print("s5-top", 1)
+struct Top { x int }
+print("s5-top", 2)
+
 func inFunc() {
-    print("fn-1")
+    print("s5-fn", 1)
     struct Local { q int }
-    print("fn-2")
+    print("s5-fn", 2)
+    return 42
 }
-print("st-before-call", 7)
-inFunc()
-print("st-after-call", 8)
+print("s5-ret", inFunc())
 
-// struct 之后的显式 return 必须照常返回
-func withReturn() {
-    print("fn-3")
-    struct Local2 { q int }
-    print("fn-4")
-    return 99
+func makeLocal() {
+    struct Made { v int }
+    return Made()            // 在函数体里实例化
 }
-print("st-return-value", withReturn())
-print("st-after-return", 9)
+print("s5-made", makeLocal())
 
-// struct 在循环体里
-print("st-loop-pre")
+// struct 在循环体里：每轮都是一次新声明 + 一次新实例
+print("s5-loop")
 for i := 0; i < 3; i = i + 1 {
     struct InLoop { v int }
-    print("st-loop-iter", i)
+    lv := InLoop()
+    lv.v = i
+    print("s5-iter", lv)    // {v: 0} / {v: 1} / {v: 2}
 }
-print("st-loop-post", 10)
 
 // struct 在 if 分支里
-print("st-if-pre")
+print("s5-if")
 if (1 < 2) {
     struct InIf { v int }
-    print("st-if-body")
+    print("s5-ifbody", InIf())
 }
-print("st-if-post", 11)
+
+// ───────────────────────── §6 实例当值传递 ─────────────────────────
+func bump(pt) {
+    pt.x = pt.x + 1000
+    return pt
+}
+base := Point()
+base.x = 5
+print("s6-before", base.x)      // 5
+print("s6-after", bump(base).x) // 1005
+print("s6-same", base.x)        // 1005 —— map 是引用语义，与 map 字面量一致

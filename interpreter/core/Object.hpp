@@ -29,14 +29,13 @@ enum class ObjectType : uint8_t {
 //
 // 用 `__` 前缀（Python 的 dunder 风格）而不是别的，是为了让用户自己造元数据时
 // 有个明确的「这块别碰」信号；真想读 `m["__type"]` 仍然读得到。
-// 与 backends/eko_runtime.h 里那份定义**同名同体**，靠同一个宏去重。
-// main.cpp 会同时 include 这两个头，两份 inline 同名定义在同一 TU 里是重定义错误，
-// 会让整个项目编译不过（2026-09-30 13:44 实测）。
-// 这里只加宏守卫，不动函数体 —— 两份实现本来就完全一致，谁先被 include 谁生效。
-#ifndef EKO_HIDDEN_KEY_DEFINED
-#define EKO_HIDDEN_KEY_DEFINED
+// 2026-09-30 13:44 踩过的坑：这份和 backends/eko_runtime.h 里的同名函数
+// 都是 inline，main.cpp 同时 include 两个头 → 同一 TU 里重定义，整个项目编译不过。
+// 当时两边加了个共用的宏守卫；后来 eko_runtime.h 那边把函数改名了，冲突不存在了，
+// 所以这里的守卫已撤掉。**教训见 13 步文档 §4.7**：在 header 里放 inline 小工具时，
+// 名字要么和别的 header 里的错开，要么放进一个共享的小头 —— 重名 inline 只有在
+// 「同时 include 两个头的那个 TU」里才炸，往往不是正在改的那个人跑到的。
 inline bool isHiddenKey(const char* k) { return k && k[0] == '_' && k[1] == '_'; }
-#endif
 
 // 8.3 VM 对象接入 GC：工厂函数在传入 gc 时改用 gc->allocateRaw 并把对象挂入 GC 链。
 // 仅前向声明：方法体（调用 gc.mark/allocateRaw）在 Object.cpp 中定义，避免与 GC.hpp 循环包含。

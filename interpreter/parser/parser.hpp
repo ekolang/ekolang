@@ -119,6 +119,7 @@ private:
             case TokenKind::IF: case TokenKind::WHILE: case TokenKind::FOR:
             case TokenKind::SWITCH: case TokenKind::FUNC: case TokenKind::VAR:
             case TokenKind::CONST: case TokenKind::CLASS: case TokenKind::IMPORT:
+            case TokenKind::STRUCT:
             case TokenKind::RETURN: case TokenKind::BREAK: case TokenKind::CONTINUE:
             case TokenKind::TRY: case TokenKind::PRINT: case TokenKind::INPUT:
             case TokenKind::READ: case TokenKind::WRITE: case TokenKind::CLEAR:
@@ -160,6 +161,7 @@ private:
     std::unique_ptr<ast::Stmt> declaration() {
         if (match(TokenKind::FUNC))   return funcDeclaration();
         if (match(TokenKind::CLASS))  return classDeclaration();
+        if (match(TokenKind::STRUCT)) return structDeclaration();
         if (match(TokenKind::IMPORT)) return importDeclaration();
         if (match(TokenKind::EXPORT)) return exportDeclaration();
         if (match(TokenKind::VAR))    return varDeclaration(false);
@@ -223,6 +225,53 @@ private:
         auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body));
         f->line = tok.line; f->column = tok.column;
         return f;
+    }
+
+    // `struct Name { a int, b str }`
+    //
+    // 之前 native parser **完全不认识 struct 关键字**，于是
+    //     struct P { x int }
+    // 掉到 expressionStatement -> ... -> primary() 的兜底，报
+    //     语法错误: 期望表达式 (遇到 'struct')
+    // 更糟的是 isAtStatementStart() 里原本也没有 STRUCT，panic 之后
+    // synchronize() **找不到任何同步点**，把整个文件剩下的内容一起吃掉，
+    // 一次笔误变成满屏错误。
+    //
+    // 字段体同时认两种顺序（仓库里两种都真实存在）：
+    //     struct P { x int }         名在前 —— test_struct_decl.eko
+    //     struct P { int x, int y }  类型在前 —— interpreter/test/struct_test
+    // 消歧规则和 Compiler::scanStructFields 一致：第一个 token 是类型
+    // 关键字就取第二个当字段名，否则取第一个。两处必须同规则，否则
+    // `p.x` 在一个后端存在、在另一个不存在。
+    std::unique_ptr<ast::Stmt> structDeclaration() {
+        auto tok = previous();
+        std::string name = consume(TokenKind::IDENTIFIER, "期望 struct 名").text;
+        consume(TokenKind::LBRACE, "struct 体期望 '{'");
+        std::vector<ast::StructStmt::Field> fields;
+        while (!check(TokenKind::RBRACE) && !isAtEnd()) {
+            if (!match(TokenKind::IDENTIFIER)) { advance(); continue; }
+            std::string first = previous().text;
+            if (check(TokenKind::IDENTIFIER)) {
+                std::string second = advance().text;   // `int x` 或 `x int`
+                fields.push_back(isTypeWord(first)
+                                     ? ast::StructStmt::Field{second, first}
+                                     : ast::StructStmt::Field{first, second});
+            } else {
+                fields.push_back({first, ""});         // 只有名字没写类型
+            }
+            if (check(TokenKind::COMMA) || check(TokenKind::SEMICOLON)) advance();
+        }
+        consume(TokenKind::RBRACE, "期望 '}' 结束 struct 体");
+        auto s = std::make_unique<ast::StructStmt>(name, std::move(fields));
+        s->line = tok.line; s->column = tok.column;
+        return s;
+    }
+
+    static bool isTypeWord(const std::string& s) {
+        return s == "int" || s == "str" || s == "string" || s == "float" ||
+               s == "float64" || s == "bool" || s == "byte" || s == "num" ||
+               s == "number" || s == "any" || s == "void" || s == "map" ||
+               s == "list" || s == "slice" || s == "chan";
     }
 
     std::unique_ptr<ast::Stmt> classDeclaration() {

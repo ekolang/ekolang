@@ -2066,7 +2066,19 @@ public:
     op_struct_new: {
         uint8_t dst = readByte();
         uint8_t fieldCount = readByte();
-        MapObject* obj = MapObject::create(fieldCount * 2 + 4, &gc);
+        // 桶数**固定 16**，不给 struct 开小表。
+        //
+        // 曾经是 `fieldCount * 2 + 4`：只有 fieldCount == 6 时才正好等于 16。
+        // 而 map 的遍历顺序（print / range）= 桶号升序 + 桶内头插链序，
+        // 桶数一变，同一组键就落到不同的桶里，输出顺序随之变。native 侧的
+        // EkoMap 是硬编码 16 桶的，所以「6 个字段的 struct 两端一致、7 个就
+        // 不一致」—— 一个只有凑巧相等时才成立的巧合。
+        //
+        // 统一成 16 之后，`struct P {...}` 造出来的实例和一个等价的 map
+        // 字面量在存储上完全同构，两端逐节一致也不再依赖字段数。
+        // MapObject::set() 本来就不扩容，桶数纯粹是初始值，不存在「表太小
+        // 会溢出」的问题。
+        MapObject* obj = MapObject::create(16, &gc);
         // 读取字段名并初始化为 nil
         for (uint8_t i = 0; i < fieldCount; ++i) {
             uint8_t nameIdx = readByte();

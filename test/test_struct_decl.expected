@@ -1,22 +1,35 @@
-st-1 1
-st-2 2
-st-3 3
-st-after-A 4
-st-after-B 5
-st-after-wide 6
-st-before-call 7
-fn-1
-fn-2
-st-after-call 8
-st-return-value fn-3
-fn-4
-99
-st-after-return 9
-st-loop-pre
-st-loop-iter 0
-st-loop-iter 1
-st-loop-iter 2
-st-loop-post 10
-st-if-pre
-st-if-body
-st-if-post 11
+s1-decl {x: nil, y: nil}
+s1-len 2
+s1-x 10
+s1-y 20
+s1-all {x: 10, y: 20}
+s1-has true
+s1-missing nil
+s2-new {x: nil, y: nil}
+s2-set {x: 1, y: 2}
+s2-iso-p 10
+s2-iso-q 100
+s2-fwd {k: nil}
+s3-empty {name: nil, age: nil}
+s3-set {name: Alice, age: 25}
+s3-len 2
+s3-a {x: nil}
+s3-b {y: nil}
+s4-wide {a: nil, b: nil, c: nil, d: nil, e: nil, f: nil, g: nil, h: nil}
+s4-len 8
+s4-set {a: nil, b: nil, c: nil, d: 4, e: nil, f: nil, g: nil, h: nil}
+s5-top 1
+s5-top 2
+s5-ret s5-fn 1
+s5-fn 2
+42
+s5-made {v: nil}
+s5-loop
+s5-iter {v: 0}
+s5-iter {v: 1}
+s5-iter {v: 2}
+s5-if
+s5-ifbody {v: nil}
+s6-before 5
+s6-after 1005
+s6-same 1005

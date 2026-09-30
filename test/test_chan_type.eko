@@ -1,0 +1,169 @@
+// test_chan_type.eko —— `chan` 作为**类型**的覆盖面
+// ============================================================================
+// 本文件锁的是 2026-09-30 那一轮「chan 变成真正的类型」里**已经在 VM 侧生效**的部分。
+// 动机：此前 `make(chan T, n)` 能用**纯属巧合** ——
+//
+//   语言里没有类型名表。能写出来的 T 只有 int / float64 / string 三个，
+//   而它们能过的唯一原因是它们**同时**登记在 core/Builtins.hpp 的
+//   内建**转换函数**表里（SemanticAnalyzer 跳过内建名的「未声明」检查）。
+//   于是：
+//       make(chan int, 2)      ✅ 能过
+//       make(chan bool, 1)     ❌ Variable 'bool' not declared
+//       make(chan float, 1)    ❌ Variable 'float' not declared
+//       make(chan int64, 1)    ❌ Variable 'int64' not declared
+//       make(chan any, 1)      ❌ Variable 'any' not declared
+//   报错指向一个**类型名**说它「未声明」，用户完全无从得知真相只是
+//   「bool 不在转换函数表里」。
+//
+// 修法是划清两张表：ekoIsTypeName（类型）不再与 ekoIsBuiltin（转换函数）混用。
+// 本文件钉住「所有登记在 ekoIsTypeName 里的类型名都能用」这条不变量，
+// 免得以后有人往类型表里加一个名字却忘了同步别处。
+//
+// ---------------------------------------------------------------------------
+// ⚠️ 本文件**故意不给满的 channel 发送**。原因见文末「已知缺陷 1」：
+// 往已满的 channel 发送会让整个程序**静默停止输出并 exit 0**。
+// 那是一个先于本轮改动就存在的 VM 缺陷，不该被 .expected 固化成「正常行为」。
+// ============================================================================
+
+// ---- 1. 整数族：宽度后缀一律可用（语义上都是整数，语言没有位宽检查）----
+// 约定：cap=2，恰好发 2 收 2。
+ci8   := make(chan int8, 2)
+ci16  := make(chan int16, 2)
+ci32  := make(chan int32, 2)
+ci64  := make(chan int64, 2)
+ci    := make(chan int, 2)
+cu    := make(chan uint, 2)
+cu8   := make(chan uint8, 2)
+cu16  := make(chan uint16, 2)
+cu32  := make(chan uint32, 2)
+cu64  := make(chan uint64, 2)
+cby   := make(chan byte, 2)
+cru   := make(chan rune, 2)
+ci8 <- 1
+ci8 <- 101
+ci16 <- 2
+ci16 <- 102
+ci32 <- 3
+ci32 <- 103
+ci64 <- 4
+ci64 <- 104
+ci <- 5
+ci <- 105
+print("int 族:", <-ci8, <-ci8, <-ci16, <-ci16, <-ci32, <-ci32)
+print("int 族续:", <-ci64, <-ci64, <-ci, <-ci)
+
+cu <- 6
+cu <- 106
+cu8 <- 7
+cu8 <- 107
+cu16 <- 8
+cu16 <- 108
+cu32 <- 9
+cu32 <- 109
+cu64 <- 10
+cu64 <- 110
+print("uint 族:", <-cu, <-cu, <-cu8, <-cu8, <-cu16, <-cu16)
+print("uint 族续:", <-cu32, <-cu32, <-cu64, <-cu64)
+
+cby <- 11
+cby <- 111
+cru <- 12
+cru <- 112
+print("byte/rune:", <-cby, <-cby, <-cru, <-cru)
+
+// ---- 2. 浮点族：float 是 float64 的别名，语言里没有单精度 ----
+cf   := make(chan float, 2)
+cf32 := make(chan float32, 2)
+cf64 := make(chan float64, 2)
+cf <- 1.5
+cf <- 2.5
+cf32 <- 3.5
+cf32 <- 4.5
+cf64 <- 5.5
+cf64 <- 6.5
+print("浮点族:", <-cf, <-cf, <-cf32, <-cf32, <-cf64, <-cf64)
+
+// ---- 3. 其余内建类型名 ----
+// bool / string 这两个此前**必然**失败，是本轮改动最直接的证据。
+cb := make(chan bool, 2)
+cb <- true
+cb <- false
+print("bool:", <-cb, <-cb)
+
+cs := make(chan string, 2)
+cs <- "hello"
+cs <- "world"
+print("string:", <-cs, <-cs)
+
+cany := make(chan any, 2)
+cany <- 7
+cany <- 8
+cerr := make(chan error, 2)
+cerr <- 9
+cerr <- 10
+print("any/error:", <-cany, <-cany, <-cerr, <-cerr)
+
+// ---- 4. 类型名不影响既有语义：FIFO 仍然成立 ----
+f := make(chan int, 3)
+f <- 10
+f <- 20
+f <- 30
+print("FIFO:", <-f, <-f, <-f)
+
+// ---- 5. channel 穿过函数边界仍然是同一个对象 ----
+func mk() {
+  return make(chan bool, 2)
+}
+m := mk()
+m <- true
+m <- false
+print("过函数:", <-m, <-m)
+
+// ---- 6. 元素类型标注不影响收发：标注是标注，值还是那个值 ----
+// `n` 声明为 int channel，收到的仍然是普通整数，可自由参与算术。
+n := make(chan int, 2)
+n <- 41
+n <- 42
+a := <-n
+b := <-n
+print("标注无关:", a + b, a * b)
+
+// ============================================================================
+// 已知缺陷与未覆盖（2026-09-30 实测，诚实记录，不要当成「已支持」）
+// ----------------------------------------------------------------------------
+// 【已知缺陷 1，VM，先于本轮改动存在】往已满的 channel 发送
+//   -> 整个程序**静默停止输出并 exit 0**。不是「丢掉这个值继续跑」。
+//   实测（VM 后端，59c152e 与本轮改动后行为完全一致）：
+//       ch := make(chan int, 1); ch <- 1; ch <- 2; print(<-ch)
+//         -> 没有任何输出，exit 0
+//       ch := make(chan int, 1); ch <- 1; ch <- 2; ch <- 3; print(<-ch)
+//         -> 没有任何输出，exit 0
+//   对照：cap=2 发 2 收 2 正常；cap=1 发 1 收 1 正常。
+//   文档 14 §3.1 把它记作「满了静默丢弃该值」，实测比那更严重 ——
+//   丢的不只是值，是**之后所有语句的执行**。
+//   归 VMOptimized.hpp 的 op_chan_send / Object.hpp 的 ChannelObject::send，
+//   两条线都不在我这条线上（Compiler.hpp / VMOptimized.hpp 由别的 session 在改）。
+//   本文件的 .expected 因此**刻意避开**给满的 channel 发送，
+//   免得把这个缺陷固化成「正常行为」。
+//
+// 【未覆盖 1】native 后端还不能跑。parser 现在能建出真正的 AST 节点
+//   （TypeExpr / MakeChanExpr，两种语法归一成同一个节点），但 NativeBackend
+//   缺 emitExpr 分支与 EkoChan 运行时，所以 native 报
+//       native backend: 不支持的表达式类型
+//   —— 响亮地失败，不是静默生成错代码，属于分步实施的预期中间态。
+//
+// 【未覆盖 2】`var ch chan int` 在 VM 侧仍不支持。语义分析器已认得类型标注
+//   （不再报「Variable 'int' not declared」），但 Compiler.hpp 的 token 路径
+//   还没有，VM 报的是「'int' 只能作为赋值或调用的左值」。
+//   而 `var ch chan int = make(chan int, 1)` 更糟：它 **exit 0 并打印 nil** ——
+//   ch 绑成 nil、发送被静默丢弃。**比报错危险得多**，已列入 Compiler.hpp 交接单。
+//
+// 【未覆盖 3】`ch := chan(int, 2)`（channel 字面量）在 VM 侧仍不支持，
+//   报「期望表达式（遇到 'UNKNOWN'）」；native 侧能解析成 MakeChanExpr。
+//
+// 【行为变化 4】类型名当**值**用（`x := bool`）现在得到 nil 而不是报错。
+//   这与 `x := int` 的既有行为一致（int 一直是内建名，一直给 nil）。
+//   真的没声明的变量（`x := zzz`）仍然照常报「Variable 'zzz' not declared」。
+// ============================================================================
+
+print("chan-type 全部通过")

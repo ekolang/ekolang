@@ -539,9 +539,29 @@ public:
                 // 于是报 "Variable 'close' not declared"。
                 // print/input/read/write 等被词法器识别成关键字，走各自的
                 // case 分支；这里只处理仍是 IDENTIFIER 的那批内置名。
+                // 裸函数调用语句：`f(a, b)`。判据只有「名字后面紧跟 (」——
+                // 赋值目标是 `x = ...`、短声明是 `x := ...`，第二个 token
+                // 都不是 LPAREN，所以这个判据不会误伤那两条路。
+                //
+                // 以前**所有** `name(...)` 都掉进 analyzeAssignment：它把 name
+                // 当赋值目标查了一遍（这步有用，能报「函数没定义」），然后遇到
+                // `(` 就 break，把实参 token 留在原地。语句循环接着把 `a` `,`
+                // `b` 当成一条条新语句重扫 —— 实参里的标识符于是被当成变量引用：
+                //     f("a", "go".Loud())  ->  错误: Variable 'Loud' not declared
+                // 报的是 `Loud` 没声明，真因却是**实参从来没被当成表达式分析过**。
+                // 内建还是用户函数都一样，因为漏的是实参，不是函数名。
+                //
+                // 互递归（`func isEven` 调 `isOdd`）以前能过也是同一个侥幸：
+                // 实参 `n - 1` 里没有标识符，被重扫成噪声刚好无害。
                 if (pos + 1 < tokens.size() &&
-                    tokens[pos + 1].kind == TokenKind::LPAREN &&
-                    ekoIsBuiltin(tokens[pos].text)) {
+                    tokens[pos + 1].kind == TokenKind::LPAREN) {
+                    // 函数名本身仍要查：调了个不存在的函数是真实错误，
+                    // 不能因为改成表达式分析就放过去。
+                    if (!ekoIsBuiltin(tok.text) && !ekoIsTypeName(tok.text) &&
+                        !current_scope->find(tok.text)) {
+                        addError("Variable '" + tok.text + "' not declared",
+                                 tok.line, tok.column);
+                    }
                     return analyzeBuiltinCallStatement(tokens, pos);
                 }
                 return analyzeAssignment(tokens, pos);
@@ -1107,6 +1127,15 @@ public:
                 pos++;
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER) {
                     pos++;
+                    // `recv.M(args)` 作为一条独立语句：成员名后面紧跟 `(`。
+                    // 不吃掉实参的话，实参里的标识符会被语句循环当变量引用 ——
+                    // 和上面 `name(...)` 那条是同一个漏洞的第二个入口。
+                    // 注意这**不影响** `obj.M = v`（赋值目标）：那时下一个
+                    // token 是 `=` 不是 `(`，下面的赋值分支照常处理。
+                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN) {
+                        pos = skipCallArgs(tokens, pos);
+                        break;
+                    }
                 } else {
                     break;
                 }
@@ -1198,29 +1227,42 @@ public:
         return pos;
     }
 
+    // 吃掉 `(` 已消费之后剩下的实参列表，返回**右括号之后**的位置。
+    // pos 指向 '('。
+    //
+    // 实参逐个按表达式分析（和 Compiler 侧 parseCall 一致），所以嵌套的
+    // `f(g(x), y.M(z))` 里那些标识符会被正常解析，不会掉到语句循环里被
+    // 当成新语句重扫。
+    //
+    // 与 analyzeBuiltinCallStatement 里那段循环是同一套逻辑，抽出来是因为
+    // 「调用语句」有两个入口（裸函数名、成员名），两份拷贝意味着两处都得
+    // 记得同步。
+    size_t skipCallArgs(const std::vector<Token>& tokens, size_t pos) {
+        pos++;   // 消费 '('
+        if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
+            return pos + 1;   // 空参数列表
+        }
+        while (pos < tokens.size() && tokens[pos].kind != TokenKind::RPAREN) {
+            TypeKind argType = TypeKind::UNKNOWN;
+            pos = analyzeExpression(tokens, pos, argType);
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) {
+                pos++;
+                continue;
+            }
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
+                pos++;
+            }
+            break;
+        }
+        return pos;
+    }
+
     // 把 `name(a, b, c)` 当作表达式语句分析：实参逐个按表达式分析，
     // 返回值丢弃。pos 指向 name 本身。
     size_t analyzeBuiltinCallStatement(const std::vector<Token>& tokens, size_t pos) {
         pos++;   // 消费函数名
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN) {
-            pos++;   // 消费 '('
-            // 空参数列表
-            if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
-                pos++;
-            } else {
-                while (pos < tokens.size()) {
-                    TypeKind argType = TypeKind::UNKNOWN;
-                    pos = analyzeExpression(tokens, pos, argType);
-                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) {
-                        pos++;
-                        continue;
-                    }
-                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
-                        pos++;
-                    }
-                    break;
-                }
-            }
+            pos = skipCallArgs(tokens, pos);
         }
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
             pos++;
@@ -1233,10 +1275,34 @@ public:
 
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN) {
             pos++;
-            TypeKind exprType = TypeKind::UNKNOWN;
-            pos = analyzeExpression(tokens, pos, exprType);
+            // **逐个实参**分析。之前只分析了第一个就往下走，返回位置落在逗号上；
+            // 语句循环从逗号继续，把后面的实参 token 当成一条条新语句重扫 ——
+            // 实参里的标识符于是被当成未声明变量：
+            //     print("a", "go".Loud())  ->  Variable 'Loud' not declared
+            // 报的是第二个实参里的方法名，真因是第二个实参从没被当表达式看过。
+            // 只扫第一个就返回这件事以前没暴露过，是因为普通实参（数字、字符串、
+            // 已声明的变量）被重扫时都是「不认识的 token 逐个跳过」的无害结果。
+            //
+            // 循环结构与 Compiler::parsePrint 对齐，包括尾逗号（`print(1, 2,)`）。
             if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
-                pos++;
+                pos++;   // 空参数列表 print()
+            } else {
+                for (;;) {
+                    TypeKind exprType = TypeKind::UNKNOWN;
+                    pos = analyzeExpression(tokens, pos, exprType);
+                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) {
+                        pos++;
+                        if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
+                            pos++;   // 尾逗号：print(1, 2,)
+                            break;
+                        }
+                        continue;
+                    }
+                    if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
+                        pos++;
+                    }
+                    break;
+                }
             }
         }
 

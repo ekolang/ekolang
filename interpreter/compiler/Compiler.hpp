@@ -50,6 +50,29 @@ private:
     // 所以没法静态解析成函数下标，只能把表交给运行期。
     std::unordered_map<std::string, uint8_t> methodIndex_;
 
+    // `struct X { ... }` 声明过的类型名 -> 字段名列表（按声明顺序）。
+    //
+    // 存在的理由是 `new(X)`：它得知道 X 有哪些字段才能发出正确的
+    // OP_STRUCT_NEW 操作数。此前 `new` 分支把字段数**硬编码成 0**，于是
+    //     struct Point { x int y int }
+    //     p := new(Point)
+    //     print(p)          // {} —— 两个字段凭空消失，且无任何报错
+    // 类型名被求值进寄存器后**整个丢掉**。
+    //
+    // 由 prescanGlobals 预登记（而不是等 parseStructDef 编到才记），
+    // 否则 `p := new(Point)` 写在 `struct Point` **之前**时查不到字段，
+    // 同样静默退化成 0 字段 —— 和上面那个 bug 一模一样，只是更难发现。
+    std::unordered_map<std::string, std::vector<std::string>> structTypes_;
+
+    // 判定一个标识符是否是**类型关键字**，用于在 `struct { a b }` 里区分
+    // 「字段名 + 类型」和「类型 + 字段名」两种写法。见 scanStructFields。
+    static bool isTypeKeyword(const std::string& s) {
+        return s == "int" || s == "str" || s == "string" || s == "float" ||
+               s == "float64" || s == "bool" || s == "byte" || s == "num" ||
+               s == "number" || s == "any" || s == "void" || s == "map" ||
+               s == "list" || s == "slice" || s == "chan";
+    }
+
     // 当前正在编译的函数的局部变量/形参作用域（5.3）
     struct Scope {
         std::unordered_map<std::string, uint8_t> locals; // 名字 -> 局部槽
@@ -958,10 +981,22 @@ private:
 
         // 已读取 '('，解析实参列表
         std::vector<uint8_t> argRegs;
+        // 第一个实参若是裸标识符，把名字记下来。实参已经被 parseExpression
+        // 编译成寄存器了，取不回源码形态；`new(Point)` 要靠它去查字段表。
+        // 只在实参是标识符时才有值，`new(t)` / `new(p[0])` 留空（并报错）。
+        //
+        // 锚点说明：这段实参循环在 parseBuiltinCall / parseCall /
+        // parseClosureCall 里各有一份**逐字相同**的副本，所以补丁必须连到
+        // 下面 `uint8_t dst = allocReg(); if (name == "len" ...)` 才唯一。
+        std::string firstArgName;
         Token t = nextToken();
         if (t.kind != TokenKind::RPAREN) {
             restorePos(savePos() - 1);
             while (true) {
+                if (argRegs.empty()) {
+                    Token p = peek();
+                    if (p.kind == TokenKind::IDENTIFIER) firstArgName = p.text;
+                }
                 uint8_t argReg = parseExpression();
                 argRegs.push_back(argReg);
                 Token sep = nextToken();
@@ -1044,10 +1079,35 @@ private:
             emit(dst);
             emit(addConstant(Value::fromNil()));
         } else if (name == "new") {
-            // new(Type) - 创建零值对象
-            emit(OP_STRUCT_NEW);
-            emit(dst);
-            emit(0); // 0 个字段
+            // new(Type) - 按**声明的字段**造一个零值实例。
+            //
+            // 此前字段数是硬编码的 0，于是
+            //     struct Point { x int y int }
+            //     p := new(Point); print(p)     // {} —— 字段全丢，无报错
+            // 类型实参被求值进寄存器后整个丢掉。现在改成从 structTypes_ 查
+            // 真实字段表，emit 的操作数和 op_struct_new 的读法一一对应。
+            //
+            // 查不到类型名时报错而不是静默发 0 字段：`new(Foo)` 里 Foo 没
+            // 声明过是用户能修的笔误，静默给一个空对象会让人以为
+            // 「struct 就是要先赋值才有字段」，从而怀疑整个语言而不是自己
+            // 的拼写。实参不是裸标识符（`new(t)` / `new(p[0])`）时同样报，
+            // 仍不静默。
+            const std::string& typeName = firstArgName;
+            auto it = structTypes_.find(typeName);
+            if (it == structTypes_.end()) {
+                reportError("new(" + (typeName.empty()
+                                   ? std::string("<非字面量类型>") : typeName)
+                            + ")：未声明的 struct 类型");
+                emit(OP_STRUCT_NEW);
+                emit(dst);
+                emit(0);
+            } else {
+                const std::vector<std::string>& fields = it->second;
+                emit(OP_STRUCT_NEW);
+                emit(dst);
+                emit(static_cast<uint8_t>(fields.size()));
+                for (const auto& f : fields) emit(addStringConstant(f));
+            }
         } else if (name == "delete" && argRegs.size() >= 2) {
             // delete(map, key) -> bool：真摘掉这个 key，返回是否删掉了。
             //
@@ -1642,22 +1702,69 @@ private:
         if (nextToken().kind != TokenKind::SEMICOLON) pos--;
     }
 
+    // 扫描 struct 体里的字段名，bodyStart 指向 '{' **之后**，endPos 回填
+    // 指向 '}' 之后的位置。纯词法扫描，不发任何字节码。
+    //
+    // 为什么必须按「名字 + 类型」成对读，而不能把体里所有 IDENTIFIER 都当
+    // 字段：原来就是那么做的，于是类型名也被收进了字段表 ——
+    //
+    //     struct Point { x int y int }
+    //     p := Point(); print(p)
+    //     // 修前：{x: nil, y: nil, int: nil}   len == 3
+    //     // 修后：{x: nil, y: nil}             len == 2
+    //
+    // `int` 成了 Point 的一个字段，多出来的第三个键会在 print / len /
+    // range 全部可见。字段数因此偏大，OP_STRUCT_NEW 也会多读一个常量下标。
+    //
+    // 两种写法都认（仓库里两种都真实存在）：
+    //     struct P { x int }        名在前：test_struct_decl.eko
+    //     struct P { int x, int y } 类型在前：interpreter/test/struct_test
+    // 靠 isTypeKeyword 消歧：第一个 token 是类型关键字就取第二个当字段名，
+    // 否则取第一个。prescan 与实际发射统一走这里，保证两张字段表逐字一致
+    // —— 分成两份实现早晚会漂。
+    std::vector<std::string> scanStructFields(size_t bodyStart, size_t& endPos) const {
+        std::vector<std::string> fields;
+        const size_t n = tokens.size();
+        size_t p = bodyStart;
+        while (p < n) {
+            const Token& t = tokens[p];
+            if (t.kind == TokenKind::RBRACE) { p++; break; }
+            if (t.kind == TokenKind::END)  { endPos = p; return fields; }
+            if (t.kind == TokenKind::IDENTIFIER) {
+                bool hasNext = (p + 1 < n) && tokens[p + 1].kind == TokenKind::IDENTIFIER;
+                if (hasNext) {
+                    const std::string& first  = t.text;
+                    const std::string& second = tokens[p + 1].text;
+                    fields.push_back(isTypeKeyword(first) ? second : first);
+                    p += 2;                   // 名字 + 类型一起吃掉
+                } else {
+                    fields.push_back(t.text); // 只有名字，没写类型
+                    p += 1;
+                }
+                continue;
+            }
+            p++;   // 逗号 / 分号 / 换行等分隔符，跳过
+        }
+        endPos = p;
+        return fields;
+    }
+
     // Go 风格 struct 定义
     inline void parseStructDef() {
         Token nameTok = nextToken();
         if (nameTok.kind != TokenKind::IDENTIFIER) return;
         if (nextToken().kind != TokenKind::LBRACE) return;
 
-        // 收集字段名
-        std::vector<std::string> fields;
-        while (pos < tokens.size()) {
-            Token t = nextToken();
-            if (t.kind == TokenKind::RBRACE) break;
-            if (t.kind == TokenKind::END) return;
-            if (t.kind == TokenKind::IDENTIFIER) {
-                fields.push_back(t.text);
-            }
-        }
+        // 收集字段名（按「名字 + 类型」成对读，见 scanStructFields）
+        size_t bodyStart = pos;
+        size_t endPos = bodyStart;
+        std::vector<std::string> fields = scanStructFields(bodyStart, endPos);
+        pos = endPos;   // 无论扫到哪里，都把游标推到 '}' 之后
+
+        // 登记类型 -> 字段表，供 `new(Point)` 在任何位置（前置或后置）都能
+        // 查到。覆盖而不是只在缺失时插入：同名 struct 重复声明以**最后
+        // 一次**为准，与 functionIndex 的同名覆盖行为一致。
+        structTypes_[nameTok.text] = fields;
 
         // 注册为函数（构造器）
         std::string fullName = "struct_" + nameTok.text;
@@ -2881,6 +2988,20 @@ public:
                 if (t.kind == TokenKind::FUNC && i + 1 < n &&
                     tokens[i + 1].kind == TokenKind::IDENTIFIER) {
                     reserveFunctionSlot(tokens[i + 1].text, i + 1);
+                }
+                // struct 的**字段表**也要预登记，否则
+                //     p := new(Point)        // 写在 struct 声明之前
+                // 查不到 Point，会退化成「0 字段的空对象」—— 与 new 分支
+                // 修掉的那个 bug 完全同形，只是更难发现（因为声明确实在
+                // 文件里，只是顺序反了）。这里用 scanStructFields，和真正
+                // 发射时走的是同一个函数，两边不会漂。
+                if (t.kind == TokenKind::STRUCT && i + 1 < n &&
+                    tokens[i + 1].kind == TokenKind::IDENTIFIER) {
+                    size_t open = (i + 2 < n && tokens[i + 2].kind == TokenKind::LBRACE)
+                                      ? i + 3 : n;
+                    size_t endPos = open;
+                    if (open < n)
+                        structTypes_[tokens[i + 1].text] = scanStructFields(open, endPos);
                 }
                 // class 同理：`class A` 的构造器 A() 也要能前置引用。
                 //

@@ -362,8 +362,11 @@ fire(tl, "slow")
 fire(tl, "stop")
 fire(tl, "go")
 
-print("在黄灯上按 slow：")
-fire(tl, "slow")            // 非法：Yellow 只认 stop
+// 走到这里是 green。green 只认 slow，所以按 stop 是非法的 ——
+// 这条正是降级版里那个 `default` / `nil` 分支要做的事，现在由
+// Green.Fire 自己返回 nil 表达。
+print("现在在绿灯上按 stop：")
+fire(tl, "stop")
 print("状态未变:", tl["state"].Name())
 
 print("迁移历史:", tl["log"])
@@ -391,10 +394,10 @@ class Off {
 print("")
 print("=== 新加的 Off 状态：fire 没动过 ===")
 o := { "state": Off(), "log": [] }
+fire(o, "stop")              // off 只认 poweron，先让它拒一次
+print("仍是:", o["state"].Name())
 fire(o, "poweron")
 print("现在是:", o["state"].Name())
-fire(o, "stop")              // off 不认 stop，被拒
-print("仍是:", o["state"].Name())
 
 // ---------------------------------------------------------------------
 // 9.4 换一套完全不同的状态族，fire 照旧能用
@@ -486,11 +489,15 @@ print("取消后状态:", order4["state"].Name())
 // 真正用到 —— 但这不影响方法分派，方法表是按 `string::Loud` 这种键查的，
 // 和函数名是不是内建无关。想清楚这一点很重要：方法挂不上去的时候，
 // 排查方向应该是「类型标签对不对」，不是「函数名被谁遮住了」。
+//
+// 方法名取 PadLeft 而不是 Centered：本语言没有浮点格式化也没有字符串重复，
+// 补右边要自己数格子，数错了就成了假功能。左补空格一行就够，也足够说明
+// 「内建类型照样能挂方法」这件事。
 
 class string {
     func Loud(self) { return self + "!!!" }
-    func Centered(self, width) {
-        pad := int((width - len(self)) / 2)
+    func PadLeft(self, width) {
+        pad := width - len(self)
         s := ""
         i := 0
         while (i < pad) {
@@ -503,8 +510,8 @@ class string {
 
 print("")
 print("=== 内建类型上的方法 ===")
-print("\"go\".Loud()      ->", "go".Loud())
-print("Centered(20)     ->", "|" + "go".Centered(20) + "|")
+print("\"go\".Loud()       ->", "go".Loud())
+print("\"go\".PadLeft(10)  ->", "|" + "go".PadLeft(10) + "|")
 
 // ---------------------------------------------------------------------
 // 9.6 消掉的代价，逐条对照
@@ -517,8 +524,9 @@ print("")
 print("=== 降级代价 → 方法版怎么消掉的 ===")
 
 print("① 拼错状态名不报错")
-print("   方法版里\"状态\"是一个类名。ctx.state 是 Placed() 还是 Placedd()")
-print("   根本写不出来 —— 类不存在就是编译错误，不存在\"落到 default\"这回事。")
+print("   方法版里\"状态\"是一个类名。写 Placed() 还是 Placedd()，")
+print("   后者根本编不出来 —— 类不存在就是编译错误，不存在\"落到 default\"。")
+print("   （降级版那个 default 分支就是这条代价的本体：它拼错了也只能忽略。）")
 
 print("② 加状态要改三个地方")
 print("   方法版：加一个类。TRAFFIC / STATES / dispatch 的 switch 都不存在。")

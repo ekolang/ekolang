@@ -73,6 +73,20 @@ public:
                 }
             }
 
+            // struct 字段表必须在**任何**发射之前登记完：函数体（emitFuncDef）
+            // 和模块初始化都在后面，而它们的函数体里完全可能出现
+            // `new(P)` / `P()`。晚一步登记，那些构造点就查不到类型名。
+            nb.collectStructs(topStmts);
+            // 顶层 func **不在** topStmts 里（上面分流时 func 进了 funcs），
+            // 所以必须单独喂一遍。只喂 topStmts 时
+            //     func makeLocal() { struct Made { v int } return Made() }
+            // 里的 Made 查不到，g++ 报 'Made' was not declared in this scope。
+            for (auto* f : funcs) nb.collectStructsIn(f);
+            for (const auto& m : nb.modules) {
+                nb.collectStructs(m.topStmts);
+                for (auto* mf : m.funcs) nb.collectStructsIn(mf);
+            }
+
             std::ostringstream o;
             o << "#include <iostream>\n#include <string>\n#include <vector>\n"
                  "#include <map>\n#include <memory>\n#include <cmath>\n#include <sstream>\n";
@@ -319,6 +333,97 @@ private:
     std::vector<LoadedModule> modules;               // 依赖序：被依赖者在前
     std::map<std::string, std::string> modulePrefix; // 模块名 → C++ 前缀
     std::map<std::string, std::string> currentAlias; // 源码名 → C++ 名（仅发射模块代码时非空）
+
+    // `struct X { ... }` → X 的字段名（按声明顺序）。
+    //
+    // 实例化要按**声明顺序**往 map 里塞键，顺序不同则桶内链序不同，
+    // print 的输出就与 VM 侧不一致（VM 侧按同一顺序发 OP_STRUCT_NEW）。
+    std::map<std::string, std::vector<std::string>> structFields;
+
+    // 登记一条语句里（含任意嵌套深度）出现过的 struct 声明。
+    //
+    // 必须**递归**，不能只看顶层：`struct` 允许出现在函数体、循环体、
+    // if 分支里（VM 侧 parseStructDef 走到哪编到哪，那种位置同样可用）。
+    // 只扫顶层时
+    //     func makeLocal() { struct Made { v int }  return Made() }
+    // 里的 `Made()` 会因为类型表里没有 Made 而漏到 `callee = name` 兜底，
+    // 生成 `Made()` 交给 g++，报
+    //     error: 'Made' was not declared in this scope
+    // —— 一个和真正病因（类型表没登记）毫无关系的错误。
+    //
+    // 与 stmtHasFunc 的差别：那条链**故意不**进 FuncStmt 体（它要回答的
+    // 是「这个体里有没有嵌套定义」）。这里必须进，因为函数体里声明的
+    // struct 同样是可用类型。
+    void collectStructsIn(const ast::Stmt* s) {
+        if (!s) return;
+        if (auto* st = dynamic_cast<const ast::StructStmt*>(s)) {
+            auto& v = structFields[st->name];
+            for (const auto& f : st->fields)
+                if (std::find(v.begin(), v.end(), f.name) == v.end())
+                    v.push_back(f.name);
+            return;
+        }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& x : b->statements) collectStructsIn(x.get());
+            return;
+        }
+        if (auto* f = dynamic_cast<const ast::FuncStmt*>(s)) {
+            if (f->body) collectStructsIn(f->body.get());
+            return;
+        }
+        if (auto* c = dynamic_cast<const ast::ClassStmt*>(s)) {
+            if (c->body)
+                for (auto& x : c->body->statements) collectStructsIn(x.get());
+            return;
+        }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            collectStructsIn(i->init.get());
+            collectStructsIn(i->thenBranch.get());
+            collectStructsIn(i->elseBranch.get());
+            return;
+        }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) {
+            collectStructsIn(w->body.get());
+            return;
+        }
+        if (auto* fo = dynamic_cast<const ast::ForStmt*>(s)) {
+            collectStructsIn(fo->initializer.get());
+            collectStructsIn(fo->body.get());
+            return;
+        }
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s)) {
+            collectStructsIn(r->body.get());
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TryStmt*>(s)) {
+            collectStructsIn(t->tryBlock.get());
+            collectStructsIn(t->catchBlock.get());
+            return;
+        }
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            for (auto& cs : sw->cases) collectStructsIn(cs.body.get());
+            return;
+        }
+    }
+
+    void collectStructs(const std::vector<ast::Stmt*>& stmts) {
+        for (auto* s : stmts) collectStructsIn(s);
+    }
+
+    // 按声明字段造一个零值实例的表达式（IIFE，直接返回 EkoValue::map）。
+    // `P()` / `new(P)` 都汇到这里，保证三种写法与 VM 逐节一致。
+    std::string emitStructNew(const std::string& typeName) const {
+        auto it = structFields.find(typeName);
+        if (it == structFields.end())
+            throw std::runtime_error("native backend: new(" + typeName +
+                                     "): 未声明的 struct 类型");
+        std::ostringstream o;
+        o << "([&]() -> EkoValue { EkoMap* __m = new EkoMap(); ";
+        for (const auto& f : it->second)
+            o << "__m->set(\"" << escape(f) << "\", EkoValue::nil_()); ";
+        o << "return EkoValue::map(__m); })()";
+        return o.str();
+    }
 
     // 源码里的变量名 → 生成的 C++ 标识符。模块顶层量在生成文件里是
     // math__PI 这种带前缀的名字，模块内部引用必须跟着改，否则 'PI' was not
@@ -1196,6 +1301,34 @@ private:
                 // eko_split，而那个函数在 eko_runtime.h 里根本没定义，
                 // 一旦有人写 split(...) 就是链接期错误。
                 else if (name == "main")     callee = "eko_main";
+                // struct 构造。**必须留在同一条 else-if 链里**，不能另起一个
+                // `if (name == "new") { ... }` 语句 —— 那会把后面的
+                //     else if (mathFns()...) / else callee = name;
+                // 改成挂在新 if 底下，于是链条前半段已经设好的 callee
+                // （int -> eko_int、len -> eko_len、has -> eko_has …）会被
+                // 末尾的 `callee = name` **整个覆盖回原名**。
+                // 症状极难认：整条内建映射静默失效，生成代码里出现
+                // `int(x)` / `len(m)`，g++ 报的却是
+                //     invalid cast from type 'EkoValue' to type 'int'
+                // 且指向 prelude 里的 floor/ceil/trunc，与本改动毫无关系。
+                //
+                // `new` 尤其不能落到末尾兜底：它是 C++ 关键字，`new(P)`
+                // 会被 g++ 当成真正的 new 表达式。
+                else if (name == "new") {
+                    if (c->arguments.size() != 1)
+                        throw std::runtime_error(
+                            "native backend: new() 需要恰好 1 个类型名实参");
+                    auto* nve = dynamic_cast<const ast::VariableExpr*>(
+                        c->arguments[0].get());
+                    if (!nve)
+                        throw std::runtime_error(
+                            "native backend: new() 的实参必须是 struct 类型名");
+                    return { emitStructNew(nve->name), EmitRes::VALUE };
+                }
+                // P()：struct 类型的零参构造
+                else if (structFields.count(name) && c->arguments.empty()) {
+                    return { emitStructNew(name), EmitRes::VALUE };
+                }
                 // libm 内建放最后（用表而不是继续加 else if）：19 个名字
                 // 串成 if 链会淹没上面那 8 行真正需要解释的映射。
                 // arity 不在这里查 —— 传错个数会生成 eko_sqrt(a, b) 这种
@@ -1391,6 +1524,14 @@ private:
     // ─────────────────── 语句生成 ───────────────────
     std::string emitStmt(const ast::Stmt& s, int ind) {
         std::string t = I(ind);
+        if (dynamic_cast<const ast::StructStmt*>(&s)) {
+            // struct 只是**类型声明**：字段信息已由 collectStructsIn 收进
+            // structFields，实例由 `P()` / `new(P)` 处的 emitStructNew 就地
+            // 造。这里必须返回空串 —— 发任何东西都会让「声明」变成「副作用」，
+            // 而 struct 声明在 VM 侧同样不产生运行期代码（parseStructDef 用
+            // OP_JUMP 整块跳过）。两侧行为必须一致。
+            return "";
+        }
         if (auto* c = dynamic_cast<const ast::ClassStmt*>(&s)) {
             // 类定义在 generate() 的预处理阶段已展开为各方法函数（ClassName_method）；
             // 在此不产生任何主体运行时代码，避免重复或崩溃。

@@ -46,4 +46,55 @@
   !! 守卫不通过：状态是 paid 不是 placed
 仍是: paid
 
-全部状态机演示完毕
+全部状态机演示完毕（前半：降级实现）
+
+=== 方法版：红绿灯（和前面同一批事件）===
+  [red]    收到 go -> 灯变绿，开始通行
+  [green]  收到 slow -> 黄灯闪烁，准备停车
+  [yellow] 收到 stop -> 红灯，回到待机
+  [red]    收到 go -> 灯变绿，开始通行
+现在在绿灯上按 stop：
+  !! 非法迁移： green -- stop -> 被忽略
+状态未变: green
+迁移历史: [red--go-->green, green--slow-->yellow, yellow--stop-->red, red--go-->green]
+
+=== 新加的 Off 状态：fire 没动过 ===
+  !! 非法迁移： off -- stop -> 被忽略
+仍是: off
+  [off]    收到 poweron -> 恢复供电，回到红灯
+现在是: red
+
+=== 订单状态机：复用了上面那个 fire，没新写分派 ===
+  订单 placed -- pay --> paid
+  订单 paid -- ship --> shipped
+  订单 shipped -- deliver --> done
+  !! 非法迁移： done -- refund -> 被忽略
+最终状态: done
+终态再迁移必须是 no-op：
+  !! 非法迁移： done -- ship -> 被忽略
+仍是终态: done
+
+取消路径：
+  订单 placed -- cancel --> cancelled
+取消后状态: cancelled
+
+=== 内建类型上的方法 ===
+"go".Loud()       -> go!!!
+"go".PadLeft(10)  -> |        go|
+
+=== 降级代价 → 方法版怎么消掉的 ===
+① 拼错状态名不报错
+   方法版里"状态"是一个类名。写 Placed() 还是 Placedd()，
+   后者根本编不出来 —— 类不存在就是编译错误，不存在"落到 default"。
+   （降级版那个 default 分支就是这条代价的本体：它拼错了也只能忽略。）
+② 加状态要改三个地方
+   方法版：加一个类。TRAFFIC / STATES / dispatch 的 switch 都不存在。
+   本节的 Off 就是现场加的：fire 没动，那三个类也没动。
+③ 每张表配一个分派函数
+   方法版：一个 fire。红绿灯（3 态）和订单（6 态）共用同一个。
+   分派是 fire 里那句 cur.Fire(event) —— 只有一个名字，靠类型选实现。
+④ 守卫条件进不了表
+   守卫现在是状态自己的 if，规则和状态住在一起。
+   Fire 返回 nil 就是"这次不行"，不需要单独的 has 判断。
+
+全部状态机演示完毕（后半：方法版）
