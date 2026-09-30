@@ -1997,10 +1997,17 @@ public:
             Object* obj = static_cast<Object*>(srcVal.getObject());
             if (obj->type == ObjectType::ARRAY) {
                 ArrayObject* arr = static_cast<ArrayObject*>(obj);
+                int64_t len = static_cast<int64_t>(arr->length);
+                // 顺序要紧：先把两端夹进 [0, len] 再取空。`a[99:]` 的 high
+                // 缺省是编译器发的 INT64_MAX，会先被下面这行夹到 len，
+                // 但如果 `low > high` 排在夹 low 之前，low=99 就把 high
+                // 拉成 99，越界读一长串垃圾。字符串分支下面踩过这个坑。
                 if (low < 0) low = 0;
+                if (low > len) low = len;
+                if (high < 0) high = 0;
                 // 切片的右界按逻辑长度夹紧，不能按 capacity —— 后者含预分配
                 // 余量，会切出一堆 nil
-                if (high > static_cast<int64_t>(arr->length)) high = arr->length;
+                if (high > len) high = len;
                 if (low > high) high = low;
                 int64_t newLen = high - low;
                 ArrayObject* newArr = ArrayObject::create(static_cast<uint32_t>(newLen), &gc);
@@ -2008,6 +2015,32 @@ public:
                     newArr->set(static_cast<uint32_t>(i), arr->get(static_cast<uint32_t>(low + i)));
                 }
                 registers[dst] = Value::fromObject(static_cast<void*>(newArr));
+                DISPATCH();
+            }
+            if (obj->type == ObjectType::STRING) {
+                // 字符串切片。原来这里只处理 ARRAY，字符串一律落到函数末尾
+                // 返回 nil —— 而 native 侧的 eko_slice 是支持字符串的，
+                // 于是
+                //     print("abcdef"[1:3])     VM nil，native "bc"
+                // 两边都编译通过、都跑完，只有一行输出不同。
+                //
+                // 夹边界的规则和上面 ARRAY 分支逐条一致（low<0 夹 0、
+                // high>len 夹 len、low>high 取空），改动要同步 eko_slice。
+                StringObject* s = static_cast<StringObject*>(obj);
+                int64_t len = static_cast<int64_t>(s->length);
+                // 顺序要紧：先把两端各自夹进 [0, len]，**再**处理 low>high。
+                // 反过来写的话 `s[99:]`（high 缺省=len=6、low=99）会先被
+                // `if (low > high) high = low` 拉成 high=99，
+                // 于是从 chars+99 开始读 0 个字节的越界内存 ——
+                // native 侧踩过同一个坑，打印出 120 个 nil。
+                if (low < 0) low = 0;
+                if (low > len) low = len;
+                if (high < 0) high = 0;    // `s[:-1]` 夹成空串，不是 nil
+                if (high > len) high = len;
+                if (low > high) high = low;
+                registers[dst] = Value::fromObject(
+                    StringObject::create(s->chars + low,
+                                        static_cast<uint32_t>(high - low), &gc));
                 DISPATCH();
             }
         }

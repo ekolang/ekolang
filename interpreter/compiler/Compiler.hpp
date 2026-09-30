@@ -691,27 +691,34 @@ private:
                 // VMOptimized 的 dispatch 表里，但**从来没有被发射过** ——
                 // 也没有 AST 节点、没有 parser 产出，所以那条实现是死代码。
                 //
-                // 现在要判断「这是不是切片」，不能像原来那样无条件先
-                // parseExpression()：切片的 low 可以省略，`a[:2]` 会直接在
-                // ':' 上炸。所以先看第一个 token 是不是 ':'。
+                // 判定顺序很关键：`a[low:high]` 里 low **可以省略**，所以不能
+                // 无条件先 parseExpression()（`a[:2]` 会直接在 ':' 上炸）。
+                // 但也不能一上来就只认「第一个 token 是 ':'」—— 那样
+                // `a[1:3]` 的 low 就被当普通索引解析掉，':' 留在流里，
+                // parseStatement 末尾报
+                //     unexpected token ']' at statement level
+                // 正确做法：能省就省地读 low，然后看下一个是不是 ':'。
+                uint8_t lowReg = 0;
+                bool haveLow = false;
+                if (peek().kind != TokenKind::COLON) {
+                    lowReg = parseExpression();
+                    haveLow = true;
+                }
                 if (peek().kind == TokenKind::COLON) {
                     nextToken(); // 消费 ':'
                     uint8_t highReg;
                     if (peek().kind == TokenKind::RBRACKET) {
-                        // `a[:]` —— high 缺省。给一个「长度足够大」的值，
-                        // VM 侧会再夹到实际长度（`if (high > arr->length) high =
-                        // arr->length`），所以这里传什么都行，但传一个有
-                        // 明确含义的哨兵比传 0 好 —— 传 0 会让 `a[:]` 变成空切片。
-                        //
-                        // 用 INT64_MAX：它同时表达「没上限」且不会溢出。
+                        // `a[1:]` / `a[:]` —— high 缺省。给一个「长度足够大」的
+                        // 哨兵，VM 侧会再夹到实际长度（op_slice_expr 里的
+                        // `if (high > arr->length) high = arr->length`）。
+                        // 不能传 0：那样 `a[:]` 会变成空切片。
+                        // INT64_MAX 同时表达「没上限」且不溢出。
                         highReg = emitIntConst(INT64_MAX);
                     } else {
                         highReg = parseExpression();
                     }
                     if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
-                    // `a[1:]` 的 low 是 1，走不到这里；low 缺省只在 `a[:n]`
-                    // 出现，那种情况第一个 token 就是 ':'，low 取 0。
-                    uint8_t lowReg = emitIntConst(0);
+                    if (!haveLow) lowReg = emitIntConst(0);   // `a[:n]` 的 low
                     uint8_t dst = allocReg();
                     emit(OP_SLICE_EXPR);
                     emit(dst);
@@ -721,13 +728,19 @@ private:
                     base = dst;
                     continue;
                 }
-                uint8_t idxReg = parseExpression();
+                if (!haveLow) {
+                    // `a[]` —— 既没有 low 也没有 ':'，不是合法表达式。
+                    // 报个错比让它带着一个没初始化的寄存器往下走要好。
+                    reportError("empty index expression");
+                    nextToken(); // 消费 ']' 以便恢复
+                    continue;
+                }
                 if (nextToken().kind != TokenKind::RBRACKET) { /* 容错 */ }
                 uint8_t dst = allocReg();
                 emit(OP_GET_ELEM);
                 emit(dst);
                 emit(base);
-                emit(idxReg);
+                emit(lowReg);
                 base = dst;
             }
         }

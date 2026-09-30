@@ -666,10 +666,20 @@ inline EkoValue eko_slice(const EkoValue& v, const EkoValue& lo, const EkoValue&
         long long high = hi.isNil() ? static_cast<long long>(len)
                                      : (hi.isNum() ? hi.asInt()
                                                     : static_cast<long long>(len));
+        // 夹边界的**顺序**要紧：`a[99:]` 的 low=99、high 缺省=len=5，
+        // 若先执行 `if (low > high) high = low`，high 就被拉到 99，
+        // 后面再怎么夹 low 也来不及 —— 循环于是从下标 99 一直读到越界，
+        // 打印出一长串垃圾（实测 120 个 nil）。先把两个端各自夹进
+        // [0, len]，再处理 low>high 的「取空」，就稳了。
         if (low < 0) low = 0;
+        if (low > static_cast<long long>(len)) low = static_cast<long long>(len);
+        // 负 high（`a[:-1]`）夹到 0，结果是**空数组**而不是 nil。
+        // 原来这里 `if (high < 0) return nil;`，而 VM 的 op_slice_expr 只做
+        // `if (low > high) high = low` —— low 已是 0、high 是负数，于是
+        // high 被拉回 0，VM 得空数组、native 得 nil。夹到 0 两边就一致了。
+        if (high < 0) high = 0;
         if (high > static_cast<long long>(len)) high = static_cast<long long>(len);
         if (low > high) high = low;
-        if (high < 0) return EkoValue::nil_();
         // 与 eko_append 同一形状：new 一个 EkoVec 逐元素搬（元素是 EkoValue，
         // 拷贝走的是共享 + 引用计数，见 EkoValue 的拷贝构造）。
         EkoVec* nv = new EkoVec();
@@ -682,10 +692,16 @@ inline EkoValue eko_slice(const EkoValue& v, const EkoValue& lo, const EkoValue&
         const long long len = static_cast<long long>(s.size());
         long long low  = lo.isNil() ? 0 : (lo.isNum() ? lo.asInt() : 0);
         long long high = hi.isNil() ? len : (hi.isNum() ? hi.asInt() : len);
+        // 顺序与上面 vec 分支一致：先把两端各自夹进 [0, len]，再取空。
+        // 反过来写（先 `low > high` 后夹 low）会让 `s[99:]` 越界读。
         if (low < 0) low = 0;
+        if (low > len) low = len;
+        // 负 high（`s[:-1]`）夹到 0，与 VM 的 op_slice_expr 字符串分支一致。
+        // 早先这里是 `if (high < 0) return nil;`，于是 `s[:-1]` 两边一个空串
+        // 一个 nil。改成和夹其它边界一样夹进合法区间。
+        if (high < 0) high = 0;
         if (high > len) high = len;
         if (low > high) high = low;
-        if (high < 0) return EkoValue::nil_();
         return EkoValue::string_(std::string(s.substr((size_t)low,
                                                       (size_t)(high - low))));
     }

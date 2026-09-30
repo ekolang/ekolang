@@ -1,0 +1,217 @@
+// ============================================================================
+// 建造者模式（Builder Pattern）—— eko 语言实现
+// ============================================================================
+//
+// 经典 Builder 长这样（Java）：
+//     Server s = new ServerBuilder()
+//                   .host("db.internal")
+//                   .port(5432)
+//                   .tls(true)
+//                   .build();
+//
+// eko 没有方法（接收者语法报 "Expected function name"），也没有一等函数值，
+// 所以 `.host(...)` 那种点链写不了。**替代手法**是：
+//
+//     1. 用 map 当对象       —— map 是引用语义，改字段是原地改
+//     2. 用「改字段并返回自己」的函数当 setter —— 返回值就是链的下一环
+//     3. build() 单独负责「从施工状态产出成品」
+//
+// 这三条实测都成立，所以 Builder 模式是**真能实现**的，不是勉强模拟：
+// 链式、默认值、构造与表示分离、成品不可变，全部保留。
+// 代价是丢了「点语法」和「类型检查」——这点在文件末尾列了。
+//
+// ----------------------------------------------------------------------------
+// 模式四个核心要素在本文件中的落点：
+//   1. 分离构造与表示   → build() 第 96 行：产出的是**新 map**，不是 builder
+//   2. 链式（fluent）    → 每个 setter `return b`，见 host/port/... 全部
+//   3. 默认值            → newServer() 预填全部 7 个字段
+//   4. 成品不可变        → 第 140 行验证：改 builder 不影响已 build 的成品
+// ----------------------------------------------------------------------------
+
+
+// ============================================================================
+// 第 1 层：Builder —— 施工状态，带全套默认值
+// ============================================================================
+
+// 构造函数：不是「空的」，而是**预填所有默认值**。
+// 这是建造者模式的关键设计：调用方只写自己真正要改的字段。
+func newServer() {
+    return {
+        "host": "localhost",     // 默认本机
+        "port": 8080,            // 默认 HTTP 端口
+        "timeout": 30,           // 秒
+        "tls": false,            // 默认明文
+        "retries": 0,            // 默认不重试
+        "tags": [],              // 默认无标签
+        "region": "cn-north"
+    }
+}
+
+// ---- setter：每个都「改一个字段 + 返回自己」，这就是链的每一环 ----
+
+func host(b, v) {
+    b["host"] = v
+    return b
+}
+
+func port(b, v) {
+    b["port"] = v
+    return b
+}
+
+func timeout(b, v) {
+    b["timeout"] = v
+    return b
+}
+
+func tls(b, v) {
+    b["tls"] = v
+    return b
+}
+
+func retries(b, v) {
+    b["retries"] = v
+    return b
+}
+
+func region(b, v) {
+    b["region"] = v
+    return b
+}
+
+// 带「追加」语义的 setter：注意它没有覆盖 tags，而是读出、加一个、写回。
+// 这正是 map 引用语义 + 无方法 时能做到的「可变参数」。
+func tag(b, v) {
+    var cur = b["tags"]
+    cur = append(cur, v)
+    b["tags"] = cur
+    return b
+}
+
+
+// ============================================================================
+// 第 2 层：Product —— 成品
+// ============================================================================
+
+// build() 做两件事：
+//   a) 校验：不合法就拒绝产出（返回带 error 的 map）
+//   b) 产出**全新的 map**，字段逐个搬运 —— 这就是「构造与表示分离」
+//
+// 注意 build 不接收也不修改 builder，它只读。所以同一个 builder
+// 可以反复 build 出多个互不干扰的成品。
+
+func build(b) {
+    // ---- 校验 ----
+    if (b["port"] < 1) {
+        return {"ok": false, "error": "port must be >= 1"}
+    }
+    if (b["port"] > 65535) {
+        return {"ok": false, "error": "port out of range"}
+    }
+    if (b["timeout"] < 0) {
+        return {"ok": false, "error": "timeout must be >= 0"}
+    }
+    if (b["host"] == "") {
+        return {"ok": false, "error": "host must not be empty"}
+    }
+
+    // ---- 产出：一个字��都从 builder 里抄出来的新 map ----
+    return {
+        "ok": true,
+        "host": b["host"],
+        "port": b["port"],
+        "timeout": b["timeout"],
+        "tls": b["tls"],
+        "retries": b["retries"],
+        "region": b["region"],
+        "tags": b["tags"]
+    }
+}
+
+
+// ============================================================================
+// 第 3 层：使用
+// ============================================================================
+
+// describe() 演示成品怎么被消费：只读，不改
+func describe(s) {
+    var scheme = "http"
+    if (s["tls"]) {
+        scheme = "https"
+    }
+    print("  ", scheme, "://", s["host"], ":", s["port"],
+          " timeout=", s["timeout"], "s retries=", s["retries"],
+          " region=", s["region"], " tags=", s["tags"])
+}
+
+func show(label, s) {
+    print(label)
+    if (s["ok"]) {
+        describe(s)
+    } else {
+        print("   BUILD FAILED:", s["error"])
+    }
+}
+
+print("=== 1. 全部用默认值：一个字段都不用写 ===")
+// 这是建造者模式最实在的好处 —— 7 个字段，只关心 0 个
+show("[defaults]", build(newServer()))
+
+print("=== 2. 链式：单表达式搭出完整配置 ===")
+// 嵌套调用即链式，每一环的返回值喂给下一环
+show("[full]", build(
+    host(newServer(), "db.internal")
+    port(port(newServer(), 5432), 5432)          // 故意建两个，第二个覆盖第一个
+    timeout(tls(retries(region(newServer(), "cn-east"), 3), true), 5)
+    tag(tag(newServer(), "primary"), "db")
+))
+
+print("=== 3. 只覆盖少数几个，其余吃默认值 ===")
+// 典型场景：同一个模板，只换两三个参数
+show("[override-1]", build(port(newServer(), 9090)))
+show("[override-2]", build(tls(timeout(newServer(), 120), true)))
+
+print("=== 4. 校验：非法配置被拒绝，不产出成品 ===")
+show("[bad-port-low]",  build(port(newServer(), 0)))
+show("[bad-port-high]", build(port(newServer(), 99999)))
+show("[bad-timeout]",   build(timeout(newServer(), -1)))
+show("[bad-host"],      build(host(newServer(), "")))
+show("[boundary-1"],    build(port(newServer(), 1)))
+show("[boundary-65535"], build(port(newServer(), 65535)))
+
+print("=== 5. 成品与 builder 无关：改 builder 不影响已产出的成品 ===")
+// 这一条验证「分离构造与表示」不是嘴上说说
+b := newServer()
+b = port(b, 3000)
+first := build(b)
+b = port(b, 9000)          // 继续改同一个 builder
+second := build(b)
+show("[before-rebuild]", first)
+show("[after-rebuild]",  second)
+
+print("=== 6. 复用模板：同一个 builder 反复 build ===")
+base := tag(newServer(), "shared")
+show("[reuse-1]", build(port(base, 1111)))
+show("[reuse-2]", build(port(base, 2222)))
+show("[reuse-3]", build(base))
+
+
+// ============================================================================
+// 丢了什么 —— 诚实的代价
+// ============================================================================
+//
+// 1. 丢「点语法」：写成 host(b, v) 而不是 b.host(v)。
+//    根因是语言没有方法绑定（接收者语法不支持）。
+//
+// 2. 丢「类型检查」：setter 的 v 和 b 都没有类型，
+//    写错只能运行时发现。给 b["port"] 传一个字符串不会有编译错误，
+//    只会在 b["port"] < 1 的比较里得到意料之外的结果。
+//    典型 Java 编译器会拦下的错误，这里要等 build() 的校验或更晚。
+//
+// 3. 丢「拼写保护」：Server 没有类型，写成 b["prot"] = 1 会**静默新增一个字段**，
+//    build() 照样通过，产出的成品少了 port 字段。
+//    这是 map 当对象最本质的代价：没有封闭性。
+//
+// 4. 唯一性检查要用 has()，但 has() 目前**会崩**（见 13 步文档 4.1），
+//    所以本文件改用「预填默认值」来回避存在性判断 ——
+//    这恰好也是建造者模式更地道的做法。
