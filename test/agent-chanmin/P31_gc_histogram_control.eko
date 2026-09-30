@@ -1,0 +1,25 @@
+// P31: P30 的对照组 —— 同样的 200 个负载，但它们**同时**被一个列表持有
+// 独立判定：列表变量在整个程序期间存活 => 这些对象从列表可达 =>
+// GC 会标记它们 => 期望 other=0，且绝不崩溃。
+// P30 与 P31 唯一差别：channel 缓冲区是不是唯一强引用。
+// 若 P31 稳定干净而 P30 崩溃/损坏，就直接定位到「GC 不沿 channel 缓冲区标记」。
+ch := make(chan any, 200)
+keep := []
+for i := 0; i < 200; i = i + 1 {
+    p := "PAYLOAD-" + string(i)
+    keep = append(keep, p)
+    ch <- p
+}
+pad := ""
+for i := 0; i < 4000; i = i + 1 {
+    pad = pad + "0123456789"
+}
+print("PRESSURE:", len(pad))
+print("KEPT_LEN:", len(keep))
+other := 0
+for k := 0; k < 200; k = k + 1 {
+    v := <-ch
+    n := len(v)
+    if n != 9 && n != 10 && n != 11 { other = other + 1 }
+}
+print("OTHER:", other)

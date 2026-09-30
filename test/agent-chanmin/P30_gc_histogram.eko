@@ -1,0 +1,37 @@
+// P30: GC use-after-free 的无假设判定
+//
+// P29 用 `len(v) == 11` 判定，但 "PAYLOAD-" + string(i) 的长度随 i 的位数
+// 变化（9 / 10 / 11），所以 P29 的判定式本身是错的，不能作为证据。
+// 这里改成**不依赖任何假设的长度直方图**：
+//   200 个负载，string(i) 的位数分布是确定的
+//     1 位数 (0-9)    10 个 -> 长度 9
+//     2 位数 (10-99)  90 个 -> 长度 10
+//     3 位数 (100-199)100 个 -> 长度 11
+//   若 channel 缓冲区被正确标记：c9=10, c10=90, c11=100, other=0
+//   若缓冲区内容被 GC 回收并被复用：other 会显著大于 0
+// 判据：other 必须为 0。
+ch := make(chan any, 200)
+for i := 0; i < 200; i = i + 1 {
+    ch <- "PAYLOAD-" + string(i)
+}
+pad := ""
+for i := 0; i < 4000; i = i + 1 {
+    pad = pad + "0123456789"
+}
+print("PRESSURE:", len(pad))
+c9 := 0
+c10 := 0
+c11 := 0
+other := 0
+for k := 0; k < 200; k = k + 1 {
+    v := <-ch
+    n := len(v)
+    if n == 9 { c9 = c9 + 1 }
+    if n == 10 { c10 = c10 + 1 }
+    if n == 11 { c11 = c11 + 1 }
+    if n != 9 && n != 10 && n != 11 { other = other + 1 }
+}
+print("LEN9:", c9)
+print("LEN10:", c10)
+print("LEN11:", c11)
+print("OTHER:", other)

@@ -1,0 +1,15 @@
+// P14: channel 作为函数参数 / 返回值
+// 独立判定：channel 是引用类型。函数内发送应能被调用方收到（同一对象），
+// 函数返回的 channel 也应可用。
+func produce(ch, v) {
+    ch <- v
+}
+func mk() {
+    return make(chan int, 2)
+}
+a := make(chan int, 2)
+produce(a, 11)
+print("VIA PARAM:", <-a)
+b := mk()
+b <- 22
+print("VIA RETURN:", <-b)

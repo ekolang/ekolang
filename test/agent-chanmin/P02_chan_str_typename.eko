@@ -1,0 +1,5 @@
+// P02: str 是不是类型名
+// 独立判定：语言类型表（Builtins.hpp）登记的是 string，不是 str。
+// 因此 str 不是类型名，必须被拒绝。
+ch := make(chan str, 1)
+print("UNREACHABLE")

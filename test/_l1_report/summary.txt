@@ -1,0 +1,32 @@
+case                           verdict checked  mismatch value-align undet   
+----------------------------------------------------------------------------
+test2                          L1     8        0        8/8        0
+test_channels                  L1     6        0        6/6        0
+test_class_map                 L1     9        0        9/9        0
+test_cmp                       L1     3        0        3/3        0
+test_debug                     L1     8        0        8/8        0
+test_defer                     L1     4        0        4/4        0
+test_feature_for_var           L1     6        0        6/6        0
+test_feature_func              L1     3        0        3/3        0
+test_feature_nested_for        L1     6        0        6/6        0
+test_feature_string            L1     2        0        2/2        0
+test_func_demo                 L1     2        0        2/2        0
+test_g                         L1     2        0        2/2        0
+test_ifx                       L1     2        0        2/2        0
+test_import                    L1     2        0        2/2        0
+test_math                      L1     44       0        44/44       0
+test_mathlib                   L1     37       0        38/38       1
+test_multi_return              L1     4        0        4/4        0
+test_native_features           L1     14       0        14/14       0
+test_net                       L1     1        0        1/1        0
+test_num_semantics             L1     40       0        40/40       0
+test_pool_exhaust              L1     8        0        8/8        0
+test_print_multi               L1     14       0        14/14       0
+test_rec                       L1     1        0        1/1        0
+test_sample                    L1     1        0        1/1        0
+test_simple                    L1     1        0        1/1        0
+test_t7a                       L1     8        0        8/8        0
+test_type_conv                 L1     15       0        15/15       0
+test_vm                        L1     3        0        3/3        0
+
+TOTAL 28 cases: 28 confirmed-L1, 0 differ

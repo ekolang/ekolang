@@ -1,0 +1,6 @@
+// m5_typefirst.eko —— 最小用例 5：类型在前写法（int a, str b）
+// 旧实现里「把体里所有 IDENTIFIER 都当字段」对这种写法会吐出 a, int, b, str
+struct P { int a, str b }
+p := P()
+print(p)
+print("len=", len(p))

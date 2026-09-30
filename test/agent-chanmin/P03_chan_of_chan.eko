@@ -1,0 +1,5 @@
+// P03: channel of channel
+// 独立判定：类型系统若完整，chan of chan 是合法类型，应可创建。
+// 若语法只支持「chan + 单个裸类型名」，则应给出明确诊断。
+cc := make(chan chan int, 1)
+print("created chan of chan")

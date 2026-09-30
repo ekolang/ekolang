@@ -1,0 +1,7 @@
+// P11: close 之后再 send
+// 独立判定：Go 中向已关闭 channel 发送必须 **panic**。
+// 若这里把 SURVIVED 打印出来，说明是静默丢弃 —— 与 panic 语义相反，且危险。
+ch := make(chan int, 2)
+close(ch)
+ch <- 1
+print("SURVIVED: send after close did not panic")

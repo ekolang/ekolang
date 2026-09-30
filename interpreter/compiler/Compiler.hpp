@@ -66,11 +66,62 @@ private:
 
     // 判定一个标识符是否是**类型关键字**，用于在 `struct { a b }` 里区分
     // 「字段名 + 类型」和「类型 + 字段名」两种写法。见 scanStructFields。
+    //
+    // 只含**内建**类型名 —— 自定义类型不在这里，见 isTypeName。
     static bool isTypeKeyword(const std::string& s) {
         return s == "int" || s == "str" || s == "string" || s == "float" ||
                s == "float64" || s == "bool" || s == "byte" || s == "num" ||
                s == "number" || s == "any" || s == "void" || s == "map" ||
                s == "list" || s == "slice" || s == "chan";
+    }
+    // 注意：上面的内建白名单必须与 parser.hpp 的 isTypeWord 逐字一致。
+    // 两处各写一份，迟早会漂；一旦漂了，同一份源码在 VM 与 native 两侧会解析出
+    // **不同的字段表**，症状是「某个字段在一边存在、另一边不存在」—— 极难定位。
+    // 改动其中一处时务必同步另一处。
+
+    // 本文件里所有 `struct X` / `class X` / `interface X` 声明过的类型名。
+    // 由 collectDeclaredTypeNames() 在 prescanGlobals 之前填好。
+    std::unordered_set<std::string> declaredTypeNames_;
+
+    // 一个 token 是不是「类型声明的关键字」。与 parser.hpp 的同名函数**逐字同规则**。
+    //
+    // interface 这一项按**文本**判，不写 TokenKind::INTERFACE：Windows 侧的
+    // `INTERFACE` 宏（经 VM/socket 头文件传递引入）会把它替换成
+    // `IPrintDialogServices`。本文件恰好在那个宏出现**之前**被解析
+    // （Interpreter.hpp 先 include Compiler.hpp 再 include parser.hpp），
+    // 所以这里写 TokenKind::INTERFACE 目前能编过 —— 但那是顺序的巧合，
+    // 一旦 include 顺序调整就会炸，且错误信息完全指不到真因。
+    // 两处统一走文本判定，顺序就无关了。
+    static bool isTypeDeclKeyword(const Token& t) {
+        if (t.kind == TokenKind::STRUCT || t.kind == TokenKind::CLASS) return true;
+        return t.text == "interface";
+    }
+
+    // 收集全部声明过的类型名。**必须在 prescanGlobals 之前**跑完：
+    // prescanGlobals 里就会调 scanStructFields 填 structTypes_，那时若类型名
+    // 集合还是空的，`struct Outer { Inner a }` 的字段名就会被读成 `Inner`。
+    void collectDeclaredTypeNames() {
+        declaredTypeNames_.clear();
+        const size_t n = tokens.size();
+        for (size_t k = 0; k + 1 < n; ++k) {
+            if (isTypeDeclKeyword(tokens[k]) &&
+                tokens[k + 1].kind == TokenKind::IDENTIFIER) {
+                declaredTypeNames_.insert(tokens[k + 1].text);
+            }
+        }
+    }
+
+    // 字段「类型位置」上的名字：内建类型关键字 **或** 本文件声明过的类型。
+    //
+    // 为什么不能只看白名单：
+    //     struct Inner { k int }
+    //     struct Outer { Inner a }    // 类型在前，类型是自定义 struct
+    // `Inner` 不在内建白名单里，消歧就判它不是类型 —— 字段名槽读进 `Inner`、
+    // 类型槽读进真正的字段名 `a`，输出 {Inner: nil}，字段名整个丢掉。
+    // 这和已修的「幽灵字段」是同一类读槽错误（两个槽读反），只是触发条件不同：
+    // 幽灵字段是「不消歧」，这里是「消歧表不完整」。
+    bool isTypeName(const std::string& s) const {
+        return isTypeKeyword(s) || declaredTypeNames_.count(s) > 0;
     }
 
     // 当前正在编译的函数的局部变量/形参作用域（5.3）
@@ -1735,7 +1786,7 @@ private:
                 if (hasNext) {
                     const std::string& first  = t.text;
                     const std::string& second = tokens[p + 1].text;
-                    fields.push_back(isTypeKeyword(first) ? second : first);
+                    fields.push_back(isTypeName(first) ? second : first);
                     p += 2;                   // 名字 + 类型一起吃掉
                 } else {
                     fields.push_back(t.text); // 只有名字，没写类型
@@ -3185,6 +3236,11 @@ public:
         errors_.clear();
         hasError_ = false;
         loopStack_.clear();
+        // 类型名集合必须先于 prescanGlobals 就绪：prescanGlobals 自己就会调
+        // scanStructFields 填 structTypes_，那时集合还是空的话，
+        // `struct Outer { Inner a }`（类型在前 + 自定义类型）的字段名会被
+        // 读成 `Inner`。顺序反了不会编译报错，只会静默读错字段表。
+        collectDeclaredTypeNames();
         prescanGlobals();
 
         // 防御性终止：防止顶层解析陷入无限循环

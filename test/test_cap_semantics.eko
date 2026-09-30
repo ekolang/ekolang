@@ -1,0 +1,65 @@
+// ============================================================================
+// cap() 的实测语义
+// ============================================================================
+//
+// 这份用例回答一个问题：文档把 `cap` 和 `append`/`len`/`has`/`delete` 并列写成
+// 「容器能力」，但没说清它到底返回什么。实测（两侧后端一致）：
+//
+//   **cap(x) 恒等于 len(x)。它不是容量，是 len 的别名。**
+//
+// 编译器侧直接把 `cap` 编译成 OP_LEN（Compiler.hpp），native 侧直接把 callee
+// 映射成 eko_len（NativeBackend.hpp）。所以：
+//
+//   - 数组刚扩容完，cap 不会比 len 大 —— 观察不到「预留容量」这件事
+//   - 切片 cap 也是 len，不是原数组的剩余长度（Go 里是原数组的 cap）
+//   - 对非容器（整数）返回 0，和 len 一样不报错
+//
+// 下面每个 case 的期望值都是按「cap == len」**手工算出来的**，
+// 不是跑一遍抓输出存的。
+// ============================================================================
+
+print("--- 1. 数组：cap 与 len 相等 ---")
+var a = [10, 20, 30]
+print("cap=", cap(a), " len=", len(a))
+
+print("--- 2. 扩容后依然相等（看不到预留容量）---")
+var g = [1]
+g = append(g, 2)
+g = append(g, 3)
+g = append(g, 4)
+print("cap=", cap(g), " len=", len(g))
+
+print("--- 3. 空数组 ---")
+var e = []
+print("cap=", cap(e), " len=", len(e))
+
+print("--- 4. 字符串：按字节长度，不是 Unicode 码点数 ---")
+var s = "abcd"
+print("cap=", cap(s), " len=", len(s))
+
+print("--- 5. map：按可见键数（__ 前缀键不计入）---")
+var m = {"a": 1, "b": 2, "c": 3}
+print("cap=", cap(m), " len=", len(m))
+
+print("--- 6. 切片：cap 是切片自己的 len，不是原数组的容量 ---")
+var src = [1, 2, 3, 4, 5, 6]
+var sl = src[1:4]
+print("cap=", cap(sl), " len=", len(sl))
+
+print("--- 7. 嵌套容器取内层 ---")
+var nest = [[1, 2], [3, 4], [5, 6]]
+print("outer cap=", cap(nest), " inner cap=", cap(nest[0]))
+
+print("--- 8. 字面量直接取（不经变量）---")
+print("cap=", cap([9, 8, 7]), " cap=", cap("xy"))
+
+print("--- 9. 非容器返回 0，不报错（与 len 同款降级）---")
+print("cap(42)=", cap(42), " len(42)=", len(42))
+
+print("--- 10. 空字符串与含 __ 前缀键的 map ---")
+print("cap(\"\")=", cap(""), " len(\"\")=", len(""))
+var hidden = {"__type": "T", "vis": 1}
+print("cap=", cap(hidden), " len=", len(hidden))
+
+print("--- 11. 恒等式：对每个容器 cap(x) - len(x) 都是 0 ---")
+print(cap(a) - len(a), cap(s) - len(s), cap(m) - len(m), cap(sl) - len(sl))

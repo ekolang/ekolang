@@ -1,0 +1,8 @@
+// P01: 元素类型是否被真正执行
+// 独立判定：语言声明了元素类型 int。向 chan int 发送 string 是类型错误，
+// 正确行为必须是**拒绝**（Go 在编译期拒绝）。任何把两个值都打印出来的结果
+// 都说明元素类型完全没有被执行。
+ch := make(chan int, 2)
+ch <- "not an int"
+ch <- 99
+print("VALUES PRINTED:", <-ch, <-ch)

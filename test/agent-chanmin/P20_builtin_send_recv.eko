@@ -1,0 +1,6 @@
+// P20: 内建 send / recv 函数形式
+// 独立判定：Builtins.hpp 登记了 send / recv 两个内建名。
+// 若它们对 channel 可用，应与 <- 语法等价。
+ch := make(chan int, 2)
+send(ch, 5)
+print("VIA send/recv:", recv(ch))

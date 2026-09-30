@@ -1,0 +1,6 @@
+// m4_wide.eko —— 最小用例 4：复刻 s4-wide 的精确形状
+// 8 个字段、无逗号，类型全 int。用来定位「int 插在 g 和 h 中间」这个位置
+struct Wide { a int b int c int d int e int f int g int h int }
+w := Wide()
+print(w)
+print("len=", len(w))

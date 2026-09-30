@@ -9,6 +9,7 @@
 #include <memory>
 #include <stdexcept>
 #include <iostream>
+#include <unordered_set>
 #include "compiler/Lexer.hpp"
 #include "ast/ast.hpp"
 // ekoIsTypeName：类型名的唯一判据。类型位置**必须**查这张表，
@@ -45,7 +46,46 @@ private:
     size_t current = 0;
     bool hadError = false;
 
-    explicit Parser(const std::vector<Token>& t) : tokens(t) {}
+    // 本文件里所有 `struct X` / `class X` / `interface X` 声明过的类型名。
+    //
+    // 为什么需要它：字段体的「类型在前 / 名在前」消歧，光靠内建类型白名单是不够的。
+    //     struct Inner { k int }
+    //     struct Outer { Inner a }     // 类型在前，类型是**自定义** struct
+    // `Inner` 不在白名单里，于是消歧判它不是类型，把字段名读成 `Inner`、
+    // 把真正的字段名 `a` 当成类型 —— 输出 {Inner: nil}，字段名整个丢了。
+    // 这与已修的「幽灵字段」是同一类读槽错误（两个槽读反），只是触发条件不同。
+    //
+    // 构造时扫一遍全 token 收集：解析器一个文件只构造一次（见 parse），
+    // 这次 O(n) 扫描换掉「每个 struct 体重扫一遍」。不区分嵌套层级 ——
+    // 函数体里声明的 struct 同样是可用类型名，而「某个名字在文件某处是类型」
+    // 就把它当类型，这个偏保守的方向是对的：语言本身对
+    // `struct P { Foo Bar }`（字段 Foo、类型 Bar vs 字段 Bar、类型 Foo）
+    // 存在真歧义，偏向「已声明的是类型」符合 Go 风格惯例。
+    std::unordered_set<std::string> declaredTypeNames_;
+
+    // 一个 token 是不是「类型声明的关键字」。
+    //
+    // interface 这一项**按文本判**，不写 TokenKind::INTERFACE：
+    // Windows 侧的 `INTERFACE` 宏（经 VM/socket 头文件传递引入）会把它替换成
+    // `IPrintDialogServices`，于是本文件里写 TokenKind::INTERFACE 会编译成
+    //     error: 'IPrintDialogServices' is not a member of 'TokenKind'
+    // 而同一个名字在 Compiler.hpp 里是**能**编译的 —— 因为 Interpreter.hpp
+    // 先 include Compiler.hpp 再 include 本文件，宏在前者解析时尚未出现。
+    // 这个「同一个 token kind 在一个头文件里能用、另一个里不能」的陷阱极难
+    // 排查，故此处与 Compiler.hpp 一律走文本判定。
+    static bool isTypeDeclKeyword(const Token& t) {
+        if (t.kind == TokenKind::STRUCT || t.kind == TokenKind::CLASS) return true;
+        return t.text == "interface";
+    }
+
+    explicit Parser(const std::vector<Token>& t) : tokens(t) {
+        for (size_t k = 0; k + 1 < tokens.size(); ++k) {
+            if (isTypeDeclKeyword(tokens[k]) &&
+                tokens[k + 1].kind == TokenKind::IDENTIFIER) {
+                declaredTypeNames_.insert(tokens[k + 1].text);
+            }
+        }
+    }
 
     // ───────────────────────── 工具 ─────────────────────────
     const Token& peek() const {
@@ -253,7 +293,7 @@ private:
             std::string first = previous().text;
             if (check(TokenKind::IDENTIFIER)) {
                 std::string second = advance().text;   // `int x` 或 `x int`
-                fields.push_back(isTypeWord(first)
+                fields.push_back(isTypeName(first)
                                      ? ast::StructStmt::Field{second, first}
                                      : ast::StructStmt::Field{first, second});
             } else {
@@ -267,12 +307,22 @@ private:
         return s;
     }
 
+    // 字段的类型位置上的名字：内建类型关键字 **或** 本文件声明过的类型。
+    // 非 static —— 要查 declaredTypeNames_。
+    bool isTypeName(const std::string& s) const {
+        return isTypeWord(s) || declaredTypeNames_.count(s) > 0;
+    }
+
     static bool isTypeWord(const std::string& s) {
         return s == "int" || s == "str" || s == "string" || s == "float" ||
                s == "float64" || s == "bool" || s == "byte" || s == "num" ||
                s == "number" || s == "any" || s == "void" || s == "map" ||
                s == "list" || s == "slice" || s == "chan";
     }
+    // 注意：isTypeWord 的内建白名单必须与 Compiler.hpp 的 isTypeKeyword
+    // 逐字一致。两处各写一份，迟早会漂；一旦漂了，同一份源码在 VM 与 native
+    // 两侧会解析出**不同的字段表**，而症状是「某个字段在一边存在、另一边不存在」
+    // —— 极难定位。改动其中一处时务必同步另一处。
 
     std::unique_ptr<ast::Stmt> classDeclaration() {
         auto tok = previous();

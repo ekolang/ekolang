@@ -1,0 +1,24 @@
+// P29: 强化 GC 用例 —— 200 个运行期字符串，只被 channel 持有
+// 独立判定：全部 200 个都应完好收回（都以 PAYLOAD 开头）。
+// 若 GC 沿缓冲区标记，缺这个 case 就会有一批被 sweep() 真的 delete[] 掉；
+// 随后的分配会复用这些块，于是内容被覆盖。
+// 这一条是「能不能观测到 use-after-free」的最后一搏：
+// 单个小字符串被 free 后常常还能读出原样（内存还没被复用），那是假阴性。
+ch := make(chan any, 200)
+for i := 0; i < 200; i = i + 1 {
+    ch <- "PAYLOAD-" + string(i)
+}
+// 大量同尺寸分配，逼迫分配器复用被释放的块
+pad := ""
+for i := 0; i < 4000; i = i + 1 {
+    pad = pad + "0123456789"
+}
+print("PRESSURE:", len(pad))
+ok := 0
+bad := 0
+for k := 0; k < 200; k = k + 1 {
+    v := <-ch
+    if len(v) == 11 { ok = ok + 1 } else { bad = bad + 1 }
+}
+print("INTACT:", ok)
+print("CORRUPT:", bad)

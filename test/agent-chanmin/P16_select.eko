@@ -1,0 +1,10 @@
+// P16: select 语句
+// 独立判定：select 是 Go channel 的核心多路等待原语。
+// 若未实现，必须是**编译期明确报错**（Compiler.hpp 注释声称遇到 select 直接报错），
+// 而不是运行期行为。
+ch := make(chan int, 1)
+ch <- 5
+select {
+    case v := <-ch:
+        print("SELECTED", v)
+}

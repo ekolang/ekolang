@@ -1,0 +1,14 @@
+// P05: 容量 10 的缓冲，FIFO
+// 独立判定：恰好发 10 个（等于容量，不溢出），应按 FIFO 原样收回 1..10。
+ch := make(chan int, 10)
+ch <- 1
+ch <- 2
+ch <- 3
+ch <- 4
+ch <- 5
+ch <- 6
+ch <- 7
+ch <- 8
+ch <- 9
+ch <- 10
+print("FIFO10:", <-ch, <-ch, <-ch, <-ch, <-ch, <-ch, <-ch, <-ch, <-ch, <-ch)

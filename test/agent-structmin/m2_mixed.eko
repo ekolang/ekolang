@@ -1,0 +1,6 @@
+// m2_mixed.eko —— 最小用例 2：混合类型（int + str）
+// 目的：观察「名在前」与「类型在前」两种写法混用时字段表是否错位
+struct P { a int, b str }
+p := P()
+print(p)
+print("len=", len(p))

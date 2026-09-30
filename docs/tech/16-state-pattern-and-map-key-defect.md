@@ -292,8 +292,11 @@ default:
 | 套件 | 本文写完时 | 现在 |
 |---|---|---|
 | VM 权威 `run_all_expected.py` | 63 / 63 | **72 / 72** |
-| native 差分 `native_diff.py` | 99 / 101 | **107 / 110** |
+| native 差分 `native_diff.py` | 99 / 101 | **108 / 110** |
 
-差分失败从 2 个变 3 个，**不是回归**：多出来的 `test_chan_type.eko`
-是另一 session 14:12 新加的未跟踪测试（native 抛「不支持的表达式类型」），
-另外 2 个是本文 §6 已记的既有 `chan` / `struct` 缺口。
+差分失败从 2 个变 2 个，但**成分变了**（见 [17 步文档](17-methods-and-dynamic-dispatch.md) §9）：
+本文 §6 记的 `test_struct_decl` 那条已被另一 session 替换掉（`.eko` 与 `.expected`
+在 14:22 同时重写），现在失败的是 `test_channels`（本文 §6 已记的 `chan` 缺口）
+和 `test_chan_type`（别人新加的未跟踪测试）。
+
+> **不是回归**：本次 `NativeBackend.hpp` 的 diff 是纯新增 8 行、0 行删除。

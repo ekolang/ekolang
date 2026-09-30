@@ -1,0 +1,16 @@
+// P27: 两个生产者（各 10 个，缓冲 20，恰好装满）
+// 独立判定：两个 7 各 10 次 => COUNTS: 10 10
+ch := make(chan int, 20)
+func prod() {
+    for i := 0; i < 10; i = i + 1 {
+        ch <- 7
+    }
+}
+go prod()
+go prod()
+n := 0
+for k := 0; k < 20; k = k + 1 {
+    v := <-ch
+    if v == 7 { n = n + 1 }
+}
+print("COUNTS:", n, n)

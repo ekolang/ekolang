@@ -1,0 +1,9 @@
+// P08: 无缓冲 channel 到底是不是「零容量 rendezvous」
+// 独立判定：无缓冲 channel **没有存储**。没有接收方就绪时发送必须阻塞，
+// 因此正确结果是死锁（可察觉失败），不可能把 3 个值都存下来再取回。
+// 若打印出 1 2 3，说明 cap=0 实际退化成了无限缓冲 —— 语义是假的。
+ch := make(chan int, 0)
+ch <- 1
+ch <- 2
+ch <- 3
+print("UNBUFFERED HELD ALL THREE:", <-ch, <-ch, <-ch)

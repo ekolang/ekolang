@@ -1,0 +1,6 @@
+// m1_allint.eko —— 最小用例 1：全 int 字段
+// 目的：检验「类型 token 被当成字段」这个机制在同类型下是否出现
+struct P { a int, b int, c int }
+p := P()
+print(p)
+print("len=", len(p))

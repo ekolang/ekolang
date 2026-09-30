@@ -1,0 +1,10 @@
+// P33: 语句式接收 + close
+// 独立判定：与 P12 同样含 close，但接收写成 a := <-ch（语句式）而非 print 实参。
+// 若这里阻塞而 P12 不阻塞，则差异来自「print 实参里的接收」而非 close。
+ch := make(chan int, 2)
+ch <- 7
+close(ch)
+a := <-ch
+print("FIRST:", a)
+b := <-ch
+print("SECOND:", b)

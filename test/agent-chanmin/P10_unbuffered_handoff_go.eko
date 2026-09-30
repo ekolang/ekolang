@@ -1,0 +1,11 @@
+// P10: 无缓冲 channel 的真实交接（配 goroutine）
+// 独立判定：无缓冲 channel 的**唯一**合法行为是发送方与接收方会合。
+// 有接收方在等时，main 的 ch <- 5 应成功，接收方应打印 5。
+// 这是「无缓冲 channel 到底能不能用」的决定性用例。
+ch := make(chan int, 0)
+func receiver() {
+    print("RECEIVER GOT:", <-ch)
+}
+go receiver()
+ch <- 5
+print("MAIN SENT 5")

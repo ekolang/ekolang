@@ -1,0 +1,7 @@
+// P09: 空 channel 上的接收是否阻塞
+// 独立判定：Go 中在无缓冲/空 channel 上接收会阻塞至死锁。
+// 正确结果：只打印 before，然后以可察觉的失败结束；after 绝不该出现。
+ch := make(chan int, 1)
+print("before")
+v := <-ch
+print("after", v)

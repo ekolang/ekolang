@@ -1,0 +1,13 @@
+// P22: 元素类型为对象时的 GC 追踪（比 P17 更强的一档）
+// 独立判定：发一个列表进 channel，它同时含字符串与整数。
+// 正确行为：完整收回并可索引。若打印出空列表或崩溃，说明嵌套对象也没被标记。
+ch := make(chan any, 1)
+ch <- ["alpha", "beta", 3]
+s := ""
+for i := 0; i < 2000; i = i + 1 {
+    s = s + "0123456789"
+}
+print("PRESSURE_LEN:", len(s))
+got := <-ch
+print("RECEIVED_LEN:", len(got))
+print("ELEM0:", got[0])

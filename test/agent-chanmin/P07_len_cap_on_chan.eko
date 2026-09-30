@@ -1,0 +1,7 @@
+// P07: len / cap 作用于 channel
+// 独立判定：Go 中 len(ch) 是当前元素数、cap(ch) 是容量。发 1 个进容量 10
+// 的 channel，len=1、cap=10。
+ch := make(chan int, 10)
+ch <- 1
+print("LEN:", len(ch))
+print("CAP:", cap(ch))

@@ -1,0 +1,6 @@
+// m3_default.eko —— 最小用例 3：带默认值的字段
+// 目的：检验 `= value` 里的 `=` 和常量是否被当成字段名
+struct P { a int, b str = "hi" }
+p := P()
+print(p)
+print("len=", len(p))

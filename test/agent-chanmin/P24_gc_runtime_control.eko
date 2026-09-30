@@ -1,0 +1,16 @@
+// P24: P23 的对照组 —— 同样的运行期对象，但**同时**被一个变量持有。
+// 独立判定：必须完好打印 RECEIVED: SENTINEL-XYZ 与 KEPT: SENTINEL-XYZ。
+// P23 与 P24 唯一差别是「channel 缓冲区是不是唯一强引用」。
+// P23 坏而 P24 好 => 直接证明 GC 没沿 channel 缓冲区标记。
+ch := make(chan any, 1)
+base := "SENTINEL"
+sent := base + "-XYZ"
+ch <- sent
+base = ""
+pad := ""
+for i := 0; i < 3000; i = i + 1 {
+    pad = pad + "0123456789"
+}
+print("PRESSURE:", len(pad))
+print("RECEIVED:", <-ch)
+print("KEPT:", sent)

@@ -1,0 +1,13 @@
+// P17: channel 持有的值能否活过 GC
+// 独立判定：把字符串发进 channel 后，字符串的唯一强引用就是 channel 的缓冲区。
+// 再分配 >20MB 触发多次 GC（阈值 1MB，Interpreter.hpp:56）。
+// 正确行为：SENTINEL 仍能完整收回 —— GC 必须沿着 channel 缓冲区追踪。
+// 若打印出乱码/空/崩溃，说明 channel 内的值被当成垃圾回收了（use-after-free）。
+ch := make(chan int, 1)
+ch <- "SENTINEL-ABCDEF"
+s := ""
+for i := 0; i < 2000; i = i + 1 {
+    s = s + "0123456789"
+}
+print("PRESSURE_LEN:", len(s))
+print("RECEIVED:", <-ch)

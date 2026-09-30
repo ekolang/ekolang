@@ -1,0 +1,23 @@
+// P23: 决定性 GC 用例 —— 哨兵是**运行期**构造的，不是字面量
+//
+// 为什么必须这样：VMOptimized.hpp:482 把常量池注册成 GC 根，
+// 所以字符串**字面量**永远活着，之前的 P17/P18/P22 根本没测到
+// 「channel 缓冲区是否被追踪」——它们靠字面量侥幸存活，结论无效。
+//
+// 这里 base + "-XYZ" 走 VMOptimized 的 StringObject::create(..., &gc)
+// 在运行期新分配一个对象，然后 base 被置空，全程序唯一的强引用
+// 就是 channel 的缓冲区。
+// GC.hpp 的 expandMarked() 只有 ARRAY/MAP/CLOSURE 三个 case，
+// CHANNEL 落到 default: break —— 缓冲区内容从不被标记。
+// sweep() 会真的 delete[] 掉未标记对象。
+// 正确行为：RECEIVED: SENTINEL-XYZ
+ch := make(chan any, 1)
+base := "SENTINEL"
+ch <- base + "-XYZ"
+base = ""
+pad := ""
+for i := 0; i < 3000; i = i + 1 {
+    pad = pad + "0123456789"
+}
+print("PRESSURE:", len(pad))
+print("RECEIVED:", <-ch)

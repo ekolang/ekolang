@@ -1,0 +1,6 @@
+// P13: 重复 close
+// 独立判定：Go 中重复 close 同一 channel 必须 panic（"close of closed channel"）。
+ch := make(chan int, 1)
+close(ch)
+close(ch)
+print("SURVIVED: double close did not panic")

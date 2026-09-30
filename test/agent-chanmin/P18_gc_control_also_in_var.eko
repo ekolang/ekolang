@@ -1,0 +1,14 @@
+// P18: P17 的对照组 —— 同样的分配压力，但哨兵字符串**同时**被一个变量持有。
+// 独立判定：这里必须完好无损地打印 SENTINEL。
+// P17 与 P18 的唯一差别是「channel 缓冲区是否是唯一强引用」。
+// 若 P17 坏而 P18 好，就直接证明是 GC 没有沿 channel 缓冲区标记。
+ch := make(chan int, 1)
+ch <- "SENTINEL-ABCDEF"
+keep := "SENTINEL-ABCDEF"
+s := ""
+for i := 0; i < 2000; i = i + 1 {
+    s = s + "0123456789"
+}
+print("PRESSURE_LEN:", len(s))
+print("RECEIVED:", <-ch)
+print("KEPT_VAR:", keep)

@@ -1,0 +1,8 @@
+// P12: close 之后接收（应把缓冲区里剩下的值取完，再返回「零值」）
+// 独立判定：Go 中 close 后仍能收到已缓冲的值，收完返回零值且 ok=false。
+// 期望：先收到 7，再收到零值(nil)。
+ch := make(chan int, 2)
+ch <- 7
+close(ch)
+print("FIRST:", <-ch)
+print("SECOND:", <-ch)

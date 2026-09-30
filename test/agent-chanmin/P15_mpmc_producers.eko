@@ -1,0 +1,25 @@
+// P15: 多生产者（4 个协程共 send 40 个值，缓冲恰好 40，故无阻塞）
+// 独立判定：若 channel 的互斥正确，四个 id 各出现 10 次，结果与调度顺序无关，
+// 是**确定性**的。期望输出：COUNTS: 10 10 10 10
+ch := make(chan int, 40)
+func prod(id) {
+    for i := 0; i < 10; i = i + 1 {
+        ch <- id
+    }
+}
+go prod(1)
+go prod(2)
+go prod(3)
+go prod(4)
+n1 := 0
+n2 := 0
+n3 := 0
+n4 := 0
+for k := 0; k < 40; k = k + 1 {
+    v := <-ch
+    if v == 1 { n1 = n1 + 1 }
+    if v == 2 { n2 = n2 + 1 }
+    if v == 3 { n3 = n3 + 1 }
+    if v == 4 { n4 = n4 + 1 }
+}
+print("COUNTS:", n1, n2, n3, n4)

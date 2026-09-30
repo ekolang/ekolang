@@ -1,0 +1,7 @@
+// P34: print 实参式接收，**不含** close
+// 独立判定：与 P12 同样把接收写在 print 实参里，但没有 close。
+// 若这里就返回 nil 而不阻塞，则与 close 无关，是「print 实参里的 <-ch」这条路的问题。
+ch := make(chan int, 2)
+ch <- 7
+print("FIRST:", <-ch)
+print("SECOND:", <-ch)

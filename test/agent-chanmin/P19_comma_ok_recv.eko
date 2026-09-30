@@ -1,0 +1,6 @@
+// P19: 逗号-ok 接收形式 v, ok := <-ch
+// 独立判定：Go 用它区分「收到零值」与「channel 已关闭」。缺了它就无法安全探测关闭。
+ch := make(chan int, 1)
+ch <- 3
+v, ok := <-ch
+print("V:", v, "OK:", ok)

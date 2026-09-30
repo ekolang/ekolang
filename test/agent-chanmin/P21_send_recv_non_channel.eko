@@ -1,0 +1,8 @@
+// P21: 对非 channel 收发
+// 独立判定：向 int 变量发送、或从 int 变量接收，都是类型错误。
+// 必须给出诊断，不能静默丢弃。
+x := 5
+x <- 1
+print("SURVIVED send to non-channel")
+y := <-x
+print("SURVIVED recv from non-channel", y)
