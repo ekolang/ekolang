@@ -1,8 +1,16 @@
 $ErrorActionPreference = "Continue";
 
-Write-Host "=== 编译 semantic (C) ==="
-gcc -std=c99 -Wall -Wextra -O2 -o semantic\semantic.exe semantic\semantic.c semantic\semantic_main.c
-if ($LASTEXITCODE -ne 0) { Write-Error "编译失败: semantic (exit=$LASTEXITCODE)"; exit 1 }
+# semantic\ no longer exists in this repo (verified 2026-10-01). This call was
+# unconditional, so cc1.exe printed "No such file or directory" every time, and
+# the exit 1 below aborted the whole build BEFORE ekoc was ever attempted --
+# i.e. this script could not build anything at all. Guarded instead.
+if (Test-Path "semantic\semantic.c") {
+    Write-Host "=== semantic (C) ==="
+    gcc -std=c99 -Wall -Wextra -O2 -o semantic\semantic.exe semantic\semantic.c semantic\semantic_main.c
+    if ($LASTEXITCODE -ne 0) { Write-Error "semantic failed (exit=$LASTEXITCODE)"; exit 1 }
+} else {
+    Write-Host "=== skip semantic: semantic\ not present, see docs\tech\03-semantic-type.md ==="
+}
 
 Write-Host "=== 编译 ekoc (C++ 单一可执行文件) ==="
 # -lws2_32: interpreter/runtime/ 里的 NetPoller / Syscall / Hook 用了 winsock2
@@ -23,3 +31,6 @@ g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter `
 if ($LASTEXITCODE -ne 0) { Write-Error "编译失败: test_runner (exit=$LASTEXITCODE)"; exit 1 }
 
 Write-Host "=== 完成 (产物: interpreter\ekoc.exe, test\test_runner.exe) ==="
+Write-Host "  验证新鲜度: python tools\check_build_freshness.py"
+Write-Host "  跑测试:     python tools\verify_with_freshness.py"
+Write-Host "  (先 verify 一下再单独跑 run_all_expected.py 也可以，但中间别人改源码就白跑了)"

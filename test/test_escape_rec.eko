@@ -1,0 +1,68 @@
+// B1 逃逸摘要专用用例：递归收敛
+//
+// 与 test_rec（fib）分开，因为这里要测的是**摘要算法的定点收敛**，
+// 而不是 fib 的数值。test_rec 的 golden 不该被本用例牵连。
+
+// 1) 直接自递归
+func rec(n) {
+    if n <= 0 {
+        return 0
+    }
+    return rec(n - 1) + n
+}
+print(rec(5))
+
+// 2) 互递归：a 调 b、b 调 a，构成 2 环
+func isEven(n) {
+    if n == 0 {
+        return true
+    }
+    return isOdd(n - 1)
+}
+func isOdd(n) {
+    if n == 0 {
+        return false
+    }
+    return isEven(n - 1)
+}
+print(isEven(4))
+print(isOdd(4))
+
+// 3) 三环
+func a(n) {
+    if n <= 0 {
+        return 0
+    }
+    return b(n - 1)
+}
+func b(n) {
+    if n <= 0 {
+        return 1
+    }
+    return c(n - 1)
+}
+func c(n) {
+    if n <= 0 {
+        return 2
+    }
+    return a(n - 1)
+}
+print(a(7))
+
+// 4) 递归 + 容器：递归里把参数放进 map，形参应判逃逸
+var bag = {}
+func fill(n) {
+    if n <= 0 {
+        return
+    }
+    bag[n] = n
+    fill(n - 1)
+}
+fill(4)
+print(len(bag))
+
+// 5) 递归 + return 参数：形参原样返回，应判 RETURNS
+func idp(p) {
+    return p
+}
+print(idp(9))

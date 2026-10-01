@@ -1,0 +1,158 @@
+// B1 摘要的**已知答案**用例（known-answer）。
+//
+// 与 test_escape_rec 的分工：
+//   test_escape_rec      测「递归能不能收敛」（收敛性）
+//   test_escape_summary  测「算出来的结论对不对」（正确性）
+//
+// 下面每个函数的期望判定写在行尾注释里，由 test/verify_escape_summary.py
+// 的「阶段 2b：已知答案断言」逐条核对。**手写期望值，不许从输出反推** ——
+// 那是把「测」变成「记录」，测不出任何东西。
+
+// ---------------------------------------------------------------------------
+// 1) 纯标量用法 => NONE
+//    n 只出现在比较和 print 里；return 的是字面量 0。
+//    print 是只读内建（见 builtinSummary("print")）。
+func scalarOnly(n) {
+    if n > 0 {
+        print(n)
+    }
+    return 0                 // 期望 param0 = NONE
+}
+print(scalarOnly(3))
+
+// ---------------------------------------------------------------------------
+// 2) 存进**新建的局部容器** => NONE
+//    a 是本函数内 ListExpr 新建的，与本函数同生共死。
+//    这一条专门盯第一版的 bug：曾把「目标是 Index 就 STORES」写成规则，
+//    于是 n 被误判成 STORES。
+func localContainer(n) {
+    var a = [1, 2, 3]
+    a[0] = n                 // 期望 param0 = NONE（容器是局部新建）
+    return a
+}
+print(localContainer(7))
+
+// ---------------------------------------------------------------------------
+// 3) 存进**全局容器** => STORES
+//    bag 不在本函数任何绑定声明里 => 全局 => 比本函数活得久。
+var globalBag = {}
+func globalStore(n) {
+    globalBag[1] = n         // 期望 param0 = STORES
+    return 0
+}
+print(globalStore(4))
+print(len(globalBag))
+
+// ---------------------------------------------------------------------------
+// 4) 存进**源自形参的容器** => STORES
+//    m 来自形参，所以 m 本身已经逃逸；新塞进去的值跟它同命，也得逃逸。
+func intoParamContainer(m, n) {
+    m[0] = n                 // 期望 param1 = STORES（m 是局部但源自 param0）
+    return m                 // 期望 param0 = RETURNS
+}
+var host = [9]
+print(intoParamContainer(host, 5)[0])
+
+// ---------------------------------------------------------------------------
+// 5) 原样 return => RETURNS
+func identity(p) {
+    return p                 // 期望 param0 = RETURNS
+}
+print(identity(11))
+
+// ---------------------------------------------------------------------------
+// 6) 局部变量继承来源后 return => RETURNS
+//    第一版的污点模型在这里会漏判（p 初始「不逃逸」，return 分支点不着火）。
+//    provenance 模型下 q 的来源 = {0}，所以判得出来。
+func viaLocal(p) {
+    var q = p
+    return q                 // 期望 param0 = RETURNS
+}
+print(viaLocal(12))
+
+// ---------------------------------------------------------------------------
+// 7) 穿过一个「只是原样传回」的函数 => NONE
+//    sink(x){return x} 是恒等：p 进去，p 出来，p 仍然只在 caller 的栈帧里
+//    可见（q 是 caller 的局部，返回 0 就丢了）。所以 p **没有**跨作用域。
+//
+//    我第一版在这里写的期望是 CROSSES，是**我写错了**，不是代码算错了。
+//    判据就一条：caller 返回后，还有没有人能碰到这个对象？没人 => 不逃逸。
+//    传参给恒等函数不构成逃逸，正如 `y := x` 不构成逃逸。
+//    真正的 CROSSES 见 7b。
+func sink(x) {
+    return x                 // 期望 sink.param0 = RETURNS
+}
+func caller(p) {
+    var q = sink(p)          // 期望 caller.param0 = NONE
+    return 0
+}
+print(caller(13))
+
+// ---------------------------------------------------------------------------
+// 7b) 穿过一个「会存下来」的函数 => CROSSES
+//     stash 把 x 写进全局，于是 p 跟着进了全局 => p 逃逸。
+func stash(x) {
+    globalBag[3] = x         // 期望 stash.param0 = STORES
+    return 0
+}
+func caller2(p) {
+    stash(p)                // 期望 caller2.param0 = CROSSES
+    return 0
+}
+print(caller2(15))
+
+// ---------------------------------------------------------------------------
+// 8) 穿过一个不逃逸的函数 => NONE
+//    只读内建 len 不是用户函数，走 builtinSummary("len") => 不留置。
+func reader(c) {
+    print(len(c))            // 期望 param0 = NONE
+    return 0
+}
+print(reader([1,2,3]))
+
+// ---------------------------------------------------------------------------
+// 9) chan send => STORES（交给另一个 goroutine）
+func sender(ch, n) {
+    ch <- n                  // 期望 param1 = STORES
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// 10) go 实参 => STORES（新 goroutine）
+//     go 的**全部**实参都交给新 goroutine，所以 ch 和 n 都逃逸。
+func gopher(ch, n) {
+    go recvOnce(ch, n)       // 期望 param0 = STORES, param1 = STORES
+    return 0
+}
+func recvOnce(ch, v) {
+    print(v)
+    return 0
+}
+
+// ---------------------------------------------------------------------------
+// 11) 闭包捕获形参 => CAPTURES
+//     ekolang **没有**匿名函数字面量（`var f = func(){...}` 是语法错，
+//     见 test_gcmark.eko L75 / test_state_machine.eko L202 的既有记录），
+//     所以捕获只能用「函数内声明具名函数」来触发。这条能跑通，且实测 captures=1。
+func captureMaker(p) {
+    func captured() {
+        print(p)             // p 被内层函数捕获
+    }
+    captured()
+    return 0                 // 期望 param0 = CAPTURES
+}
+print(captureMaker(14))
+
+// ---------------------------------------------------------------------------
+// 12) 循环变量继承 collection 的来源
+//     `for v := range p` 时 v 源自 p；把它存进全局就该判 STORES。
+//     语法是 `for v := range c`（不是 Go 的 `for v in c`，
+//     parser.hpp L658-664 有明确记录），踩过这个坑。
+func rangeSink(p) {
+    for v := range p {
+        globalBag[2] = v     // 期望 param0 = STORES
+    }
+    return 0
+}
+print(rangeSink([20, 21]))
+print(len(globalBag))

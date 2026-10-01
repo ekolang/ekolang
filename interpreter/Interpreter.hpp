@@ -18,7 +18,15 @@
 #include "vm/VMBase.hpp"
 #include "vm/VM.hpp"
 #include "vm/VMOptimized.hpp"
-#include "vm/GC.hpp"
+// M1-E 步骤 2：initVM() 需要按 gcOptions() 造具体实现，所以这里同时要
+// 接口（IGC）与**两个实现**（HeapGC / NoneGC）。
+// vm/GC.hpp 仍然 include：它带着 core/ObjectFactory.hpp（带 GC 重载的
+// create 的唯一定义处，链接必需）。但它**不再**是本文件拿实现的方式。
+#include "core/IGC.hpp"
+#include "core/HeapGC.hpp"
+#include "core/NoneGC.hpp"
+#include "core/GcOptions.hpp"
+#include "core/ObjectFactory.hpp"
 #include "bytecode/BytecodeFile.hpp"
 #include "cache/InlineCache.hpp"
 #include "core/Value.hpp"
@@ -92,6 +100,16 @@ private:
     };
     std::vector<std::pair<std::string, PendingModuleFns>> pendingModules_;
 
+    // B0.3：`import "gc"` 已出现，且它**改变了** gcOptions().strategy。
+    //
+    // 为什么需要这个标志：VM（连同它的 GC 实现）在 Interpreter 构造时就定下了
+    // —— `createGC()` 只在 `initVM()` 里跑，而构造函数早于 `run(source)`。
+    // 所以在 preprocessImports 里改 gcOptions() **不会**换掉已构造的 VM 的 GC。
+    // 必须由 run() 看到本标志后重建一次 VM。
+    //
+    // 重建是安全的：此时一个字节码都还没编译、常量池是空的，丢弃旧 VM 不丢任何状态。
+    bool gcImportChangedStrategy_ = false;
+
     std::string readFileStr(const std::string& filename) {
         std::ifstream file(filename, std::ios::binary);
         if (!file) return "";
@@ -162,7 +180,8 @@ private:
         Lexer modLexer;
         std::vector<Token> tokens = modLexer.tokenize(source);
         if (!tokens.empty() && tokens.back().kind == TokenKind::ERROR) {
-            std::cerr << "模块词法错误 [" << moduleName << "]: " << tokens.back().text << std::endl;
+            std::cerr << "模块词法错误 [" << moduleName << "]: "
+                      << Lexer::describeErrorToken(tokens.back()) << std::endl;
             currentFileDir_ = prevDir;
             loadingModules_.erase(moduleName);
             return false;
@@ -187,7 +206,11 @@ private:
         }
 
         // 执行：用临时 VM 运行模块代码
-        VM modVM;
+        // M1-E：VM 现在必须显式接一个 GC（没有默认构造，见 VM.hpp 的说明）。
+        // 模块 VM 同样按 gcOptions() 选实现 —— 刻意不硬编码成 mark-sweep：
+        // 那样 --gc=none 就会在模块路径上变成静默回退，与「不静默回退」的
+        // 原则冲突（--gc=none 必须全局一致）。
+        VM modVM(createGC());
         for (const auto& c : modCompiler.getConstants()) modVM.addConstant(c);
         modVM.load(modCompiler.getBytecode());
         std::vector<VMBase::FunctionEntry> fns;
@@ -292,8 +315,12 @@ private:
         return true;
     }
 
-    // 预处理源码中的 import 语句：编译模块并注入全局命名空间
-    // 通过词法分析扫描 import，然后从源码中移除 import 行
+    // 预处理源码中的 import 语句：编译模块并注入全局命名空间。
+    //
+    // 注意（2026-09-30 更正）：本函数**不**从源码中移除 import 行 —— import 语句
+    // 原样留在源码里，由编译器消费（Compiler.hpp 的 IMPORT 分支）、由语义分析器
+    // 把模块名注册为全局变量（SemanticAnalyzer.hpp 的 IMPORT 分支）。
+    // 本函数负责的是「在编译之前把模块真正加载并执行」。
     void preprocessImports(std::string& source, const std::string& /*baseDir*/) {
         Lexer scanLexer;
         auto tokens = scanLexer.tokenize(source);
@@ -303,24 +330,88 @@ private:
             std::string moduleName;
             size_t startToken;  // import 关键字的 token 索引
             size_t endToken;    // import 语句结束的 token 索引（含 ;）
+            int line;           // import 关键字所在行（报错用）
+            int column;         // import 关键字所在列（报错用）
         };
         std::vector<ImportInfo> imports;
+        bool sawGcImport = false;
+        int gcLine = 0, gcColumn = 0;   // `import "gc"` 所在位置（报保留名冲突用）
 
         for (size_t i = 0; i < tokens.size(); ++i) {
-            if (tokens[i].kind == TokenKind::IMPORT) {
-                size_t start = i;
-                // 找到字符串字面量（模块名）
-                std::string modName;
-                size_t j = i + 1;
-                while (j < tokens.size() && tokens[j].kind != TokenKind::SEMICOLON) {
-                    if (tokens[j].kind == TokenKind::STRING) {
-                        modName = tokens[j].text;
-                    }
-                    j++;
-                }
-                if (!modName.empty()) {
-                    imports.push_back({modName, start, j < tokens.size() ? j : j - 1});
-                }
+            if (tokens[i].kind != TokenKind::IMPORT) continue;
+
+            const int line = tokens[i].line, column = tokens[i].column;
+            const size_t start = i;
+            size_t j = i + 1;
+
+            // B0.3：**严格**校验 import 的形状。
+            //
+            // 旧实现从 import 一直扫到下一个 ';'，期间取最后一个 STRING 当模块名。
+            // 那会静默吃掉毫不相干的字符串：实测
+            //     import gc
+            //     print("after")
+            // 把 "after" 当成模块名，报「无法找到模块: after.eko」。
+            // 而 import 后面没有 ';' 时，Compiler 的跳过分支会一路吃到 token 流末尾，
+            // 实测 `import gc\nprint(42)` 变成 rc=0 且**没有任何输出**。
+            //
+            // 两条都是「用户写了一行声明、什么都没发生」，比报错坏得多。
+            // 所以这里只接受唯一的合法形状：import "名字" ;
+            if (j >= tokens.size() || tokens[j].kind != TokenKind::STRING) {
+                const std::string got = (j < tokens.size())
+                    ? ("'" + tokens[j].text + "'")
+                    : std::string("文件结尾");
+                last_result.success = false;
+                last_result.error_line = line;
+                last_result.error_column = column;
+                last_result.error_message =
+                    "import 后面必须是带引号的模块名，实际遇到 " + got +
+                    "。写法：import \"" + std::string(GC_BUILTIN_MODULE) + "\";";
+                return;
+            }
+            const std::string modName = tokens[j].text;
+            ++j;
+            if (j >= tokens.size() || tokens[j].kind != TokenKind::SEMICOLON) {
+                last_result.success = false;
+                last_result.error_line = line;
+                last_result.error_column = column;
+                last_result.error_message =
+                    "import \"" + modName + "\" 后面缺少分号 ';'。"
+                    "没有分号时编译器会把后面整段程序当成 import 的一部分跳过，"
+                    "程序会静默不执行";
+                return;
+            }
+            ++j;  // 吃掉 ';'
+
+            if (isGcBuiltinModule(modName)) {
+                sawGcImport = true;
+                gcLine = line;
+                gcColumn = column;
+            } else {
+                imports.push_back({modName, start, j - 1, line, column});
+            }
+            i = j - 1;   // 跳过已消费的部分
+        }
+
+        // B0.3：`import "gc"` —— 内置包，不是磁盘上的模块。
+        //
+        // 顺序很要紧：必须在 loadModule 之前处理。否则 `import "gc"` 会去
+        // 找 gc.eko 并报「无法找到模块」（这是 B0.3 之前的实测行为）。
+        if (sawGcImport) {
+            // 保留名冲突：用户自建的 gc.eko 会被内置包遮蔽。直接报错，
+            // 不做「优先用户模块」——那会让 import "gc" 的含义取决于磁盘状态。
+            const std::string collide = resolveModulePath(GC_BUILTIN_MODULE);
+            if (!collide.empty()) {
+                last_result.success = false;
+                last_result.error_line = gcLine;
+                last_result.error_column = gcColumn;
+                last_result.error_message =
+                    std::string("\"") + GC_BUILTIN_MODULE +
+                    "\" 是内置保留模块名，但磁盘上存在同名模块文件：" + collide +
+                    "。请把它改名（如 gcutil.eko）——保留名不做静默遮蔽";
+                return;
+            }
+            if (applyGcImportToOptions()) {
+                gcImportChangedStrategy_ = true;
             }
         }
 
@@ -330,12 +421,16 @@ private:
         for (auto& imp : imports) {
             if (!loadModule(imp.moduleName)) {
                 last_result.success = false;
-                last_result.error_message = "Failed to load module: " + imp.moduleName;
+                last_result.error_line = imp.line;
+                last_result.error_column = imp.column;
+                last_result.error_message = "无法加载模块 \"" + imp.moduleName +
+                                            "\"（找的是 " + imp.moduleName +
+                                            ".eko）。内置包只有 \"gc\" 一个，写法：import \"gc\";";
                 return;
             }
         }
 
-        // import 语句保留原样：编译器会跳过，语义分析器会将模块名注册为全局变量
+        // import 语句保留原样：编译器会消费它，语义分析器会将模块名注册为全局变量
     }
 
     // 8.2 将 VM 运行期错误（含受控 OOM）转入 last_result
@@ -372,24 +467,56 @@ private:
         }
     }
 
+    // M1-E 步骤 2：按 gcOptions().strategy 造一个 GC，移交给 VM。
+    //
+    // **这个 switch 是全代码库唯一决定「跑哪个 GC」的地方。** 两个 VM 头文件
+    // 都刻意不含任何选实现的分支（它们的构造函数只接 std::unique_ptr<IGC>），
+    // 否则就又制造一次技术债 #2 那种「两个文件各写一遍、日后分叉」。
+    //
+    // 关于 --gc=bogus：main.cpp 里 parseGcStrategy() 已经拦下并报错退出，
+    // **这里不做任何二次校验、也不加兜底默认值**。理由：如果这里再补一个
+    // 「不认识就走 mark-sweep」的兜底，--gc=none 就退化成了静默回退 ——
+    // 那正是上一条线明确拒绝的做法。这里保持穷尽 switch + 不可达分支抛错：
+    // 万一将来 GcStrategy 加了第三个枚举值而忘了接，编译期就会在这里报
+    // -Wswitch 警告（下面的 #else 不存在，所以新增枚举值会落到 else）。
+    static std::unique_ptr<IGC> createGC() {
+        const GcOptions& o = gcOptions();
+        switch (o.strategy) {
+            case GcStrategy::MarkSweep:
+                return std::unique_ptr<IGC>(new HeapGC());
+            case GcStrategy::None:
+                return std::unique_ptr<IGC>(new NoneGC(o.arenaBlockSize));
+        }
+        // 走到这里说明 GcStrategy 被加过成员而本 switch 没跟上。
+        throw std::runtime_error("initVM: 未处理的 GcStrategy（main.cpp 应当先拦住）");
+    }
+
     void initVM() {
         if (vm_owned && vm) {
             delete vm;
         }
+        // GC 先造好再移交给 VM；VM 构造失败时这个 unique_ptr 局部量随栈帧
+        // 析构，不会泄漏（见 doc/m1e-wire-vm-to-igc.md §步骤1 第 3 问）。
+        std::unique_ptr<IGC> g = createGC();
         if (config.use_optimized_vm) {
-            vm = new VMOptimized();
+            vm = new VMOptimized(std::move(g));
         } else {
-            vm = new VM();
+            vm = new VM(std::move(g));
         }
         vm_owned = true;
         vm->setTrace(config.trace);
 
         // 8.5 透传内存上限
+        // 两种实现都吃 setMaxHeap：HeapGC 限制自己，NoneGC 转发给 arena
+        // （NoneGC.hpp:206）。所以 --gc=none --max-heap N 仍然有上限，
+        // A4（gc_oom.eko 是否 OOM）就靠这条路径。
         if (config.max_heap > 0) {
             if (auto* v = dynamic_cast<VM*>(vm)) v->setMaxHeap(config.max_heap);
             else if (auto* vo = dynamic_cast<VMOptimized*>(vm)) vo->setMaxHeap(config.max_heap);
         }
         // 8.4 GC 阈值透传
+        // NoneGC::setThreshold 是空实现（NoneGC.hpp:204）——不回收的 GC
+        // 没有「什么时候该回收」这个问题，所以这里不必分策略。
         if (auto* v = dynamic_cast<VM*>(vm)) v->getGC().setThreshold(config.gc_threshold);
         else if (auto* vo = dynamic_cast<VMOptimized*>(vm)) vo->getGC().setThreshold(config.gc_threshold);
     }
@@ -428,6 +555,17 @@ public:
 
         if (!last_result.success) {
             return last_result;
+        }
+
+        // B0.3：`import "gc"` 可能在 preprocessImports 里把策略从 none 改回
+        // mark-sweep，但**已经构造好的 VM 不会因此换掉它的 GC** —— VM 及其 GC
+        // 在 Interpreter 构造函数里就定下了（本行之前）。
+        //
+        // 这里重建一次 VM。此时还没有编译任何字节码、常量池是空的，
+        // 丢弃旧 VM 不丢任何状态（实测：加/删 import "gc" 一行，74 个用例输出逐字节相同）。
+        if (gcImportChangedStrategy_) {
+            gcImportChangedStrategy_ = false;
+            initVM();
         }
 
         // 字节码缓存（5.5）：先进行源码哈希校验，命中则直接加载缓存
@@ -473,9 +611,14 @@ public:
 
         if (!tokens.empty() && tokens.back().kind == TokenKind::ERROR) {
             last_result.success = false;
-            last_result.error_message = "Lexical error: 非法字符 '" + tokens.back().text + "'";
             last_result.error_line = tokens.back().line;
             last_result.error_column = tokens.back().column;
+
+            // 分类逻辑在 Lexer::describeErrorToken（唯一实现，见那里的注释：
+            // 「字符串未闭合」与「单个非法字符」的 ERROR token 文本完全不同，
+            // 曾经在这里被当成同一个东西报成「非法字符 '<整个文件>'」，
+            // 实测 print("abc) 会吐出 3 行源码）。
+            last_result.error_message = Lexer::describeErrorToken(tokens.back());
             return last_result;
         }
 
@@ -714,7 +857,8 @@ public:
         Lexer lex;
         std::vector<Token> tokens = lex.tokenize(source);
         if (!tokens.empty() && tokens.back().kind == TokenKind::ERROR) {
-            std::cerr << "AST 导出失败：词法错误（'" << tokens.back().text << "'）\n";
+            std::cerr << "AST 导出失败：" << Lexer::describeErrorToken(tokens.back())
+                      << "\n";
             return;
         }
         std::cout << "=== AST Dump ===" << std::endl;
@@ -803,13 +947,16 @@ public:
 
     // 10.3 可观测性：打印 GC 统计
     void printGCStats() {
-        VM* vmPtr = dynamic_cast<VM*>(vm);
-        GarbageCollector* g = vmPtr ? &vmPtr->getGC() : nullptr;
+        // M1-E：这里以前只 dynamic_cast<VM*>，而默认跑的是 VMOptimized，
+        // 所以 --gc-stats 一直打印「不可用（VM 未暴露 GC）」——**它其实
+        // 一直暴露着**，只是这里没去问那个对象。改用 getGC()（两个 VM 都试），
+        // 拿 IGC*，统计字段走 IGC::stats()（接口名，不是 getStats()）。
+        IGC* g = getGC();
         if (!g) {
             std::cout << "=== GC Stats: 不可用（VM 未暴露 GC） ===" << std::endl;
             return;
         }
-        const auto& s = g->getStats();
+        const auto& s = g->stats();
         std::cout << "=== GC Stats ===" << std::endl;
         std::cout << "  bytes_allocated: " << s.bytes_allocated << std::endl;
         std::cout << "  bytes_freed: " << s.bytes_freed << std::endl;
@@ -864,7 +1011,8 @@ public:
         return last_result;
     }
 
-    GarbageCollector* getGC() {
+    // 返回 IGC*（M1-E 步骤 1：两个 VM 的 getGC() 都已收窄成 IGC&）。
+    IGC* getGC() {
         if (auto* v = dynamic_cast<VM*>(vm)) return &v->getGC();
         if (auto* vo = dynamic_cast<VMOptimized*>(vm)) return &vo->getGC();
         return nullptr;

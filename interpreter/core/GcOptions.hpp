@@ -146,4 +146,66 @@ inline GcOptions& gcOptions() {
     return opts;
 }
 
+// ============================================================================
+// B0.3：`import "gc"` —— 程序级内存策略声明
+// ============================================================================
+//
+// ## 语义（doc/CHANGE-DEFAULT-NOGC-AND-AOT.md §3.1）
+//
+//     没有 import "gc"  →  默认路径（B2 落地后为逃逸分析 + 栈/arena）
+//     有   import "gc"  →  GC 模式（等价 be191d0 行为）
+//
+// `import "gc"` 是**运行期策略开关，不是源码注入**。它改的是「VM 选哪个
+// 内存后端」，所以不能照抄 Prelude 的「包 = 注入源码」做法（§2.4/§3.1）。
+//
+// ## 为什么是字符串形式而不是 `import gc` 关键字
+//
+// 实测（build/agent-b03）：不带引号的 `import gc` 是**两条既有缺陷**的组合，
+// 而关键字化 `gc` 会把一个极常见的标识符变成保留字：
+//
+//   1. `preprocessImports` 从 `import` 往后扫到**下一个 `;`**，
+//      期间取**最后一个 STRING** 当模块名 —— 于是 `import gc` 会把后面
+//      毫不相干的 `print("after")` 里的 `"after"` 当成模块名，
+//      实测报 `无法找到模块: after.eko`。
+//   2. `import` 后面**没有 `;`** 时，Compiler 的跳过分支
+//      （Compiler.hpp 的 IMPORT 分支）会一路吃到 token 流末尾，
+//      实测 `import gc\nprint(42)` 变成 **rc=0 且没有任何输出** ——
+//      整段程序被静默吞掉。
+//
+// 关键字化并不修掉这两条（它们在 import 语句的**扫描**与**跳过**里），
+// 却额外让 `gc := 1` / `func gc()` / `m.gc` / map 键 `"gc"` 全部变成语法错误。
+// 字符串形式零 Lexer 改动、与其它 import 完全一致，所以选它。
+//
+// ## 优先级：程序 import **高于** `--gc` 命令行
+//
+//     程序 import "gc"   >   --gc=none / --gc=mark-sweep
+//
+// 理由：§3.2 已经否决了「import 只是声明意图」，import gc = 整个程序切 GC 模式。
+// 如果命令行能悄悄把一个显式声明了 GC 的程序跑成无 GC，那用户写下的
+// `import "gc"` 就是一句** ineffective 的声明** —— 这正是本轮明令禁止的
+// 「静默忽略」。宁可命令行被程序覆盖，也不能让声明不作数。
+//
+// 反过来（`--gc=none` 且程序**没有** import）不受影响：仍然走 none，
+// 这是运维/测试需要的显式覆盖能力。
+//
+// 代价要说清：`--gc=none` 无法再用来把一个 import gc 的程序跑成 arena。
+// 若将来需要「强制覆盖程序声明」，应另加一个显式开关并同样报错/记录，
+// 而不是悄悄反转优先级。
+
+// 内置包名。**保留名**：用户自建的 `gc.eko` 会被它遮蔽，所以
+// loadModule 之前必须显式检查并报错（见 Interpreter::preprocessImports）。
+inline const char* const GC_BUILTIN_MODULE = "gc";
+
+inline bool isGcBuiltinModule(const std::string& s) {
+    return s == GC_BUILTIN_MODULE;
+}
+
+// 应用 `import "gc"`。返回**策略是否发生了变化** —— 调用方需要据此重建 VM
+// （VM 的 GC 在 Interpreter 构造时就定下了，晚改 gcOptions() 不会换掉它）。
+inline bool applyGcImportToOptions() {
+    if (gcOptions().strategy == GcStrategy::MarkSweep) return false;
+    gcOptions().strategy = GcStrategy::MarkSweep;
+    return true;
+}
+
 #endif  // GC_OPTIONS_HPP

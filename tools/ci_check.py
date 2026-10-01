@@ -84,6 +84,14 @@ import subprocess
 import sys
 import time
 
+# 「被测二进制比源码旧」门禁（2026-10-01 新增）。同目录模块，直接 import；
+# sys.path 兜底是为了让 ci_check.py 被别处当库 import 时也能找到。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import check_build_freshness as _freshness
+except ImportError:      # 模块丢了就当「查不了」，绝不静默当通过
+    _freshness = None
+
 # 控制台是 GBK，而摘要里有中文和记号。直接 write() 会抛 UnicodeEncodeError
 # 把整轮结果丢掉 —— 跑完了却没输出是最坏的结果。权威副本永远是最后写出的
 # utf-8 文件。这里照抄 diff_backends.py:73-77 的做法。
@@ -505,6 +513,35 @@ def main():
     fp = fingerprint(ekoc)
     say("ekoc        : %s" % os.path.relpath(ekoc, ROOT))
     say("             sha256:%s   %d 字节" % (fp, os.path.getsize(ekoc)))
+
+    # ── 新鲜度门禁（2026-10-01）──
+    # 上面这个 sha256 只说明「跑的是哪个二进制」，不说明「那个二进制对应哪份
+    # 源码」。实测踩到过一次：ekoc.exe 停在 09-30 23:00:58，之后 6 个源文件
+    # 被改（BytecodeFile/Compiler/SemanticAnalyzer/Interpreter/EscapeSummary/
+    # GcOptions），而 run_all_expected.py 照样报 74/74 —— 绿得毫无证明力。
+    # 下面每一行数字都建立在「二进制 == 当前源码」这个前提上，前提不成立时
+    # 整份报告都不成立，所以这是 P0 而不是 P1。
+    if _freshness is None:
+        _st, _pl = "unknown", {"reason": "check_build_freshness.py 找不到或导入失败"}
+    else:
+        try:
+            _st, _pl = _freshness.check(ekoc)
+        except Exception as _e:
+            _st, _pl = "unknown", {"reason": "新鲜度检查抛异常: %r" % (_e,)}
+    if _st == "stale":
+        say("源码新鲜度  : **陈旧** —— 以下所有数字都不代表当前源码")
+        for _f in _pl["stale_files"]:
+            say("             比 exe 新: %s" % _f["path"])
+        findings.append(("P0", "**ekoc 比 %d 个源文件旧** —— 本轮全部测试数据"
+                        "证明的是旧代码。先 build.bat 重编再跑。见 tools/"
+                        "check_build_freshness.py" % _pl["stale_count"]))
+    elif _st == "unknown":
+        say("源码新鲜度  : 查不了（%s）" % _pl.get("reason", "?"))
+        findings.append(("P0", "**无法判定 ekoc 的新鲜度**（%s）—— 门禁查不了"
+                        "不等于通过" % _pl.get("reason", "?")))
+    else:
+        say("源码新鲜度  : 新鲜（比所有 %d 个源文件都新）"
+            % _pl.get("source_count", 0))
 
     missing = [p for p in (RUN_ALL, DIFF_BK) if not os.path.exists(p)]
     if missing:

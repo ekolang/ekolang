@@ -65,6 +65,47 @@ public:
     // 在那 6 处清掉之前**只能保持 public**，否则 VM 直接编译不过。
     virtual void registerObjectLocked(Object* obj) = 0;
 
+    // ══ M1-E 新增（2026-09-30）：把「GC 之外分配的对象」交给 GC 接管 ══
+    //
+    // 动机：VM 侧有 4 个对象是在**没有 GC 参与**的情况下造出来的 ——
+    //   Compiler.hpp:365            StringObject::create(const char*)   // 字符串常量
+    //   BytecodeFile.hpp:253       StringObject::create(const char*)   // 读回的常量
+    //   Interpreter.hpp:624        MapObject::create(8)                // 模块导出表
+    //   VMOptimized.hpp:2531/2540  FunctionObject::create / ClosureObject::create
+    // 它们全都走 `::operator new`，GC 的字节账**从没记过它们**。VM 以前
+    // 直接调 registerObjectLocked 把它们挂进链表，语义是「挂链」，不是
+    // 「接管」—— 名字里那个 Locked 指的是 ObjectFactory 的锁内路径，
+    // 与这里的意图对不上。
+    //
+    // 为什么不把这 4 处改成「带 GC 的 create 重载」（那才是真解）：
+    //   那些重载住在 core/Object.hpp 与 core/ObjectFactory.hpp，
+    //   而创建点分散在 interpreter/compiler/（Compiler.hpp:365）、
+    //   interpreter/bytecode/、core/ObjectFactory.hpp —— 本轮都不在
+    //   改动范围内。**这是权限边界，不是设计选择**，交接项见
+    //   doc/m1e-wire-vm-to-igc.md §步骤3。
+    //
+    // 本方法与 registerObjectLocked 的差别（这是它存在的理由，不是改名）：
+    //   **单点收口**。所有 VM 侧的手递手都汇到这一行；将来
+    //   registerObjectLocked 降为 private + friend ObjectRegistrar 时，
+    //   需要改的只有本文件这一处，VM 不用跟着动。两个 VM 头文件
+    //   （VM.hpp / VMOptimized.hpp）也各只有一个调用点，历史上这两个文件
+    //   分叉过一次（技术债 #2），少一个可分叉的名字就少一处。
+    //
+    // ⚠ 重复注册的判据**故意不放在这里**：判据要看 obj->next，那就得
+    //   看到对象布局，而 IGC.hpp:17-19 的硬约束是「本接口不得看到对象
+    //   模型」，Object 在本文件只有前向声明（来自 Value.hpp:9）。
+    //   所以判据落在调用方 —— VM.hpp / VMOptimized.hpp 各有一个
+    //   adoptOnce()，是各自文件里**唯一**能把对象递给 GC 的入口。
+    //
+    // ⚠ 已知残留漏洞（如实记录，不掩饰）：那个判据是 `next != nullptr`
+    //   （注册原语头插 ⇒「已挂链」等价于 next 非空，与
+    //   ObjectFactory.hpp:73 的判据同源）。如果该对象是该 GC 注册的
+    //   **第一个**对象，首次注册后 next 仍是 nullptr，二次调用查不出来。
+    //   要彻底堵死，判据必须放进**能看到链表头**的注册原语内部
+    //   （core/HeapGC.hpp 那一侧）—— 同 ObjectFactory.hpp:75-78 的说法。
+    //   本轮 HeapGC.hpp 只动一行，够不着那里。
+    void adoptObject(Object* obj) { registerObjectLocked(obj); }
+
     // root_tracer 回调：GC 在扫描完已注册的根之后调用它，
     // 让 VM 补扫那些「GC 自己看不见、但必须活」的位置
     // （现状：VMOptimized.hpp:479-491 遍历 globals / constants /

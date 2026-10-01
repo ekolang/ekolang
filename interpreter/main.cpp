@@ -2,6 +2,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <vector>
 #include <filesystem>
 #ifdef _WIN32
 #  include <process.h>
@@ -110,6 +111,81 @@ void printHelp(const char* prog) {
     std::cout << "  --read-eko <file>  从 .bc 字节码文件读取并执行\n";
     std::cout << "  --version          打印版本\n";
     std::cout << "  --help,-h          显示本帮助\n";
+}
+
+// 把 g++ 的报错翻译成 eko 层能看懂的提示。**只做展示层，不改任何语义。**
+//
+// 为什么需要：native 后端**不跑** SemanticAnalyzer —— 两个前端只共用 Lexer。
+// 于是「变量未声明」这类错误在 native 上不会在 eko 层被拦下，而是让代码生成出
+// 引用未声明变量的 C++，再由 g++ 报错。直接把 g++ 输出透给用户，等于让用户去读
+// 代码生成的内部产物：
+//
+//     error: 'a' was not declared in this scope
+//        90 |     eko_method_call(a, "append", std::vector<EkoValue>{...});
+//
+// eko_method_call / EkoValue::integer / std::vector<EkoValue> 全是 eko 内部实现的
+// 名字，用户看到它们无从判断自己该改哪一行 eko 代码 —— 这与「不要在错误信息里
+// 出现内部符号」是同一条要求，只是内部符号来自代码生成而不是虚拟机指令集。
+//
+// 三条约束（都是有意为之，不是省事）：
+//   1. 只翻译能**无歧义**匹配的形态；匹配不上就一个字都不说。宁可少说，
+//      也不能给出错误的诊断 —— 那比不给更糟。
+//   2. 原始 g++ 输出**必须原样保留**在下方：那是开发者定位 .gen.cpp 的唯一依据。
+//   3. 这替代不了「在 native 前端补语义检查」。那样才能带上 eko 的**行列号**；
+//      这里的翻译拿不到 eko 位置（g++ 只知道 .gen.cpp 的行号，而 .gen.cpp 的行号
+//      与 eko 源码没有可推导的映射），所以翻译出的提示不带行列 —— 这也是它只能
+//      当过渡措施的原因。真正的修法见 doc/error-message-quality.md 的遗留项。
+static void reportNativeGxxAsEkoErrors(const std::string& gxxOut) {
+    std::vector<std::string> said;   // g++ 常对同一处报多次，去重后再输出
+    auto once = [&](const std::string& m) {
+        for (const auto& s : said)
+            if (s == m) return;
+        said.push_back(m);
+        std::cerr << "  -> eko 层诊断: " << m << "\n";
+    };
+
+    std::istringstream in(gxxOut);
+    std::string line;
+    while (std::getline(in, line)) {
+        // 形态 1: error: 'X' was not declared in this scope[; did you mean 'Y'?]
+        // 实测这是 7 种 g++ 报错形态里最常见的 6 种（见 doc/error-message-quality.md）。
+        const std::string key = " was not declared in this scope";
+        size_t p = line.find(key);
+        if (p != std::string::npos && p > 0) {
+            size_t close = line.rfind('\'', p);
+            size_t open = (close == std::string::npos) ? std::string::npos
+                                                       : line.rfind('\'', close - 1);
+            if (open != std::string::npos && close - open - 1 < 128) {
+                std::string name = line.substr(open + 1, close - open - 1);
+                std::string msg = "变量 '" + name + "' 未声明。";
+                size_t d = line.find("did you mean '", p);
+                if (d != std::string::npos) {
+                    size_t d1 = d + 14;   // 跳过 "did you mean '"
+                    size_t d2 = line.find('\'', d1);
+                    if (d2 != std::string::npos)
+                        msg += "是不是想写 '" + line.substr(d1, d2 - d1) + "'？";
+                } else {
+                    msg += "若它是函数，确认已用 func 声明；若本意是赋值，"
+                           "少写了 := 或 =。";
+                }
+                once(msg);
+                continue;
+            }
+        }
+        // 形态 2: no match for call to '(EkoValue) (EkoValue)'
+        if (line.find("no match for call to '(EkoValue)") != std::string::npos) {
+            once("试图调用一个不可调用的值。eko 里函数只能以 `func 名(...)` 直接调用，"
+                 "或以 `接收者.方法(...)` 调用；把变量当函数调用（f := 5; f(1)）不成立。");
+            continue;
+        }
+        // 形态 3: cannot convert 'EkoValue' to 'int' in return
+        if (line.find("cannot convert") != std::string::npos &&
+            line.find("in return") != std::string::npos) {
+            once("return 的值类型与函数声明的返回类型不符。确认每条分支都 return 了"
+                 "同类型的值；另外顶层（不在任何 func 内）不应出现 return。");
+            continue;
+        }
+    }
 }
 
 int main(int argc, char* argv[]) {
@@ -253,44 +329,32 @@ int main(int argc, char* argv[]) {
     // ── 策略可执行性检查：明确拒绝，绝不静默回退 ─────────────────────────
     //
     // 放在 --version / --help 之后：这两个是无副作用的查询，即便带着一个
-    // 尚未接线的策略也应该照常工作（`ekoc --gc=none --help` 要能打出帮助）。
+    // 策略也应该照常工作（`ekoc --gc=none --help` 要能打出帮助）。
     //
-    // 为什么要在这一层拦：--gc=none 的语义是「换一个分配器」。而两个 VM 头文件里的
-    // GC 仍是**按值的具体类型成员**（各有一处形如 `HeapGC gc;` 的按值成员；这个类
-    // 在本轮期间还被改名过，历史名是 `GarbageCollector`），getGC() 返回的也是这个
-    // **具体类型**成员的引用，整个 VM 直接按具体类型用它。所以「换策略」不是开关
-    // 能做的事，必须先把它改成 IGC*（那是 M1-D 的文件，不在本轮所有权内）。
+    // ── M1-E：这里原来有一段「--gc=none 拒绝执行」的护栏，本轮删除 ──
     //
-    // 那为什么不能「认出来、记下、然后当没这回事」？因为那是任务书明令禁止的
-    // 静默回退，而且是最坏的那种：用户会得到一个**跑得好好的 mark-sweep 进程**，
-    // 以为自己开了 arena、据此下了「内存曲线很平」的结论，然后去查一个根本
-    // 不存在的 bug。宁可拒绝启动。
+    // 护栏本身没有错，它拒绝的**理由**在当时完全成立：两个 VM 头文件里的 GC
+    // 是「按值的具体类型成员」，getGC() 返回的也是具体类型引用，所以换策略
+    // 必须先改 VM —— 那是 M1-E 步骤 1 的活。那条护栏当时正确地拒绝了
+    // 静默回退（用户开 arena 却跑着 mark-sweep，然后据此得出错误结论），
+    // 这一点值得保留为经验。
     //
-    // 下面的消息**故意不写行号、也不写确切的调用点数量**：这条线正在把
-    // GarbageCollector 改名成 HeapGC，行号与计数都在动。给一个会过期的坐标
-    // 比不给更糟 —— 读者照着搜一个不存在的位置，然后开始怀疑这条消息是不是假的。
-    // 定位方式一律写成「搜符号」而不是「去第几行」。
-    if (gcOptions().strategy != GcStrategy::MarkSweep) {
-        std::cerr
-            << "错误: --gc=" << gcStrategyName(gcOptions().strategy)
-            << " 参数已识别，但 VM 尚未接到 IGC 接口，本轮无法启用。\n\n"
-            << "  原因: 两个 VM 头文件里的 GC 仍是**按值的具体类型成员**\n"
-            << "        （在 interpreter/vm/VMOptimized.hpp 与 interpreter/vm/VM.hpp\n"
-            << "          各搜一个形如 `HeapGC gc;` 的按值成员；getGC() 返回的也是这个\n"
-            << "          具体类型成员的引用，VM 内部全程按具体类型使用它）。换策略必须\n"
-            << "          先把它改成 IGC*，那是 M1-D 的文件，不在本轮改动范围内。\n\n"
-            << "  已就绪: core/ArenaAllocator.hpp（arena 分配器）与 core/NoneGC.hpp\n"
-            << "        （arena 版 IGC 实现）都已实现，240 项自测全过。\n\n"
-            << "  还缺两步（属于 M1-D，详见 doc/gc-runtime-option.md §5）:\n"
-            << "    1) 两个 VM 头文件里 GC 成员改成 IGC*，并适配所有 gc.* 调用点\n"
-            << "       （在两个头文件里搜 `gc.` 逐个过；行号会漂，按符号找）\n"
-            << "    2) Interpreter.hpp 的 initVM() 读 core/GcOptions.hpp 的 gcOptions()\n"
-            << "       选实现\n\n"
-            << "    自测: test/arena_selftest.cpp（240 项，不依赖 VM，M1-D 接线前\n"
-            << "          别删 —— 那两个类在 CLI 上够不着，它是唯一的验证途径）\n\n"
-            << "  本次未改用 mark-sweep 继续执行: 那样等于把 --gc=none 变成静默回退。\n";
-        return 1;
-    }
+    // 现在步骤 1、2 都做完了，两个 VM 的 GC 成员是 `std::unique_ptr<IGC>`、
+    // getGC() 返回 IGC&，策略由 Interpreter::initVM 按 gcOptions() 选，
+    // 所以护栏的前提已不成立，继续拦着就变成了「功能做完了却不给用」。
+    //
+    // **删掉护栏 ≠ 改成静默回退。** 两者的区别是可验证的：
+    //   · 静默回退：--gc=none 照跑，跑的是 mark-sweep（策略没生效）；
+    //   · 现在：--gc=none 照跑，跑的**就是** NoneGC —— 判据是 --gc=none 下
+    //     --gc-stats 报出来的 objects_alive 与 mark-sweep 下不同（NoneGC
+    //     从不 sweep，统计口径本来就不同），以及 --gc=none --max-heap 1M
+    //     跑 gc_oom.eko 会真的 OOM 而 mark-sweep 下同样参数不一定同样结果。
+    //   两者都实测过，见 doc/m1e-wire-vm-to-igc.md §判据。
+    //
+    // 策略名的合法性仍然由本文件上游的 parseGcStrategy() 负责，**没有放松**：
+    // --gc=bogus 仍在那里报错退出（判据第 6 条实测）。
+    // 刻意不在这里加第二道 strategy 检查 —— 那样两处校验容易漂移，
+    // 而且会让「合法但未接线」和「非法」两种错误长得一样。
 
     if (doRepl) {
         Interpreter interp(config);
@@ -448,8 +512,10 @@ int main(int argc, char* argv[]) {
             if (autoDir)
                 std::cerr << "  （在系统临时目录下，进程退出后不会自动清理，"
                              "定位完请自行删除整个 eko-native-* 目录）\n";
+            reportNativeGxxAsEkoErrors(errOut);
             if (!errOut.empty()) {
-                std::cerr << "---- g++ 输出 (" << cppPath << ") ----\n"
+                std::cerr << "---- 以下是 g++ 的原始输出，供开发者定位 "
+                             << cppPath << " 里的问题；上面的 eko 层提示才是给你看的 ----\n"
                           << errOut << "--------------------------\n";
             }
             std::remove(errFile.c_str());

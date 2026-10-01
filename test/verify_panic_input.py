@@ -189,9 +189,9 @@ CASES = [
          stdin="alice\n",
          vm_rc=1, nat_rc="COMPILE-FAIL",
          out_not=["name= alice"],
-         err_has=["not declared"],
+         err_has=["未声明"],
          note="**实测缺陷**：`input <目标>` 被 SemanticAnalyzer 拦下，"
-              "报 `Variable 'name' not declared` —— 目标变量是 input 自己"
+              "报 `变量 'name' 未声明` —— 目标变量是 input 自己"
               "声明的，分析器却当它不存在"),
 
     Case("input_stmt_target",
@@ -272,7 +272,7 @@ CASES = [
          # 诊断原文是「recover() 尚不可用：…」，注意「尚」不是「暂」。
          # 这里只断言到「recover()」和「不可用」，避免被措辞改动误伤。
          err_has=["recover()", "不可用"],
-         err_not=["not declared"],
+         err_not=["未声明"],
          note="文档「recover() 不可用」**核实为正确**。VM 给出明确诊断；"
               "native 侧不是明确诊断，是生成的 C++ 里出现裸 `recover()` "
               "导致 g++ 报未声明"),

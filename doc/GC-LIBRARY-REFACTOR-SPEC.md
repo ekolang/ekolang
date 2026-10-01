@@ -1,8 +1,25 @@
 # ekolang 技术转换规格书:GC 库化 + C++ 替代能力
 
-> 版本 1.0  基线 `ai/20260930-204257-struct-chan-audit` = `186795f`
+> **版本 1.1**  基线 `ai/20260930-204257-struct-chan-audit` = `be191d0`(第一轮成果已落盘)
 > 编写方:调度方(未参与实现)  日期 2026-09-30
 > 本文档所有数字、行号、代码片段均来自实测读取,**不含推测**。推测处明确标注"待验证"。
+>
+> ---
+>
+> ## v1.1 修订摘要(2026-09-30 22:50)
+>
+> 第一轮 10 条线全部交付后,实测推翻了 v1.0 的若干处断言。本版逐条改写。
+>
+> | # | v1.0 的问题 | 处置 |
+> |---|---|---|
+> | 1 | §4.2「指针高 16 位全零」 | **事实错误**,实测低 16 位 >99.9% 非 0。改为按对齐量出的 bit 余量论证 |
+> | 2 | §4.2「94 条 opcode 性能全部退化」 | **数字错**(实为 100 条)+ **表述错**(退化不均匀:主循环 +8%,调用帧 +35%) |
+> | 3 | §5.2 `IGC` 缺「对象登记」方法 | **规格漏洞**。两条线独立撞上同一堵墙。已补 `registerObjectLocked` |
+> | 4 | §5.6 漏了 `drainMark` 与对齐两项判据 | 已补 |
+> | 5 | §5.6「native 逐例一致」被当成内存模型一致 | **结论强度被高估**。native 实为独立 `new`,布局不一致。已降级表述 |
+> | 6 | 附带发现:`BytecodeFile.hpp` 把 `int64` 常量截断成 u32,缓存默认开启 | **新 P0**,见 §4.2 末。降级 P1 但影响所有「测试通过」结论的强度 |
+>
+> **v1.0 的 §2(现状事实)、§4.1/§4.3、§5.1/§5.3/§5.4/§5.5、§6-§7、§10 未被推翻,继续有效。**
 
 ---
 
@@ -321,16 +338,56 @@ struct Value {
 ```
 
 **为什么用低位而不是加字段:**
-- 加字段会让 `sizeof(Value)` 从 16 涨到 24(对齐),**94 条 opcode 的性能全部退化**。
-- 低位标记是 HotSpot JVM 的做法,`Value` 已经带 `type` 标签,说明低端位有浪费
-  (64 位指针只用低 48 位,高 16 位全零)。
+- 加字段会让 `sizeof(Value)` 从 16 涨到 24(对齐,+50%)。
+- 低位标记是 HotSpot JVM 的做法。
 
-**必须验证的前提:** `alignof(Object) >= 8`。
-**这是硬约束,实施者必须先实测确认,不能假设。** 如果有 1 字节对齐的对象,方案作废。
+> ### ⚠ 4.2 勘误(v1.1,2026-09-30 22:50)
+>
+> **本节 v1.0 的论证有两处事实错误,已由 M0-B 实测推翻。**
+> 数据源:`doc/verify-value-markbit-preconditions.md`(28 KB,实测非推测)。
+> **v1.0 那两句话是错的,不要照抄:**
+>
+> | v1.0 原文 | 实测 | 性质 |
+> |---|---|---|
+> | 「64 位指针只用低 48 位,高 16 位全零」 | **不成立**。低 16 位在 >99.9% 样本里**非 0** | 事实错误 |
+> | 「94 条 opcode 的性能**全部**退化」 | opcode 实为 **100** 条;退化**不均匀**:主循环 +8%,调用帧路径 +35% | 数字错 + 表述错 |
+>
+> **方案本身仍然成立,但成立的理由完全不同 —— 见下面的「修正后的论证」。**
+
+**修正后的论证(基于实测,不是经验断言):**
+
+低位标记能不能用,只取决于一件事:**对齐能空出几个 bit。**
+标记方案需要 **2 bit**(bit0=marked,bit1=forwarded)。
+
+| 实测项 | 结果 | 出处 |
+|---|---|---|
+| `alignof` | `Value`/`Object` 及全部 8 个对象子类型**均为 8** | `probe_layout.cpp`,`static_assert` 通过 |
+| `alignof(ArenaAllocator)` 返回指针的 GCD | **0x10 = 4 bit 可用** | 需 2 bit,**余量 2 bit** |
+| 同上,修复前 | 0x08 = 只有 3 bit 可用 | `ArenaAllocator::dataOffset()` 与 `return blk->data` 自相矛盾,**已于 21:07:16 修复,复测 GCD=0x10** |
+
+**结论:需 2 bit,有 4 bit,方案可行。**
+**但前提从「≥8 对齐」收紧为「分配器必须保证 ≥16 字节对齐」。**
+`IAllocator` 必须把这个写进契约 —— 违反它的分配器会**静默**吃掉一个 bit,
+等到第三个 GC 实现真的用 forwarded 位时才炸。
+
+**硬约束(v1.1):**
+1. `IAllocator` 契约新增:**返回指针必须 16 字节对齐**。`alloc` 内加 `static_assert` 或运行期断言。
+2. 任何新分配器上线前,必须跑一遍 GCD 检查(M0-B 的 `probe` 可复用)。
+3. **不得**再出现「指针低几位恒为 0」这类经验断言。要多少 bit,量出来。
 
 **兼容层:** 提供 `Value::rawPtr()` / `Value::fromRawPtr()` 包装所有位运算。
-`GC.hpp` 里所有 `val.getObject()` / `val.as_object` 的用法改为包装后的访问器。
+所有 `val.getObject()` / `val.as_object` 的用法改为包装后的访问器。
 **这一层是全部兼容性的来源,不能省。**
+
+> ### 🚨 勘误附带发现的一个新 P0(不在原规格范围内)
+>
+> `BytecodeFile.hpp:162` 写 u32 / `:238` 读 u32,**把 `int64` 常量截断成 32 位**。
+> 后果:同一源文件**第 1 次与第 3 次运行结果不同** —— `5000000000` 变成 `705032704`。
+> **字节码缓存默认开启。**
+>
+> 这意味着:**在启用缓存的机器上,同一个 `.eko` 连跑两次可能给出不同答案,
+> 而 `run_all_expected.py` 只跑一次。** 本轮所有「74/74 通过」的结论都受此影响。
+> 已降级为 P1,**必须在下个里程碑修,且修之前不得把「测试通过」当作行为正确的证据。**
 
 ### 4.3 建立"行为不变"验证基线
 
@@ -383,6 +440,16 @@ public:
     virtual void addRootRange(Value* base, size_t count) = 0;
     virtual void removeRootRange(Value* base) = 0;
     virtual void setRootTracer(std::function<void(IGC&)> tracer) = 0;
+
+    // 对象登记 —— v1.0 漏了这一条,M1-C 与 M1-D 各自独立撞上同一个洞
+    //
+    // v1.0 的接口只有「根注册」,没有「对象登记」。后果是
+    // ObjectFactory.hpp 需要把刚构造好的对象挂进存活链表,却无方法可调,
+    // 而 IGC 的 10 个调用点全在 VM 侧根遍历里,谁都没触发这条路径。
+    // **两条线各自发现了同一个缺口** —— 这是规格漏洞,不是实现失误。
+    //
+    // 已由 M1-C 补入(名字保留 registerObjectLocked,待 M1-A 复核):
+    virtual void registerObjectLocked(void* obj) = 0;
 
     // 标记(供 root tracer 回调使用)
     virtual void markValue(Value& val) = 0;
@@ -448,17 +515,39 @@ public:
   - `expandMarked` 只标记 `ARRAY` / `MAP` / `CLOSURE` 三类,`default: break`
 - **不要顺手优化。** 这轮只改分配器出口,不改算法。
 
-### 5.6 M1 完成判据(全部可自动验证)
+### 5.6 M1 完成判据 —— v1.1 修订
+
+**当前实测状态(`be191d0`,2026-09-30 22:47):**
 
 ```
-[ ] grep -c "registerObject" VMOptimized.hpp        == 0
-[ ] grep -c "GarbageCollector" Object.hpp           == 0
-[ ] --gc=mark-sweep  (默认) 输出与 M0 基线逐字节相同
-[ ] --gc=none         跑通全部用例,退出时无泄漏(需 valgrind 或等价手段)
-[ ] 73 passed / 0 failed
+[✅] grep -c "GarbageCollector" Object.hpp           == 0
+[✅] grep -c "GarbageCollector" ObjectFactory.hpp   == 0
+[✅] grep -c "new char\["   HeapGC.hpp               == 0
+[✅] grep -c "delete\[\]"   HeapGC.hpp               == 0
+[✅] alignof 全部 8 类型 == 8(实测,非断言)
+[✅] 74 passed / 0 failed
+[❌] grep -c "registerObject" VMOptimized.hpp       == 4 实调用点(目标 0)
+        L575 / L591 / L2532 / L2542 —— 需等 GC 成员改成 IGC* 才能收敛
+[❌] --gc=none  可用                                        ← 当前唯一瓶颈
+        VMOptimized.hpp:98 与 VM.hpp 的 GC 成员仍按值声明为 GarbageCollector
 [ ] diff_backends.py: VM vs native 逐例一致
 [ ] check-encoding.ps1 exit 0
-[ ] alignof(Object) 实测 >= 8 的证据(§4.2 前提)
+```
+
+**v1.1 补两条硬指标(v1.0 漏了):**
+
+```
+[ ] HeapGC.hpp 里 markValue() 不含 drainMark()  ← 与 IGC.hpp 契约对齐(当前是 B,契约写 A)
+[ ] 所有 IAllocator 实现返回指针 GCD == 0x10    ← §4.2 新契约,≥16 字节对齐
+```
+
+> **`diff_backends.py` 那一项现在必须重新审视。**
+> `doc/native-memory-model-audit.md` 实测结论:native 走**独立 `new`**,零 GC、零根注册,
+> 两侧对象布局**不一致**(`Value` 与 `EkoValue` 字段顺序相反,枚举第 3/4 项语义错位,
+> native 连 `marked` 字段都没有)。`sizeof` 都是 16 字节 —— **这恰恰是最容易得出
+> 「一致」错误结论的一项。**
+> 所以那项判据的准确表述是:**「stdout 逐例一致」,不是「内存模型一致」。**
+> **native 侧的 GC 库化是独立工程,不在本规格范围。**
 ```
 
 ---
@@ -651,11 +740,66 @@ M0 (BOM + Value标记位 + 基线)     ← 单线,必须最先,其它全部等�
 | §5 | 全部为设计方案,标注"新文件"的部分**尚不存在** |
 | §8 | `docs/语言技术文档.md` §1.2.1、`NativeBackend.hpp` 120764 B |
 
-**尚未验证、必须在实施中确认的假设:**
+**假设台账(v1.1 已全部结清):**
 
-| 编号 | 假设 | 影响 |
+| 编号 | v1.0 假设 | 实测结论 | 状态 |
+|---|---|---|---|
+| A1 | `alignof(Object) >= 8` | 10 个类型全部 == 8,`static_assert` 通过 | ✅ **成立** |
+| A2 | native 走 VM 的 GC 还是独立 `new` | **独立 `new`**,零 GC、零根注册、`eko_runtime.h` 不 include 任何 VM 头 | ✅ **已结清(情况 B)** |
+| A3 | `64 位指针低 16 位恒为 0` | **不成立**(>99.9% 非 0)。方案需 2 bit,实测可用 4 bit | ⚠ **表述被推翻,方案存活** |
+| A4 | `--gc=none` 下 `gc_oom.eko` 会 OOM | **未验证** —— `--gc=none` 还接不上,见 §5.6 | ⏳ 挂起 |
+| A5 | `sizeof(Value)` 16→24 的影响 | 尺寸属实(+50%),但退化不均匀:主循环 +8%,调用帧 +35%;opcode 实为 100 条 | ✅ **已量化** |
+
+**新发现(不在 v1.0 假设表里):**
+
+| 编号 | 内容 | 严重度 |
 |---|---|---|
-| A1 | `alignof(Object) >= 8` | §4.2 低位标记方案的前提。不成立则方案作废 |
-| A2 | native 的 `eko_runtime.h` 走的是 VM 的 GC 还是独立 `new` | §8,决定 M1 是否需同步改 native |
-| A3 | `64 位指针低 16 位恒为 0` | §4.2。x86-64 Windows/Linux 成立,其它平台待确认 |
-| A4 | `--gc=none` 下 `gc_oom.eko`(10 万层嵌套)会 OOM | §6.2,预期行为但需实测确认 |
+| B1 | `BytecodeFile.hpp:162/:238` 把 `int64` 常量截断成 u32,**缓存默认开启** → 同一 `.eko` 连跑两次结果不同 | **P1**(见 §4.2 末) |
+| B2 | `ArenaAllocator` 曾违反 16 字节对齐(返回指针 ≡8 mod 16) | **已修**,复测 GCD=0x10 |
+
+---
+
+## 12. 第二轮:唯一的瓶颈是接线
+
+第一轮 10 条线全部交付,`74/74 passed`,但 **M2 的核心目标没达成**:
+`--gc=none` 参数被识别却无法启用。
+
+**原因不是缺代码,是缺一根线:**
+
+```
+VMOptimized.hpp:98   GarbageCollector gc;        ← 按值的具体类型
+VMOptimized.hpp:2858 GarbageCollector& getGC()    ← 返回具体类型的引用
+VM.hpp             (同构,11 处 gc.* 调用)
+        ↓
+ArenaAllocator + NoneGC 已经写好并通过 130 项自测
+        ↓
+        ↑ 断在这里:没有任何代码把它们接到 VM
+```
+
+**M1-E(单线,下一轮的唯一任务):**
+
+| 步骤 | 内容 |
+|---|---|
+| 1 | 两个 VM 头文件里 GC 成员改成 `IGC*`,适配 13 + 8 处 `gc.*` 调用 |
+| 2 | `Interpreter.hpp` 的 `initVM()` 读 `core/GcOptions.hpp` 的 `gcOptions()` 选实现 |
+| 3 | 收敛 `VMOptimized.hpp` 的 4 个 `registerObject` 调用点(目标 == 0) |
+| 4 | 删掉 `HeapGC.hpp:324` `markValue()` 里的 `drainMark()`,与 IGC 契约对齐 |
+
+**为什么必须单线:** 步骤 1 和 3 都在 `VMOptimized.hpp` + `VM.hpp`,
+技术债 #2 已经说明这两个文件行为不一致,拆两个人改就是再制造一次分叉。
+**步骤 2 和 3 会互相影响**(改成员类型 vs 收敛调用点),也不能拆。
+
+**完成判据:**
+
+```
+[ ] ekoc --gc=none test_xxx.eko  真正跑起来(不是拒绝执行)
+[ ] --gc=mark-sweep 与 be191d0 基线逐字节相同
+[ ] 74 passed / 0 failed(两个策略各一次)
+[ ] grep -c "registerObject" VMOptimized.hpp == 0
+[ ] grep -c "GarbageCollector" VMOptimized.hpp VM.hpp == 0
+[ ] --gc=bogus 仍给清晰错误(不许因为接线了就放松校验)
+[ ] A4 顺便结清:--gc=none 下 gc_oom.eko 到底 OOM 不 OOM,给实测数据
+```
+
+> **这一步做完,规格书 §3.1 决策一(选 B 方案,布局可换)才算真正落地。**
+> 在此之前,GC 只能换"接口",换不了"实现"—— 那不是库化,是包装。

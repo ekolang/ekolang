@@ -27,6 +27,22 @@
 // VERSION 4：OP_DEFER_PUSH / OP_CLOSURE 的操作数不兼容（详见 VERSION 常量处）。
 // 这一条尤其重要：改的是**操作数**而不是指令编码，改编译器时最容易忘记升版本，
 // 而旧缓存被误读的表现是随机崩在堆上，不指向任何具体改动。
+//
+// VERSION 5：常量池与函数表的若干字段位宽不足，缓存往返会**静默改变程序语义**。
+// 本条不是「改了语义」，是「之前的写法根本没存下完整的信息」，实测证据：
+//
+//   INT 常量      原来 writeU32 / readU32 —— int64 被截成 32 位。
+//                 同一个 .eko 第一次运行得 5000000000，命中缓存后得 705032704
+//                 （= 5000000000 mod 2^32）。缓存默认开启，所以任何跑第二遍
+//                 的用例都可能悄悄变错。
+//   字符串常量     原来长度字段是 uint8_t —— 长度 283 的字面量读回来变 27，
+//                 320 变 64，实测恰好是 mod 256；下标越界后甚至取到 nil。
+//   三个计数       functions.size() / constants.size() / name.size() 原来都
+//                 写成 uint8_t。实测 260 个函数的程序，文件里 FUNCS 写成 26，
+//                 独立解析器读出 consumed=1127 / filesize=9977 —— 文件自相矛盾。
+//
+// 为什么必须升版本而不是就地兼容：旧缓存里那些常量**已经是被截断的值**，
+// 位宽补不回来。读到旧文件只能得到错的值，所以整批作废。
 class BytecodeFile {
 public:
     struct FunctionInfo {
@@ -52,7 +68,16 @@ private:
     // 才炸，且只在用到嵌套闭包的程序上出现，非常难归因。
     //
     // 旧缓存的源码哈希不会变（源码没改，编译器改了），所以只能靠版本号作废。
-    static const uint8_t VERSION = 4;
+    //
+    // VERSION 5：字段位宽修正。详见文件头 VERSION 5 段落——这一条必须作废旧缓存，
+    // 因为旧缓存里的 int64 常量**存的时候就只剩低 32 位**，位宽补不回来。
+    static const uint8_t VERSION = 5;
+
+    // VERSION 5：字符串常量长度的合理上限（字节）。
+    // 只用于**读**侧挡掉损坏/截断的文件，不限制真实程序 —— 64MB 的字面量
+    // 在这个语言里没有任何实际用途，但足以让「长度字段被垃圾数据填满」
+    // 的情况立刻判失败，而不是先分配 4GB 再 OOM。
+    static const uint32_t MAX_STRING_LEN = 64u * 1024u * 1024u;
 
     // 简单的 FNV-1a 哈希，用于源码失效校验（5.5）
     static std::string hashSource(const std::string& src) {
@@ -87,6 +112,23 @@ private:
     static uint32_t readU32(std::istream& is) {
         uint32_t v = 0;
         for (int i = 0; i < 4; ++i) {
+            v = (v << 8) | static_cast<uint8_t>(is.get());
+        }
+        return v;
+    }
+
+    // VERSION 5 新增：int64 常量必须按 64 位存。
+    // 原来用 writeU32 存 int64，等于**写的时候就把高 32 位丢了**，
+    // 读侧无论怎么改都补不回来 —— 所以只能升版本作废旧缓存。
+    static void writeU64(std::ostream& os, uint64_t v) {
+        for (int i = 7; i >= 0; --i) {
+            os.put(static_cast<uint8_t>((v >> (i * 8)) & 0xFF));
+        }
+    }
+
+    static uint64_t readU64(std::istream& is) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; ++i) {
             v = (v << 8) | static_cast<uint8_t>(is.get());
         }
         return v;
@@ -140,16 +182,16 @@ public:
         writeU16(ofs, static_cast<uint16_t>(hash.size()));
         ofs.write(hash.data(), hash.size());
 
-        ofs.put(static_cast<uint8_t>(functions.size()));
+        writeU32(ofs, static_cast<uint32_t>(functions.size()));   // VERSION 5: 原为 1 字节
         for (const auto& f : functions) {
             writeU16(ofs, f.entry);          // VERSION 2: 2 字节
             ofs.put(f.arity);
             ofs.put(f.nlocals);
-            ofs.put(static_cast<uint8_t>(f.name.size()));
+            writeU32(ofs, static_cast<uint32_t>(f.name.size()));   // VERSION 5: 原为 1 字节
             ofs.write(f.name.data(), f.name.size());
         }
 
-        ofs.put(static_cast<uint8_t>(constants.size()));
+        writeU32(ofs, static_cast<uint32_t>(constants.size()));   // VERSION 5: 原为 1 字节
         for (const auto& c : constants) {
             ofs.put(static_cast<uint8_t>(c.type));
             switch (c.type) {
@@ -159,7 +201,9 @@ public:
                     ofs.put(c.as_bool ? 1 : 0);
                     break;
                 case ValueType::INT:
-                    writeU32(ofs, static_cast<uint32_t>(c.getInt()));
+                    // VERSION 5: 原为 writeU32(static_cast<uint32_t>(...))，
+                    // int64 被截成低 32 位（5000000000 -> 705032704）。
+                    writeU64(ofs, static_cast<uint64_t>(c.getInt()));
                     break;
                 case ValueType::FLOAT: {
                     uint64_t bits;
@@ -170,9 +214,12 @@ public:
                 }
                 case ValueType::OBJECT: {
                     auto* so = static_cast<StringObject*>(c.as_object);
-                    uint8_t len = static_cast<uint8_t>(so ? so->length : 0);
-                    ofs.put(len);
-                    if (so) ofs.write(so->c_str(), len);
+                    // VERSION 5: 原为 uint8_t 长度 —— StringObject::length 是
+                    // uint32_t，长度 283 的字面量读回来只剩 27（= 283 mod 256）。
+                    // 字符串被从中间切断，多字节 UTF-8 还会被劈在字符边界上。
+                    uint32_t len = static_cast<uint32_t>(so ? so->length : 0);
+                    writeU32(ofs, len);
+                    if (so && len) ofs.write(so->c_str(), len);
                     break;
                 }
                 default:
@@ -209,22 +256,22 @@ private:
         ifs.read(&source_hash[0], hashLen);
         if (ifs.gcount() != hashLen) return false;
 
-        uint8_t fnCount = static_cast<uint8_t>(ifs.get());
+        uint32_t fnCount = readU32(ifs);          // VERSION 5: 原为 uint8_t
         functions.clear();
-        for (uint8_t i = 0; i < fnCount; ++i) {
+        for (uint32_t i = 0; i < fnCount; ++i) {
             FunctionInfo f;
             f.entry = readU16(ifs);          // VERSION 2: 2 字节
             f.arity = static_cast<uint8_t>(ifs.get());
             f.nlocals = static_cast<uint8_t>(ifs.get());
-            uint8_t nameLen = static_cast<uint8_t>(ifs.get());
+            uint32_t nameLen = readU32(ifs); // VERSION 5: 原为 uint8_t
             f.name.resize(nameLen);
             if (nameLen) ifs.read(&f.name[0], nameLen);
             functions.push_back(f);
         }
 
-        uint8_t constCount = static_cast<uint8_t>(ifs.get());
+        uint32_t constCount = readU32(ifs);       // VERSION 5: 原为 uint8_t
         constants.clear();
-        for (uint8_t i = 0; i < constCount; ++i) {
+        for (uint32_t i = 0; i < constCount; ++i) {
             uint8_t t = static_cast<uint8_t>(ifs.get());
             Value v;
             switch (static_cast<ValueType>(t)) {
@@ -235,7 +282,8 @@ private:
                     v = Value::fromBool(ifs.get() != 0);
                     break;
                 case ValueType::INT:
-                    v = Value::fromInt(static_cast<int64_t>(readU32(ifs)));
+                    // VERSION 5: 原为 readU32 后 zero-extend，负数与 >2^32 全丢。
+                    v = Value::fromInt(static_cast<int64_t>(readU64(ifs)));
                     break;
                 case ValueType::FLOAT: {
                     uint64_t bits = (static_cast<uint64_t>(readU32(ifs)) << 32) |
@@ -246,9 +294,15 @@ private:
                     break;
                 }
                 case ValueType::OBJECT: {
-                    uint8_t len = static_cast<uint8_t>(ifs.get());
+                    uint32_t len = readU32(ifs);       // VERSION 5: 原为 uint8_t
+                    // 位宽从 1 字节放宽到 4 字节，就必须自己兜住「文件被截断 /
+                    // 被损坏」这一侧：以前 len 最大 255，std::string s(len,'\0')
+                    // 最多分配 255 字节；现在 len 可达 4G，不设闸会直接
+                    // bad_alloc 把进程带走。这里对明显不合理的值直接判失败。
+                    if (len > MAX_STRING_LEN) return false;
                     std::string s(len, '\0');
                     if (len) ifs.read(&s[0], len);
+                    if (ifs.gcount() != static_cast<std::streamsize>(len)) return false;
                     v.type = ValueType::OBJECT;
                     v.as_object = StringObject::create(s.c_str());
                     break;

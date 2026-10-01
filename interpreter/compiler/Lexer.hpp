@@ -936,8 +936,86 @@ public:
             case TokenKind::CLASS: return "class";
             case TokenKind::IMPORT: return "import";
             case TokenKind::EXPORT: return "export";
-            default: return "UNKNOWN";
+            // ↓ 下面这批此前**漏了**，全部落到 default，于是错误信息里
+            //   打出 "UNKNOWN" —— 用户看到的是词法器的内部枚举名，
+            //   而且完全无从判断自己写了什么。实测触发例：
+            //       if := 3   ->  错误 [2:8]: 期望表达式（遇到 'UNKNOWN'）
+            //   （`:=` 是 COLON_ASSIGN，未覆盖）
+            //   补全的标准：凡 nextToken() 会产出的 kind，这里都必须有 case。
+            //   新增 kind 时请一并补。
+            case TokenKind::STRUCT: return "struct";
+            case TokenKind::INTERFACE: return "interface";
+            case TokenKind::DEFER: return "defer";
+            case TokenKind::GO: return "go";
+            case TokenKind::CHAN: return "chan";
+            case TokenKind::SELECT: return "select";
+            case TokenKind::RANGE: return "range";
+            case TokenKind::TYPE: return "type";
+            case TokenKind::COLON_ASSIGN: return ":=";
+            case TokenKind::PLUS_PLUS: return "++";
+            case TokenKind::MINUS_MINUS: return "--";
+            case TokenKind::AMPERSAND: return "&";
+            case TokenKind::PIPE: return "|";
+            // STAR_REF / CARET / TILDE / LSHIFT / RSHIFT / AMP_CARET 在枚举里
+            // 声明了，但 nextToken() 从不产出（词法器只处理到 '?'），错误信息里
+            // 不可能出现它们，所以不在这里硬编造拼写。
+            //
+            // default **不能**再返回 "UNKNOWN"：那是个看起来像 token 的假名字，
+            // 用户会以为是自己写的东西。改成明说「未覆盖」并带上 kind 数值 ——
+            // 它一旦出现在输出里，就说明有人加了新 kind 却忘了补这里，
+            // 数值让那处缺口可以直接定位。
+            default:
+                return "<未覆盖的 token kind " + std::to_string((int)kind) + ">";
         }
+    }
+
+    // 把 ERROR token 翻译成一句人能看懂的诊断。
+    //
+    // 为什么放在这里、而不是各前端各写一份
+    // ------------------------------------
+    // 词法器有三处会产出 ERROR token，而它们的 text 含义**完全不同**：
+    //   1. 字符串扫到文件尾还没闭合（nextToken 的 State::STRING）
+    //      → text 是从引号到 EOF 的**全部内容**，可能横跨几十行。
+    //   2. 块注释 /* 扫到文件尾没闭合（State::COMMENT_BLOCK）
+    //      → text 被置成 "/*"。
+    //   3. 真正的单个非法字符（词法表里没有的符号）
+    //      → text 就是那一个字符。
+    //
+    // 早期各前端都写成 `reportError("Lexical error: 非法字符 '" + text + "'")`，
+    // 于是第 1 种情况下会把**整个文件剩余部分**当成非法字符打出来。实测
+    // `print("abc)` 会输出 3 行源码，用户完全看不出该补一个引号。
+    //
+    // 判据只用「text 里有没有换行」：能吞掉多行的只可能是前两种，
+    // 真正的单个字符不可能带换行。这是纯展示层判断，不改变词法器语义。
+    //
+    // 单一实现、多个调用点：全仓有 4 处会检查 ERROR token
+    //（Interpreter.hpp 的模块加载 / 主源码 / dumpAST，NativeBackend.hpp 的
+    // 模块加载），外加 1 处**曾经完全没检查**（NativeBackend::generate 的主
+    // 源码入口，见该处注释）。它们必须给出同一句话，否则两个后端对同一段
+    // 源码会各说各话 —— 那比文案难看严重得多。
+    static std::string describeErrorToken(const Token& t) {
+        const std::string& s = t.text;
+        if (s.size() >= 2 && s[0] == '/' && s[1] == '*') {
+            return "块注释没有闭合：从 /* 到文件末尾都没遇到配对的 */。"
+                   "请补上 */";
+        }
+        bool multiline = s.find('\n') != std::string::npos ||
+                         s.find('\r') != std::string::npos;
+        if (multiline) {
+            int lines = 1;
+            for (char c : s) if (c == '\n') ++lines;
+            // 只回显开头一小段。整段灌进来只会淹没真正的出错行。
+            std::string head = s.substr(0, 40);
+            for (char& c : head)
+                if (c == '\n' || c == '\r' || c == '\t') c = ' ';
+            return "字符串没有闭合：引号之后一直到文件末尾都没找到配对的引号，"
+                   "词法器把后面 " + std::to_string(lines) +
+                   " 行都当成了字符串内容。请给这个字符串补上收尾的引号"
+                   "（开头内容：\"" + head + "...\"）";
+        }
+        return "无法识别的字符 '" + s +
+               "'。检查是否误用了全角标点（例如 ，；）、中文引号，"
+               "或拷贝代码时混进了不可见字符";
     }
 };
 

@@ -3,8 +3,13 @@
 
 #include "Lexer.hpp"
 #include "../core/Builtins.hpp"
+// B0.3：只为拿到内置包名常量 GC_BUILTIN_MODULE（单一来源，见该文件末尾）。
+// GcOptions.hpp 零项目依赖，include 它不会把 GC 实现拖进来。
+#include "../core/GcOptions.hpp"
 #include <vector>
 #include <unordered_map>
+// B0.3：checkNoGcLifetime 用它收集「被 return 出去的名字」。
+#include <unordered_set>
 #include <string>
 #include <memory>
 #include <functional>
@@ -583,7 +588,166 @@ public:
         // 这一遍负责「类型对不对」，后者依赖前者不报错才有意义。
         runTypeCheck(tokens);
 
+        // B0.3 编译期检查（§3.3 四项里的第 1 项）。放在语句分析之后，
+        // 因为它要看「这个函数里有哪些局部对象、哪个 map 被 return 出去」，
+        // 这些信息只有走完整遍函数体才有。
+        checkNoGcLifetime(tokens);
+
         return errors.empty();
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // B0.3 编译期检查 1/4：局部对象被存进「要返回的 map」
+    // ════════════════════════════════════════════════════════════════════
+    //
+    // ## 为什么必须编译期拦
+    //
+    // 无 GC 模式下局部对象活不过它的作用域（B1 的逃逸分析判定「不逃逸」→
+    // 栈分配，作用域退出即释放）。把一个局部数组/对象塞进一个会被 return
+    // 出去的 map，等于让那个 map 持有一个**已释放的指针**。
+    // 这类错误不会抛异常、不会崩 —— 它静默读到野数据（更改文档 §5
+    // 「静默数据损坏」那一类，最难查的一类）。
+    //
+    // ## 门控：只在程序**真的要跑无 GC 模式**时检查
+    //
+    //     if (gcOptions().strategy == GcStrategy::MarkSweep) return;   // 有 GC，不拦
+    //
+    // 有 GC 时这段代码完全正确，拦住它是误报 —— 误报会把好程序判死，
+    // 比漏报严重得多（任务书原话：宁可少拦也不要误报）。
+    // `import "gc"` 会把 strategy 改回 MarkSweep（GcOptions.hpp 的
+    // applyGcImportToOptions），所以这一个条件就同时表达了
+    // 「无 import 且未开 GC」这一种情形。
+    //
+    // ## 刻意保守：只报最窄的那一种写法
+    //
+    //     m := {}                 // m 在本函数内声明为 map
+    //     x := [1, 2, 3]          // x 是本函数内的局部「对象」
+    //     m["k"] = x              // 右边**就是一个裸的局部标识符**
+    //     return m                // m 被 return 出去
+    //
+    // 以下情形**一律不报**（留给 B1 的逃逸分析，本轮不猜）：
+    //   · m["k"] = f(x) / m["k"] = x[0] / m["k"].sub = x / m[k] = y.z
+    //   · return 的是参数、返回值或全局 map
+    //   · 存进去的是全局变量（全局活到程序结束，本来就安全）
+    //   · 局部是用 new(T) 造的（同样是对象，但本轮不覆盖，见下）
+    //
+    // ## 与除零错误同族
+    //
+    // 走 addError(msg, line, column)，报在**出问题那个标识符**上
+    // （与「除零报在除数的位置而不是运算符上」同一条规矩），
+    // 消息里说明「为什么错」而不只是「错了」。渲染成
+    //     错误 [行:列]: …
+    struct NoGcLifetimeHit {
+        std::string localName;
+        std::string mapName;
+        int line;
+        int column;
+    };
+
+    void checkNoGcLifetime(const std::vector<Token>& tokens) {
+        // 门控：GC 已开 → 本检查不适用
+        if (gcOptions().strategy == GcStrategy::MarkSweep) return;
+        if (tokens.empty()) return;
+
+        // 从 tokens[i]（指向 '{'）跳到配对的 '}'，返回其下标；找不到返回 n。
+        auto matchBrace = [&](size_t i) -> size_t {
+            int depth = 0;
+            for (; i < tokens.size(); ++i) {
+                if (tokens[i].kind == TokenKind::LBRACE) depth++;
+                else if (tokens[i].kind == TokenKind::RBRACE) {
+                    if (--depth == 0) return i;
+                }
+            }
+            return tokens.size();
+        };
+
+        for (size_t f = 0; f < tokens.size(); ++f) {
+            if (tokens[f].kind != TokenKind::FUNC) continue;
+
+            // 函数体：从 FUNC 之后第一个 '{' 到它配对的 '}'
+            size_t open = f + 1;
+            while (open < tokens.size() && tokens[open].kind != TokenKind::LBRACE &&
+                   tokens[open].kind != TokenKind::SEMICOLON) {
+                ++open;
+            }
+            if (open >= tokens.size() || tokens[open].kind != TokenKind::LBRACE) continue;
+            const size_t close = matchBrace(open);
+            if (close >= tokens.size()) continue;   // 括号不配对，交给别的检查报
+
+            // ── 遍 1：收集本函数内的局部 map / 局部对象 / 被 return 的名字 ──
+            std::unordered_map<std::string, size_t> localMaps;    // 名 → 声明处下标
+            std::unordered_map<std::string, size_t> localObjects; // 名 → 声明处下标
+            std::unordered_set<std::string> returnedNames;
+
+            for (size_t i = open + 1; i < close; ++i) {
+                const TokenKind k = tokens[i].kind;
+
+                // return <名字>;
+                if (k == TokenKind::RETURN && i + 1 < close &&
+                    tokens[i + 1].kind == TokenKind::IDENTIFIER) {
+                    returnedNames.insert(tokens[i + 1].text);
+                    continue;
+                }
+
+                // 声明：`名字 := <字面量>` 或 `var 名字 = <字面量>`
+                size_t nameAt = std::string::npos;
+                if (k == TokenKind::COLON_ASSIGN && i > 0 &&
+                    tokens[i - 1].kind == TokenKind::IDENTIFIER) {
+                    nameAt = i - 1;
+                } else if (k == TokenKind::VAR && i + 1 < close &&
+                           tokens[i + 1].kind == TokenKind::IDENTIFIER &&
+                           i + 2 < close &&
+                           (tokens[i + 2].kind == TokenKind::ASSIGN ||
+                            tokens[i + 2].kind == TokenKind::COLON_ASSIGN)) {
+                    nameAt = i + 1;
+                }
+                if (nameAt == std::string::npos) continue;
+
+                const size_t valAt = (k == TokenKind::VAR) ? i + 3 : i + 1;
+                if (valAt >= close) continue;
+                if (tokens[valAt].kind == TokenKind::LBRACE) {
+                    localMaps[tokens[nameAt].text] = nameAt;      // 局部 map
+                } else if (tokens[valAt].kind == TokenKind::LBRACKET) {
+                    localObjects[tokens[nameAt].text] = nameAt;   // 局部数组（对象）
+                }
+            }
+
+            if (localMaps.empty() || localObjects.empty() || returnedNames.empty()) continue;
+
+            // ── 遍 2：找 `<被return的局部map>[...] = <局部对象>` ──
+            for (size_t i = open + 1; i + 3 < close; ++i) {
+                if (tokens[i].kind != TokenKind::IDENTIFIER) continue;
+                const std::string& mapName = tokens[i].text;
+                if (!localMaps.count(mapName)) continue;      // 必须是本函数的局部 map
+                if (!returnedNames.count(mapName)) continue;  // 且它被 return 出去
+                if (tokens[i + 1].kind != TokenKind::LBRACKET) continue;
+
+                // 找到配对的 ']'
+                size_t rb = i + 1;
+                int depth = 0;
+                for (; rb < close; ++rb) {
+                    if (tokens[rb].kind == TokenKind::LBRACKET) depth++;
+                    else if (tokens[rb].kind == TokenKind::RBRACKET && --depth == 0) break;
+                }
+                if (rb >= close) continue;
+                if (rb + 1 >= close || tokens[rb + 1].kind != TokenKind::ASSIGN) continue;
+                if (tokens[rb + 2].kind != TokenKind::IDENTIFIER) continue;
+
+                const std::string& localName = tokens[rb + 2].text;
+                if (!localObjects.count(localName)) continue;  // 必须是本函数的局部对象
+                if (localName == mapName) continue;
+
+                // 报在**被存进去的那个局部标识符**上：用户要改的是它。
+                addError("不能把局部对象 \"" + localName + "\"（数组）存进要返回的 map \"" +
+                         mapName + "\"" + "：当前程序没有 import \"gc\"，局部对象活不过它的"
+                         "作用域，函数返回后 \"" + mapName + "\"[\"...\"] 里是一个已释放的"
+                         "指针，读取它不会报错而是静默返回错数据。\n"
+                         "    两种改法：(1) 顶部加 import \"gc\" 切回 GC；\n"
+                         "              (2) 不把局部对象存进返回的 map（例如在外层构造、"
+                         "或只存标量）。",
+                         tokens[rb + 2].line, tokens[rb + 2].column);
+            }
+        }
     }
 
     size_t analyzeStatement(const std::vector<Token>& tokens, size_t pos) {
@@ -623,18 +787,41 @@ public:
 
             case TokenKind::IMPORT: {
                 // import "moduleName"; — 在语义分析阶段将模块名注册为全局变量
+                //
+                // B0.3：形状必须严格（import "名字" ;）。Compiler 与
+                // Interpreter::preprocessImports 也会各查一遍，但这里报的是
+                // 「这个变量从哪来」这一层的问题，位置最贴近用户的源码。
                 size_t p = pos + 1;
-                while (p < tokens.size() && tokens[p].kind != TokenKind::SEMICOLON) {
-                    if (tokens[p].kind == TokenKind::STRING) {
-                        Symbol sym;
-                        sym.name = tokens[p].text;
-                        sym.kind = SymbolKind::VARIABLE;
-                        sym.type = TypeKind::MAP;
-                        sym.scope_level = current_scope->level;
-                        current_scope->declare(sym);
-                    }
-                    p++;
+                if (p >= tokens.size() || tokens[p].kind != TokenKind::STRING) {
+                    addError("import 后面必须是带引号的模块名（语义分析）。写法：import \"gc\";",
+                             tokens[pos].line, tokens[pos].column);
+                    return p;
                 }
+                const std::string moduleName = tokens[p].text;
+                ++p;
+                if (p < tokens.size() && tokens[p].kind != TokenKind::SEMICOLON) {
+                    addError("import \"" + moduleName + "\" 后面缺少分号 ';'",
+                             tokens[pos].line, tokens[pos].column);
+                }
+
+                // B0.3：`import "gc"` **不**注册成变量。
+                //
+                // 它是运行期策略声明，不提供任何值。若照样注册一个名叫 gc 的
+                // MAP 全局，会同时造成两件坏事：
+                //   · 遮蔽用户自己叫 gc 的变量/函数；
+                //   · `gc.foo` 变成对 nil map 取键，得到 nil 而不是
+                //     「gc 未声明」这个真实原因。
+                // 不注册的话，`gc.foo` 报 "Variable 'gc' not declared" —— 诚实。
+                if (!isGcBuiltinModule(moduleName)) {
+                    Symbol sym;
+                    sym.name = moduleName;
+                    sym.kind = SymbolKind::VARIABLE;
+                    sym.type = TypeKind::MAP;
+                    sym.scope_level = current_scope->level;
+                    current_scope->declare(sym);
+                }
+
+                while (p < tokens.size() && tokens[p].kind != TokenKind::SEMICOLON) p++;
                 if (p < tokens.size()) p++;
                 return p;
             }
@@ -701,7 +888,7 @@ public:
                     // 不能因为改成表达式分析就放过去。
                     if (!ekoIsBuiltin(tok.text) && !ekoIsTypeName(tok.text) &&
                         !current_scope->find(tok.text)) {
-                        addError("Variable '" + tok.text + "' not declared",
+                        addError("变量 '" + tok.text + "' 未声明",
                                  tok.line, tok.column);
                     }
                     return analyzeBuiltinCallStatement(tokens, pos);
@@ -823,7 +1010,9 @@ public:
         pos++;
 
         if (pos >= tokens.size() || tokens[pos].kind != TokenKind::IDENTIFIER) {
-            addError("Expected identifier after var/const", tokens[pos].line, tokens[pos].column);
+            addError("'var' / 'const' 后面必须是变量名，这里不是。"
+                 "写法：var x = 1  或  const x = 1",
+                 tokens[pos].line, tokens[pos].column);
             return pos;
         }
 
@@ -857,8 +1046,9 @@ public:
 
         if (!current_scope->declare(sym)) {
             Symbol* existing = current_scope->findLocal(sym.name);
-            addError("Variable '" + sym.name + "' already declared at line " +
-                     std::to_string(existing->line), sym.line, sym.column);
+            addError("变量 '" + sym.name + "' 已经在第 " +
+                     std::to_string(existing->line) + " 行声明过了，不能重复声明",
+                     sym.line, sym.column);
         }
 
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
@@ -874,7 +1064,9 @@ public:
         pos++; // 消费变量名
 
         if (pos >= tokens.size() || tokens[pos].kind != TokenKind::COLON_ASSIGN) {
-            addError("Expected ':='", tokens[pos].line, tokens[pos].column);
+            addError("这里期望 ':='（声明并赋值），实际不是。"
+                 "新变量用 x := 值；给已存在的变量赋值用 x = 值",
+                 tokens[pos].line, tokens[pos].column);
             return pos;
         }
         pos++; // 消费 :=
@@ -892,8 +1084,9 @@ public:
 
         if (!current_scope->declare(sym)) {
             Symbol* existing = current_scope->findLocal(sym.name);
-            addError("Variable '" + sym.name + "' already declared at line " +
-                     std::to_string(existing->line), sym.line, sym.column);
+            addError("变量 '" + sym.name + "' 已经在第 " +
+                     std::to_string(existing->line) + " 行声明过了，不能重复声明",
+                     sym.line, sym.column);
         }
 
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
@@ -907,7 +1100,10 @@ public:
         pos++;
 
         if (pos >= tokens.size() || tokens[pos].kind != TokenKind::IDENTIFIER) {
-            addError("Expected function name", tokens[pos].line, tokens[pos].column);
+            addError("'func' 后面必须是函数名，这里不是。"
+                 "写法：func myFunc() { ... }。"
+                 "注意 'func' 是关键字，不能当变量名用",
+                 tokens[pos].line, tokens[pos].column);
             return pos;
         }
 
@@ -923,7 +1119,8 @@ public:
         funcSym.column = nameTok.column;
 
         if (!current_scope->declare(funcSym)) {
-            addError("Function '" + funcSym.name + "' already declared", funcSym.line, funcSym.column);
+            addError("函数 '" + funcSym.name + "' 已经声明过了，不能重复声明",
+                     funcSym.line, funcSym.column);
         }
 
         pushScope();
@@ -972,7 +1169,9 @@ public:
         pos++; // 消费 class
 
         if (pos >= tokens.size() || tokens[pos].kind != TokenKind::IDENTIFIER) {
-            addError("Expected class name", tokens[pos].line, tokens[pos].column);
+            addError("'class' 后面必须是类名，这里不是。"
+                 "写法：class MyClass { ... }",
+                 tokens[pos].line, tokens[pos].column);
             return pos;
         }
 
@@ -988,7 +1187,8 @@ public:
         classSym.column = nameTok.column;
 
         if (!current_scope->declare(classSym)) {
-            addError("Class '" + classSym.name + "' already declared", classSym.line, classSym.column);
+            addError("类 '" + classSym.name + "' 已经声明过了，不能重复声明",
+                     classSym.line, classSym.column);
         }
 
         if (pos < tokens.size() && tokens[pos].kind != TokenKind::LBRACE) {
@@ -1219,7 +1419,8 @@ public:
 
     size_t analyzeBreakContinue(const std::vector<Token>& tokens, size_t pos) {
         if (loop_depth == 0) {
-            addError("break/continue outside loop", tokens[pos].line, tokens[pos].column);
+            addError("'break' / 'continue' 只能出现在循环里",
+                     tokens[pos].line, tokens[pos].column);
         }
         pos++;
 
@@ -1259,7 +1460,7 @@ public:
         // 仅对最左基础名做声明检查；成员名不查、下标表达式需分析
         Symbol* sym = current_scope->find(nameTok.text);
         if (!sym) {
-            addError("Variable '" + nameTok.text + "' not declared",
+            addError("变量 '" + nameTok.text + "' 未声明",
                      nameTok.line, nameTok.column);
         }
 
@@ -1337,7 +1538,7 @@ public:
             if (!sym) {
                 // 已在上面报过 "not declared"
             } else if (sym->kind == SymbolKind::CONSTANT) {
-                addError("Cannot assign to constant '" + nameTok.text + "'",
+                addError("常量 '" + nameTok.text + "' 不能赋值",
                          nameTok.line, nameTok.column);
             }
             pos++;
@@ -1353,7 +1554,7 @@ public:
             if (!sym) {
                 // 已在上面报错
             } else if (sym->kind == SymbolKind::CONSTANT) {
-                addError("Cannot assign to constant '" + nameTok.text + "'",
+                addError("常量 '" + nameTok.text + "' 不能赋值",
                          nameTok.line, nameTok.column);
             }
             pos++;
@@ -1663,7 +1864,7 @@ public:
                 if (!ekoIsBuiltin(tok.text) && !ekoIsTypeName(tok.text)) {
                     Symbol* sym = current_scope->find(tok.text);
                     if (!sym) {
-                        addError("Variable '" + tok.text + "' not declared", tok.line, tok.column);
+                        addError("变量 '" + tok.text + "' 未声明", tok.line, tok.column);
                     } else {
                         type = sym->type;
                     }

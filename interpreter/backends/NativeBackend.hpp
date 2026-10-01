@@ -43,6 +43,22 @@ public:
         try {
             Lexer lex;
             auto toks = lex.tokenize(src);
+            // 词法错误必须在进 parser **之前**拦下。
+            //
+            // 这里曾经完全没有这一步，ERROR token 被直接喂给
+            // parser::Parser::parse，后果实测有两个，都很难看：
+            //   1. 报错把「非法字符」的内容显示成从出错点到文件末尾的**全部
+            //      源码**（因为未闭合字符串的 ERROR token 文本就是那一整段）。
+            //   2. 更糟：parser 的错误恢复会**越界读**，ekoc 直接段错误退出。
+            //      实测 `x := "no end` 在 native 后端 rc=3221225477
+            //      （0xC0000005 访问违例），且错误信息里的行列号是
+            //      `[1869438176:505]` 这种读越界得到的垃圾值。
+            // 两端的词法错误现在由同一个 Lexer::describeErrorToken 描述，
+            // 所以对同一段源码，VM 与 native 会给出同一句话。
+            if (!toks.empty() && toks.back().kind == TokenKind::ERROR) {
+                err = "词法错误: " + Lexer::describeErrorToken(toks.back());
+                return false;
+            }
             bool hasErr = false;
             auto prog = parser::Parser::parse(toks, hasErr);
             if (hasErr) { err = "语法错误（parser 报 hadError）"; return false; }
@@ -487,7 +503,8 @@ private:
             Lexer mlex;
             auto mtoks = mlex.tokenize(msrc);
             if (!mtoks.empty() && mtoks.back().kind == TokenKind::ERROR) {
-                err = "模块词法错误 [" + mod + "]: " + mtoks.back().text;
+                err = "模块词法错误 [" + mod + "]: " +
+                      Lexer::describeErrorToken(mtoks.back());
                 return false;
             }
             bool mErr = false;

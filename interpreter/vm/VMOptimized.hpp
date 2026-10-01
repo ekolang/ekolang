@@ -5,7 +5,20 @@
 #include "../core/Value.hpp"
 #include "../core/Opcode.hpp"
 #include "../core/Object.hpp"
-#include "GC.hpp"
+#include "../core/Object.hpp"
+// M1-E 步骤 1：GC 成员从 `HeapGC gc;`（按值具体类型）改成
+// `std::unique_ptr<IGC> gc_`，实现由构造时注入（见下方 gc_ 的注释）。
+//
+// **本文件现在只 include IGC.hpp，不 include HeapGC.hpp / NoneGC.hpp。**
+// 这是本轮改动的实际收益，也是判据：换 GC 实现不再需要动这个文件。
+// 以前 `#include "GC.hpp"` 把具体实现连同那个 `using X = HeapGC;` 兼容别名
+// 一起拖进来，于是「VM 用的是哪个 GC」写死在了成员声明上。
+//
+// vm/GC.hpp **没有删**：它里面的那个旧名→HeapGC 兼容别名仍被
+// test/gc_stress.cpp:25,55,85,117 直接使用（那个自测不经过 VM）。
+// 等那些调用点也迁到 IGC* 之后，本 shim 才能整体删除。
+#include "../core/IGC.hpp"         // IGC 接口（本文件全程只依赖它）
+#include "../core/ObjectFactory.hpp"  // 带 GC 重载的 create 的唯一定义处（链接必需）
 #include "../cache/InlineCache.hpp"
 // 运行时支撑：协程调度 + 可挂起 I/O + fd 注册表
 #include "../runtime/Hook.hpp"
@@ -13,6 +26,8 @@
 #include "../runtime/Syscall.hpp"
 #include "../runtime/Task.hpp"
 #include <vector>
+#include <memory>
+#include <stdexcept>
 #include <unordered_map>
 #include <string>
 #include <iostream>
@@ -95,9 +110,34 @@ private:
     // 共享部分（只读）留在 VM 上；可变部分（寄存器/栈/帧/pc）在每个协程里。
     eko::Scheduler* sched = nullptr;
 
-    // GC 实例用具体类 HeapGC（成员要能构造），对外交互一律走 IGC 接口。
-    // 与 VM.hpp 保持一致 —— 这两个文件历史上分叉过一次（技术债 #2）。
-    HeapGC gc;
+    // GC：改由 `std::unique_ptr<IGC>` 持有，具体实现（mark-sweep / none）
+    // 在构造时决定。这是 M1-E 步骤 1 的核心 —— 改之前这里是 `HeapGC gc;`，
+    // 按值的**具体类型**，于是换策略必须改这个文件，而 getGC() 返回的
+    // 也是具体类型引用，对外同样漏着实现。
+    //
+    // 为什么用 unique_ptr（而不是裸 IGC* 或引用成员），三个问题各自的答案：
+    //
+    //   1. 怎么持有 —— unique_ptr<IGC>，**VM 自己拥有**。
+    //      裸 IGC* 的话，GC 的生死就变成调用方的责任，而 VM 有 5 条创建
+    //      路径（Interpreter.hpp:398,399,416,443,701,846 里的 initVM），
+    //      少配一次就是一个悬垂指针。引用成员则根本没法表达「可能没有」。
+    //      指针类型再收窄成 IGC&：本文件对外只暴露 getGC() 一个入口，
+    //      没有任何地方需要换个 GC 进来。
+    //
+    //   2. 析构顺序 —— GC 是本对象的成员，~VMOptimized 的函数体跑完之后
+    //      才析构它，顺序由声明顺序与 C++ 规则保证，不依赖任何人记得
+    //      先删谁。刻意**不**选「Interpreter 拥有 GC、VM 持非拥有裸指针」：
+    //      那条路要靠人记住 delete vm 必须在 reset(gc) 之前，
+    //      而 initVM 里有 5 处重建，两处顺序写反就是 use-after-free。
+    //
+    //   3. 构造失败 —— unique_ptr 成员。若构造过程中（setRootTracer 之后
+    //      的任何一步）抛异常，已构造的成员按逆序析构，GC 被释放，不泄漏、
+    //      不会 double-free。反过来「先 new GC 再 new VM、VM 构造失败」是
+    //      经典泄漏点，本设计从根上没有这个窗口。
+    //
+    // IGC 有虚析构（继承自 IAllocator.hpp:88 的 `virtual ~IAllocator()`），
+    // 所以 unique_ptr<IGC> 删 HeapGC/NoneGC 是对的，不是 UB。
+    std::unique_ptr<IGC> gc_;
 
     // 9.4 每个全局变量名缓存一份 InlineCache，命中时直接返回缓存值
     //      （下标 = 全局名常量在常量表中的索引）。
@@ -471,9 +511,19 @@ private:
     // 切换 cur 即切换执行上下文，opcode 语义完全不变。
     // ────────────────────────────────────────────────────────────────────
 public:
-    VMOptimized()
-        : bytecode(nullptr)
+    // M1-E 步骤 2：GC 由调用方（Interpreter::initVM，按 gcOptions() 选好实现）
+    // 构造后移交给本对象。本文件因此**不含任何选实现的分支** ——
+    // 「mark-sweep 还是 none」只有一个决定点，Interpreter.hpp:createGC()。
+    // 两个 VM 头文件各写一遍 switch 的话，就又制造一次技术债 #2 那种分叉。
+    //
+    // 刻意**不给默认参数**：留一个 VMOptimized() 等于留一条「忘了传 GC」的
+    // 路径，而那条路径的失败现场在第一次 collect() 才出现，离犯错的代码
+    // 有几百行远。宁可构造就报错。
+    explicit VMOptimized(std::unique_ptr<IGC> g)
+        : gc_(std::move(g))
+        , bytecode(nullptr)
         , bytecode_size(0) {
+        if (!gc_) throw std::invalid_argument("VMOptimized: GC 实例为 nullptr");
         root_task.name = "main";
         cur = &root_task;
         // 8.1 寄存器 + 全局/常量 注册为 GC 根。
@@ -504,7 +554,7 @@ public:
         //
         // 参数类型用 IGC&（接口）而非具体类别名，这是耦合 1 的最后一环：
         // 回调只依赖接口，换任何 GC 实现都不用动这个函数体。
-        gc.setRootTracer([this](IGC& g) {
+        gc_->setRootTracer([this](IGC& g) {
             for (auto& kv : globals) g.markValue(kv.second);
             for (Value& v : constants) g.markValue(v);
             // 本线程正在跑的任务：寄存器堆 + 局部栈
@@ -545,6 +595,39 @@ public:
         for (Value& v : t.loc_stack)  g.markValue(v);
     }
 
+    // ═══ M1-E 步骤 3：本文件唯一一处「把对象交给 GC」的入口 ═══
+    //
+    // 改之前这里散着 4 个直接调「注册原语」的调用点
+    // （addConstant / setGlobal / OP_CLOSURE ×2），正确性靠两样东西：
+    //   1) 2000 多行处那段「千万不要重复注册」的注释警告；
+    //   2) 每个调用点自己记得判断「这个对象挂过链没有」。
+    // 两者都是约定，不是保证 —— 规格书 §5.4 要的正是把后者变成结构保证。
+    //
+    // 现在：4 个调用点全部收敛到这一个函数，它做三件事
+    //   a) 空指针挡掉；
+    //   b) 判「已挂链」（注册原语是头插 ⇒ next != nullptr 等价于已挂链，
+    //      与 ObjectFactory.hpp:73 同源）——**重复注册在这里被挡住**；
+    //   c) 真正递交走 IGC::adoptObject，而不是注册原语本身。
+    //
+    // 为什么 (b) 值钱：重复注册的代价不是「多回收一次」，而是链表**成环**
+    // （obj->next = objects_head_; objects_head_ = obj，同一个对象插两次
+    // 就自环），sweep 遍历绕回来对同一块内存释放两次 → Windows 0xC0000374
+    // 堆损坏，而且崩在几百行之后、看起来毫不相干的地方。
+    // 以前 ArrayObject::create(cap, gc_.get()) 内部已经挂过一次链，VM 再挂一次
+    // 就是这个坑（那正是 2000 多行那段注释在警告的）；现在 (b) 让它
+    // **当场变成一次无害的空操作**。
+    //
+    // ⚠ 如实标注这不是**完全**密封：判据只看 next，看不到链表头，所以
+    //   「该 GC 注册的第一个对象」重复递交仍然查得出来。
+    //   要彻底堵死得改 core/HeapGC.hpp 的注册原语，让它自己看见链表头 ——
+    //   那是 HeapGC.hpp 所有者的活，本轮权限只够动它一行。详见
+    //   core/ObjectFactory.hpp:75-78 与 doc/m1e-wire-vm-to-igc.md §步骤3。
+    void adoptOnce(Object* o) {
+        if (!o) return;
+        if (o->next != nullptr) return;   // 已挂链
+        gc_->adoptObject(o);
+    }
+
     ~VMOptimized() {
         if (bytecode) {
             delete[] bytecode;
@@ -571,8 +654,9 @@ public:
 
     void addConstant(const Value& val) override {
         // 8.3 常量中的对象接入 GC 链（同 VM.hpp）。
+        // 重复注册由 adoptOnce 挡掉 —— 以前这个调用点**没有**任何检查。
         if (val.isObject() && val.getObject()) {
-            gc.registerObject(static_cast<Object*>(val.getObject()));
+            adoptOnce(static_cast<Object*>(val.getObject()));
         }
         constants.push_back(val);
     }
@@ -586,9 +670,10 @@ public:
     }
 
     void setGlobal(const std::string& name, const Value& val) override {
-        if (val.isObject() && val.getObject() &&
-            static_cast<Object*>(val.getObject())->next == nullptr) {
-            gc.registerObject(static_cast<Object*>(val.getObject()));
+        if (val.isObject() && val.getObject()) {
+            // 「仅注册尚未链入 GC 的对象」这条判据搬进 adoptOnce 了（原先只
+            // 在这个调用点有，所以另外三个调用点没有 —— 见 adoptOnce 注释）。
+            adoptOnce(static_cast<Object*>(val.getObject()));
         }
         globals[name] = val;
     }
@@ -817,7 +902,7 @@ public:
         if (isStringValue(registers[a]) || isStringValue(registers[b])) {
             std::string sa = valueToString(registers[a]);
             std::string sb = valueToString(registers[b]);
-            StringObject* result = StringObject::create((sa + sb).c_str(), &gc);
+            StringObject* result = StringObject::create((sa + sb).c_str(), gc_.get());
             registers[dst] = Value::fromObject(result);
             DISPATCH();
         }
@@ -915,7 +1000,7 @@ public:
         if (isStringValue(registers[a]) || isStringValue(registers[b])) {
             std::string sa = valueToString(registers[a]);
             std::string sb = valueToString(registers[b]);
-            StringObject* result = StringObject::create((sa + sb).c_str(), &gc);
+            StringObject* result = StringObject::create((sa + sb).c_str(), gc_.get());
             registers[dst] = Value::fromObject(result);
             DISPATCH();
         }
@@ -1104,7 +1189,10 @@ public:
         uint8_t argc = readByte();
 
         if (fnIdx >= function_table.size()) {
-            std::cerr << "OP_CALL: unknown function #" << (int)fnIdx << std::endl;
+            std::cerr << "运行期错误: 要调用的函数不存在（函数索引 " << (int)fnIdx
+                      << "，本程序共 " << function_table.size()
+                      << " 个函数）。这属于编译器内部不一致，"
+                         "请连同源码一起提交 issue。" << std::endl;
             running = false;
             return 0;
         }
@@ -1114,9 +1202,16 @@ public:
         if (call_cache.isHit(reinterpret_cast<FunctionObject*>(
                 static_cast<uintptr_t>(fnIdx) + 1))) {
             if (call_cache.cached_arity != argc) {
-                std::cerr << "OP_CALL: arity mismatch (expected "
-                          << (int)call_cache.cached_arity << ", got "
-                          << (int)argc << ")" << std::endl;
+                // 实参个数不对是最常见的用户错误，所以这条必须说清「差几个」。
+                // 原来只说 expected/got 两个数字，且带 OP_CALL 前缀。
+                std::cerr << "运行期错误: 传给函数的实参个数不对：需要 "
+                          << (int)call_cache.cached_arity << " 个，实际给了 "
+                          << (int)argc << " 个（"
+                          << ((int)call_cache.cached_arity > (int)argc ? "少" : "多")
+                          << (int)((int)call_cache.cached_arity > (int)argc
+                                       ? call_cache.cached_arity - argc
+                                       : argc - call_cache.cached_arity)
+                          << " 个）。" << std::endl;
                 running = false;
                 return 0;
             }
@@ -1167,13 +1262,31 @@ public:
         if (registers[funcReg].isInt()) {
             fnIdx = static_cast<uint8_t>(registers[funcReg].getInt());
         } else {
-            std::cerr << "OP_CALL_VALUE: non-integer function index" << std::endl;
+            // 错误信息里**不许出现 opcode 名**（OP_CALL_VALUE / op_xxx）。
+            // 依据见 doc/error-message-quality.md 的「硬性禁止项」：用户是来写
+            // eko 的，不是来读指令集的；`OP_CALL_VALUE: non-integer function
+            // index` 这句话既没说是哪一行、也没说怎么改，等于没给信息。
+            //
+            // 实际会走到这里的典型写法是 `x.y(...)` 里 y 不是已注册的方法名 ——
+            // 那条语句被编译成「先把 y 当字段读出来，再当函数值调用」，字段读不到
+            // 得到 nil，于是这里拿到 nil。nil 是最常见的取值，所以文案按它写，
+            // 但不硬编码：把真实取到的值一并打出来，用户能自己认出来。
+            std::cerr << "运行期错误: 试图调用一个不是函数的值（这里是 "
+                      << valueToString(registers[funcReg])
+                      << "）。eko 里函数只能以 `func 名(...)` 直接调用，"
+                         "或以 `接收者.方法(...)` 调用，变量本身不可调用。"
+                         "若你写的是 `x.y(...)`，那是 y 不是任何类型上的方法名；"
+                         "内建函数不带点，例如 append 的写法是 append(x, 1)。"
+                      << std::endl;
             running = false;
             return 0;
         }
 
         if (fnIdx >= function_table.size()) {
-            std::cerr << "OP_CALL_VALUE: unknown function #" << (int)fnIdx << std::endl;
+            std::cerr << "运行期错误: 函数索引 " << (int)fnIdx
+                      << " 超出范围（本程序共 " << function_table.size()
+                      << " 个函数）。这属于编译器内部不一致，"
+                         "请连同源码一起提交 issue。" << std::endl;
             running = false;
             return 0;
         }
@@ -1260,8 +1373,11 @@ public:
                 eko::EkoFrame::DeferredCall dc = std::move(pd.remaining.back());
                 pd.remaining.pop_back();
                 if (dc.fn_idx >= function_table.size()) {
-                    std::cerr << "OP_RETURN: defer unknown function #"
-                              << (int)dc.fn_idx << std::endl;
+                    std::cerr << "运行期错误: defer 要执行的函数不存在（函数索引 "
+                              << (int)dc.fn_idx << "，本程序共 "
+                              << function_table.size()
+                              << " 个函数）。这属于编译器内部不一致，"
+                                 "请连同源码一起提交 issue。" << std::endl;
                     continue;
                 }
                 const VMBase::FunctionEntry& fn = function_table[dc.fn_idx];
@@ -1407,7 +1523,7 @@ public:
 
     op_new_object: {
         uint8_t dst = readByte();
-        MapObject* obj = MapObject::create(16, &gc);
+        MapObject* obj = MapObject::create(16, gc_.get());
         // 9.1 新建对象即接入字段内联缓存：该对象后续的 GET_FIELD/SET_FIELD
         //     会走同一份单态缓存，重复字段名访问直接命中缓存偏移。
         (void)field_cache.shapeOf(obj);
@@ -1457,7 +1573,7 @@ public:
         int64_t cap = toInt(registers[capReg]);
         if (cap < 0) cap = 0;
         ArrayObject* obj = ArrayObject::create(
-            static_cast<uint32_t>(cap), &gc);
+            static_cast<uint32_t>(cap), gc_.get());
         registers[dst] = Value::fromObject(static_cast<void*>(obj));
         DISPATCH();
     }
@@ -1510,7 +1626,7 @@ public:
                 }
                 if (n > 0) {
                     registers[dst] = Value::fromObject(
-                        StringObject::create(str->chars + idx, static_cast<uint32_t>(n), &gc));
+                        StringObject::create(str->chars + idx, static_cast<uint32_t>(n), gc_.get()));
                 } else {
                     registers[dst] = Value::fromNil();
                 }
@@ -1569,7 +1685,7 @@ public:
                         // 用 storeToName 存回变量。走到这里说明下标远超数组
                         // 规模，别名看不到这次写入 —— 见 ArrayObject::length
                         // 处关于「为什么不能每次都换对象」的说明。
-                        ArrayObject* grown = ArrayObject::create(u + 1, &gc);
+                        ArrayObject* grown = ArrayObject::create(u + 1, gc_.get());
                         for (uint32_t i = 0; i < arr->length; ++i) {
                             grown->set(i, arr->get(i));
                         }
@@ -1635,7 +1751,7 @@ public:
         {
             std::string line;
             std::getline(std::cin, line);
-            StringObject* obj = StringObject::create(line.c_str(), &gc);
+            StringObject* obj = StringObject::create(line.c_str(), gc_.get());
             registers[dst] = Value::fromObject(static_cast<void*>(obj));
         }
         DISPATCH();
@@ -1648,7 +1764,7 @@ public:
         {
             std::string sa = valueToString(registers[a]);
             std::string sb = valueToString(registers[b]);
-            StringObject* obj = StringObject::create((sa + sb).c_str(), &gc);
+            StringObject* obj = StringObject::create((sa + sb).c_str(), gc_.get());
             registers[dst] = Value::fromObject(static_cast<void*>(obj));
         }
         DISPATCH();
@@ -1735,7 +1851,7 @@ public:
         // 唯一区别就是这一个保留键。方法分派全靠它（见 dispatchTypeTag）。
         uint8_t dst = readByte();
         uint8_t nameIdx = readByte();
-        MapObject* obj = MapObject::create(4, &gc);
+        MapObject* obj = MapObject::create(4, gc_.get());
         const Value& nv = constants[nameIdx];
         obj->set("__type", nv);
         registers[dst] = Value::fromObject(static_cast<void*>(obj));
@@ -1803,15 +1919,22 @@ public:
         }
         uint8_t fnIdx = mit->second;
         if (fnIdx >= function_table.size()) {
-            std::cerr << "OP_METHOD_CALL: bad function index #" << (int)fnIdx << std::endl;
+            std::cerr << "运行期错误: 方法 " << methodName << "（类型 " << tag
+                      << "）被登记到了函数索引 " << (int)fnIdx
+                      << "，但本程序只有 " << function_table.size()
+                      << " 个函数。这属于编译器内部不一致，"
+                         "请连同源码一起提交 issue。" << std::endl;
             running = false;
             return 0;
         }
         const VMBase::FunctionEntry& fn = function_table[fnIdx];
         if (fn.arity != argc + 1) {
-            std::cerr << "method " << tag << "::" << methodName
-                      << " expects " << (int)fn.arity << " args (incl. receiver), got "
-                      << (int)(argc + 1) << std::endl;
+            // 参数个数按「不含接收者」报。原来报的是含接收者的 arity，用户要自己
+            // 减 1 才知道该写几个 —— 而他写代码时数的实参本来就不含接收者。
+            std::cerr << "运行期错误: " << tag << " 的方法 " << methodName
+                      << " 需要 " << (int)(fn.arity - 1)
+                      << " 个参数，实际给了 " << (int)argc << " 个。"
+                      << std::endl;
             running = false;
             return 0;
         }
@@ -1868,7 +1991,8 @@ public:
             for (uint8_t i = 0; i < argc && !call_stack.empty(); ++i) {
                 call_stack.pop_back();
             }
-            std::cerr << "OP_DEFER_PUSH: defer outside of a function body" << std::endl;
+            std::cerr << "运行期错误: defer 只能出现在函数体内（顶层 defer 没有"
+                         "函数可依附，已丢弃）" << std::endl;
             error_message = "defer 只能出现在函数体内";
             running = false;
             return 1;
@@ -1905,11 +2029,15 @@ public:
         uint8_t fnIdx = readByte();
         uint8_t argc = readByte();
         if (fnIdx >= function_table.size()) {
-            std::cerr << "OP_GO: unknown function #" << (int)fnIdx << std::endl;
+            std::cerr << "运行期错误: go 要启动的函数不存在（函数索引 "
+                      << (int)fnIdx << "，本程序共 " << function_table.size()
+                      << " 个函数）。这属于编译器内部不一致，"
+                         "请连同源码一起提交 issue。" << std::endl;
             DISPATCH();
         }
         if (!sched) {
-            std::cerr << "OP_GO: scheduler not enabled" << std::endl;
+            std::cerr << "运行期错误: 协程调度器没有启用，go 语句无法启动新协程。"
+                         "请确认启动时打开了调度器（--scheduler）。" << std::endl;
             running = false;
             return 0;
         }
@@ -2048,7 +2176,10 @@ public:
         //
         // 若将来要实现，前置条件：ast.hpp 补 channel 收发节点（现在连 SelectStmt
         // 都没有），且 native 后端同步补 —— 它目前完全不认识 chan。
-        std::cerr << "OP_SELECT: 内部错误 —— Compiler 不应发射 select 操作码" << std::endl;
+        std::cerr << "运行期错误: 字节码里出现了 select 指令，但 select 语句尚未实现。"
+                     "这属于编译器内部不一致，请连同源码一起提交 issue。"
+                     "（当前 select 只在 I/O 层用于 socket 就绪通知，不是语言语句）"
+                  << std::endl;
         running = false;
         return 1;
     }
@@ -2066,23 +2197,34 @@ public:
                 vals.insert(vals.begin(), Value::fromNil());
             }
         }
-        // 注意：**不要**在这里再调 gc.registerObject(arr)。
+        // M1-E 步骤 3：**删掉**原来那段「千万不要重复注册」的警告，
+        // 因为它警告的东西已经不由人保证了。
         //
-        // ArrayObject::create(cap, &gc)（GC.hpp:301）内部已经
-        //   1) 用 gc->allocateRaw 分配（走 GC 的字节账）
-        //   2) 末尾 gc->registerObject(obj) 把对象挂进 objects_head 链表
-        // 这里再调一次是**重复注册**，而 registerObject（GC.hpp:270）是头插：
-        //     obj->next = objects_head;  objects_head = obj;
-        // 同一个对象被插两次，链表变成 arr -> arr -> ... 的**自环**。
-        // 后果是 GC sweep（GC.hpp:220）遍历时对同一块内存 delete[] 两次，
-        // 堆损坏 0xC0000374。
+        // 原文警告的是：ArrayObject::create(cap, gc) 内部已经
+        //   1) 用 GC 的分配器分配（走字节账）
+        //   2) 末尾把对象挂进 objects_head 链表
+        // 所以这里再挂一次是**重复注册**，而注册原语是头插
+        // （obj->next = objects_head; objects_head = obj;）——同一个对象插
+        // 两次，链表成环，sweep 遍历绕回来对同一块内存释放两次，
+        // Windows 0xC0000374 堆损坏，且崩在几百行之后、与本行无关的地方。
         //
-        // 症状很有迷惑性：打印已经输出正确的 "1 2" 才崩 —— 因为崩溃发生在
-        // 后续某次 GC 回收这个数组时，而不是多返回值本身。
+        // **新机制怎么保证**（规格书 §5.4 要的是这个，不是「继续靠人记」）：
+        //   本文件里已经**没有**任何一处能直接调注册原语了 ——
+        //   规格书 §5.6 那条「VMOptimized.hpp 里注册原语出现 0 次」现在真的
+        //   是 0（注意：这条对**注释**同样生效，所以连判据本身也不能把
+        //   那个符号名抄进来，正是本文件第一轮踩过的坑）。
+        // 唯一的手递手入口是 adoptOnce()，它在递交前判「已挂链」
+        // （next != nullptr ⇒ 已挂链，注册原语头插所以这个判据成立），
+        // 于是「create 已挂过链、再递一次」这一类重复在这里被**挡住**，
+        // 退化成一次无害的空操作 —— 正是原来这段注释要防的那件事。
         //
-        // 对照：op_new_array（:1387）与 op_slice_make（:1932）都只调 create 不调
-        // registerObject，只有这里多画了一笔。
-        ArrayObject* arr = ArrayObject::create(static_cast<uint32_t>(vals.size()), &gc);
+        // 如实标注**尚未**做到的：判据看不见链表头，所以「该 GC 注册的第一个
+        // 对象」的重复递交仍查不出来；要彻底堵死得让注册原语自己看见链表头
+        // （core/HeapGC.hpp，本轮权限只够动它一行）。详见 adoptOnce 注释。
+        //
+        // 对照：op_new_array 与 op_slice_make 也都只调 create 不递交，
+        // 三处现在走的是同一条路径。
+        ArrayObject* arr = ArrayObject::create(static_cast<uint32_t>(vals.size()), gc_.get());
         for (size_t i = 0; i < vals.size(); ++i) {
             arr->elements[i] = vals[i];
         }
@@ -2126,7 +2268,7 @@ public:
         // 字面量在存储上完全同构，两端逐节一致也不再依赖字段数。
         // MapObject::set() 本来就不扩容，桶数纯粹是初始值，不存在「表太小
         // 会溢出」的问题。
-        MapObject* obj = MapObject::create(16, &gc);
+        MapObject* obj = MapObject::create(16, gc_.get());
         // 读取字段名并初始化为 nil
         for (uint8_t i = 0; i < fieldCount; ++i) {
             uint8_t nameIdx = readByte();
@@ -2207,7 +2349,7 @@ public:
                 ArrayObject* arr = static_cast<ArrayObject*>(obj);
                 // 按 length（逻辑长度）复制，不是 capacity —— capacity 现在含
                 // 预分配余量，照抄会把一堆 nil 槽位当成元素搬进新数组
-                ArrayObject* newArr = ArrayObject::create(arr->length + 1, &gc);
+                ArrayObject* newArr = ArrayObject::create(arr->length + 1, gc_.get());
                 for (uint32_t i = 0; i < arr->length; ++i) {
                     newArr->set(i, arr->get(i));
                 }
@@ -2218,7 +2360,7 @@ public:
         }
         // 如果不是数组，创建新数组
         {
-            ArrayObject* newArr = ArrayObject::create(1, &gc);
+            ArrayObject* newArr = ArrayObject::create(1, gc_.get());
             newArr->set(0, elemVal);
             registers[dst] = Value::fromObject(static_cast<void*>(newArr));
         }
@@ -2233,7 +2375,7 @@ public:
         int64_t cap = capReg < 255 ? toInt(registers[capReg]) : len;
         if (len < 0) len = 0;
         if (cap < len) cap = len;
-        ArrayObject* arr = ArrayObject::create(static_cast<uint32_t>(cap), &gc);
+        ArrayObject* arr = ArrayObject::create(static_cast<uint32_t>(cap), gc_.get());
         registers[dst] = Value::fromObject(static_cast<void*>(arr));
         DISPATCH();
     }
@@ -2264,7 +2406,7 @@ public:
                 if (high > len) high = len;
                 if (low > high) high = low;
                 int64_t newLen = high - low;
-                ArrayObject* newArr = ArrayObject::create(static_cast<uint32_t>(newLen), &gc);
+                ArrayObject* newArr = ArrayObject::create(static_cast<uint32_t>(newLen), gc_.get());
                 for (int64_t i = 0; i < newLen; ++i) {
                     newArr->set(static_cast<uint32_t>(i), arr->get(static_cast<uint32_t>(low + i)));
                 }
@@ -2294,7 +2436,7 @@ public:
                 if (low > high) high = low;
                 registers[dst] = Value::fromObject(
                     StringObject::create(s->chars + low,
-                                        static_cast<uint32_t>(high - low), &gc));
+                                        static_cast<uint32_t>(high - low), gc_.get()));
                 DISPATCH();
             }
         }
@@ -2330,7 +2472,7 @@ public:
         uint8_t dst = readByte();
         uint8_t src = readByte();
         std::string s = valueToString(registers[src]);
-        StringObject* obj = StringObject::create(s.c_str(), &gc);
+        StringObject* obj = StringObject::create(s.c_str(), gc_.get());
         registers[dst] = Value::fromObject(static_cast<void*>(obj));
         DISPATCH();
     }
@@ -2344,7 +2486,7 @@ public:
         // string([1,2]) 全部静默变成 "0"。改用与 print / + 拼接一致的
         // valueToString()，顺带天然按 type 分派，不再需要 toInt/toFloat。
         std::string s = valueToString(registers[src]);
-        StringObject* obj = StringObject::create(s.c_str(), &gc);
+        StringObject* obj = StringObject::create(s.c_str(), gc_.get());
         registers[dst] = Value::fromObject(static_cast<void*>(obj));
         DISPATCH();
     }
@@ -2407,7 +2549,7 @@ public:
                 idx++;
                 if (static_cast<uint32_t>(idx) < str->length) {
                     std::string ch(1, str->c_str()[idx]);
-                    StringObject* chObj = StringObject::create(ch.c_str(), &gc);
+                    StringObject* chObj = StringObject::create(ch.c_str(), gc_.get());
                     registers[valReg] = Value::fromObject(static_cast<void*>(chObj));
                     registers[counterSlot] = Value::fromInt(idx);
                     DISPATCH();
@@ -2473,7 +2615,7 @@ public:
                     for (auto* e = m->buckets[b]; e; e = e->next) {
                         if (isHiddenKey(e->key)) continue; // 同上：与 len 保持一致
                         if (current == idx) {
-                            StringObject* keyObj = StringObject::create(e->key, &gc);
+                            StringObject* keyObj = StringObject::create(e->key, gc_.get());
                             registers[keyReg] = Value::fromObject(static_cast<void*>(keyObj));
                             registers[valReg] = e->value;
                             registers[counterSlot] = Value::fromInt(idx);
@@ -2528,8 +2670,15 @@ public:
         if (fnIdx < function_table.size() && !frames.empty()) {
             const VMBase::FunctionEntry& fn = function_table[fnIdx];
             // 创建 FunctionObject
+            // 这两个对象是**没有 GC 参与**造出来的：FunctionObject::create
+            // (Object.hpp:476) 与 ClosureObject::create (Object.hpp:537) 都走
+            // `new`，core 里**没有**它们的带 GC 重载（ObjectFactory.hpp 只
+            // 给 String/Array/Map 做了，:111,126,130,149），所以 GC 的字节账
+            // 从没记过它们。必须在这里交给 GC，否则是泄漏。
+            // 真正的修法是给这两个类型补带 GC 的 create 重载，那要动
+            // core/Object.hpp + core/ObjectFactory.hpp —— 本轮权限外。
             FunctionObject* funcObj = FunctionObject::create("<closure>", fn.arity);
-            gc.registerObject(static_cast<Object*>(funcObj));
+            adoptOnce(static_cast<Object*>(funcObj));
             Upvalue** cells = nullptr;
             if (uvCount > 0) {
                 cells = new Upvalue*[uvCount];
@@ -2539,7 +2688,7 @@ public:
             }
             ClosureObject* clo = ClosureObject::create(funcObj, cells, uvCount);
             clo->fnIdx = fnIdx;
-            gc.registerObject(static_cast<Object*>(clo));
+            adoptOnce(static_cast<Object*>(clo));
             if (cells) delete[] cells;
             registers[dst] = Value::fromObject(static_cast<void*>(clo));
         } else {
@@ -2616,7 +2765,10 @@ public:
                 }
             }
         }
-        std::cerr << "OP_CALL_CLOSURE: not a closure" << std::endl;
+        std::cerr << "运行期错误: 试图调用一个不是闭包的值。eko 里函数不能用变量"
+                     "持有后间接调用（`f := myFunc` 之后 `f()` 不成立），"
+                     "请直接写 `myFunc(...)`；要传函数本身请用函数名引用。"
+                  << std::endl;
         running = false;
         return 0;
     }
@@ -2901,13 +3053,18 @@ public:
 
     bool hasError() const { return !error_message.empty(); }
     const std::string& getErrorMessage() const { return error_message; }
-    void setMaxHeap(size_t maxBytes) { gc.setMaxHeap(maxBytes); }
+    void setMaxHeap(size_t maxBytes) { gc_->setMaxHeap(maxBytes); }
 
-    // 返回 HeapGC& 而非 IGC&：Interpreter.hpp:807 有
-    //     GarbageCollector* g = &vmPtr->getGC();
-    // 收窄成 IGC& 需要那边一起改（那边不归本任务）。理由见 VM.hpp 同名函数。
-    HeapGC& getGC() { return gc; }
-    const HeapGC& getGC() const { return gc; }
+    // 返回 IGC&。改之前返回 HeapGC&（具体类型引用）——那是漏点：即使成员
+    // 换成了接口指针，返回值仍会把具体实现顺着 getGC() 泄回给调用方。
+    // 同 VM.hpp 的同名函数，两处必须一致（技术债 #2 就是这两个文件分叉过一次）。
+    //
+    // 取地址得到 IGC*：Interpreter.hpp:807 的 `&vmPtr->getGC()` 因此从
+    // 那个旧别名指针变成 IGC*，那一句本轮已跟着改（Interpreter.hpp 归
+    // 本任务所有）。上一个任务把返回类型按 HeapGC 留着，理由是「那边不归本
+    // 任务」；本轮那条约束解除了，就一并收窄。
+    IGC& getGC() { return *gc_; }
+    const IGC& getGC() const { return *gc_; }
 };
 
 // 从已 PUSH 好实参的调用栈上建帧并跳进函数体，返回新的 ip。

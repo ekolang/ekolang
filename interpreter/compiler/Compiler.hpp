@@ -197,11 +197,31 @@ private:
         hasError_ = true;
     }
 
+    // B0.3：在**指定** token 上报错。
+    //
+    // 为什么需要它：reportError 固定取 tokens[pos-1]，那是「刚消费掉的那个」。
+    // 而 import 语句要报在 import 关键字自己身上 —— 用户改的是那一行，
+    // 报到前一个 token 上等于让他去别处找问题（与 SemanticAnalyzer 里
+    // 除零错误「报在除数的位置而不是运算符上」是同一条规矩）。
+    inline void reportErrorAt(const std::string& msg, const Token& at) {
+        size_t line = at.line > 0 ? at.line : 1;
+        size_t col  = at.column > 0 ? at.column : 1;
+        errors_.push_back({line, col, msg});
+        hasError_ = true;
+    }
+
     inline bool hasErrors() const { return hasError_; }
 
     inline uint8_t allocReg() {
         if (nextReg >= 255) {
-            reportError("register overflow: too many live values (max 255)");
+            // 上限 255 的原因：寄存器在字节码里用单字节编号寻址。
+            // 寄存器**不做回收**（nextReg 单调递增，整个编译单元只清零一次），
+            // 所以这是「按语句数累积」的，长函数很容易撞上，与嵌套深度无关。
+            reportError("寄存器用尽（本编译单元已分配 255 个，上限就是 255）。"
+                        "寄存器编号在字节码里只占一个字节，且编译器不回收它们，"
+                        "所以限制的是**整个文件的语句总数**而不是表达式有多复杂。"
+                        "可用的办法：把大函数拆成几个较小的；"
+                        "或把只在少数几行用到的变量收敛掉（内联表达式同样占名额）");
             return 255;
         }
         return nextReg++;
@@ -210,7 +230,11 @@ private:
     inline size_t addConstantChecked(const Value& v) {
         size_t idx = addConstant(v);
         if (idx >= 256) {
-            reportError("constant pool overflow: too many constants (max 256)");
+            // addConstant 自己已经报过「常量池已满」；这里只在它**没**报错
+            // （例如调用方传进来一个越界下标）时兜底，所以文案要能独立成立。
+            reportError("常量下标越界：" + std::to_string(idx) +
+                        " 不在 0-255 范围内。这属于编译器内部不一致，"
+                        "请连同源码一起提交 issue");
             return 255;
         }
         return idx;
@@ -344,7 +368,20 @@ private:
             if (constants[i] == v) return static_cast<uint8_t>(i);
         }
         if (constants.size() >= 256) {
-            reportError("constant pool overflow: too many constants (max 256)");
+            // 上限 256 的原因：常量在字节码里用**单字节**下标寻址
+            // （addConstant 返回 uint8_t），所以池子最大就是 256。
+            // 目前没有命令行开关能调大它 —— 调大要改字节码格式（操作数字宽），
+            // 不是改个数字就行。
+            //
+            // 措辞要点：字面量（数字、字符串等）**共用这一个池**，不是「常量池」
+            // 和「字符串常量池」两个。曾经这里写的是 "too many string
+            // constants"，会让人以为字符串有独立配额。
+            reportError("常量池已满（本编译单元的字面量超过 256 个）。"
+                        "所有字面量——数字、字符串等——共用这一张表，"
+                        "上限 256 是因为常量在字节码里用单字节下标寻址；"
+                        "目前没有开关可以调大。"
+                        "可用的办法：把重复出现的字面量提成变量再引用"
+                        "（值相同的常量本来就会去重，只占一个名额）");
             return 0;
         }
         constants.push_back(v);
@@ -352,6 +389,9 @@ private:
     }
 
     // 字符串常量去重 / 驻留（5.4）
+    // 注意：与 addConstant 共用同一个 constants 池，所以上限同样是 256，
+    // 且字符串会**挤掉**数字常量的名额。措辞与 addConstant 保持一致，
+    // 免得让人以为字符串另有配额。
     inline uint8_t addStringConstant(const std::string& s) {
         for (size_t i = 0; i < constants.size(); i++) {
             if (constants[i].type == ValueType::OBJECT && constants[i].as_object) {
@@ -364,7 +404,12 @@ private:
         v.type = ValueType::OBJECT;
         v.as_object = StringObject::create(s.c_str());
         if (constants.size() >= 256) {
-            reportError("constant pool overflow: too many string constants (max 256)");
+            reportError("常量池已满（本编译单元的字面量超过 256 个）。"
+                        "所有字面量——数字、字符串等——共用这一张表，"
+                        "上限 256 是因为常量在字节码里用单字节下标寻址；"
+                        "目前没有开关可以调大。"
+                        "可用的办法：把重复出现的字面量提成变量再引用"
+                        "（值相同的常量本来就会去重，只占一个名额）");
             return 0;
         }
         constants.push_back(v);
@@ -2706,10 +2751,45 @@ private:
         } else if (tok.kind == TokenKind::FUNC) {
             parseFunctionDef();
         } else if (tok.kind == TokenKind::IMPORT) {
-            // import 语句由 Interpreter 预处理阶段处理，编译器跳过
-            // 跳过 import "module_name";
-            while (pos < tokens.size() && tokens[pos].kind != TokenKind::SEMICOLON) pos++;
-            if (pos < tokens.size()) pos++; // 跳过 ;
+            // B0.3：import 现在被**消费**，不再是「一路跳到分号」的盲跳。
+            //
+            // 旧代码：
+            //     while (pos < tokens.size() && tokens[pos].kind != SEMICOLON) pos++;
+            // 两条实测缺陷（B0.3 之前）：
+            //   1. import 后面没有 ';' 时，这个循环吃到 token 流末尾 ——
+            //      `import gc\nprint(42)` 变成 rc=0 且**没有任何输出**，
+            //      整段程序被静默吞掉。
+            //   2. 遇到形状不对的 import（例如 `import gc`）不报任何错。
+            // 「用户写了一行声明、程序照跑、那行什么也没做」比报错坏得多。
+            //
+            // 唯一合法形状：import "名字" ;   —— 少引号、少分号都在这里报错。
+            //
+            // **索引注意**：本函数开头是 `Token tok = nextToken();`，而
+            // nextToken() 是 `return tokens[pos++]` —— 所以执行到这里时
+            // `pos` 已经**指向 tok 的下一个** token 了。
+            // 也就是说 tokens[pos] 已经是模块名字符串，不是 `import`。
+            // （语义分析器那边是 `const Token& tok = tokens[pos]`，不推进 pos，
+            //   所以两边的下标差 1。写错这个就是「合法 import 被判错」，
+            //   本轮实测踩过一次。）
+            //
+            // import "gc" 的**运行期**效果（切 GC 策略）不在这里：
+            // 策略由 Interpreter::preprocessImports 应用，因为 VM 携带的 GC
+            // 在 Interpreter 构造时就定下了，改代码生成来不及。
+            // 编译器这一层对任何 import 都不产生字节码。
+            const Token importTok = tok;
+            if (pos >= tokens.size() || tokens[pos].kind != TokenKind::STRING) {
+                reportErrorAt(
+                    "import 后面必须是带引号的模块名（代码生成）。写法：import \"gc\";",
+                    importTok);
+                return;
+            }
+            const std::string moduleName = tokens[pos].text;
+            if (pos + 1 >= tokens.size() || tokens[pos + 1].kind != TokenKind::SEMICOLON) {
+                reportErrorAt("import \"" + moduleName + "\" 后面缺少分号 ';'",
+                              importTok);
+                return;
+            }
+            pos += 2;   // 消费 模块名字符串 与 ';'（import 关键字已被 nextToken 消费）
         } else if (tok.kind == TokenKind::EXPORT) {
             // export 标记：跳过 export ident ;  整个语句
             // export 只是标记，不影响编译
@@ -3064,7 +3144,22 @@ private:
         } else if (tok.kind == TokenKind::END) {
             // 文件结束，忽略
         } else {
-            reportError("unexpected token '" + std::string(tok.text) + "' at statement level");
+            // 原来这里是英文的 "unexpected token 'X' at statement level"。
+            // 判据要求错误信息说清「错在哪」：只说「unexpected token」不够 ——
+            // 语句位置上出现一个单独的 ')' 或 ']'，绝大多数情况是**前面少了
+            // 一个左括号/右括号**，所以把最可能的原因和检查方向一并给出。
+            //
+            // tok.text 对多数符号就是符号本身（")" / "]" / "}"），但也可能是
+            // 一个多字符词块，所以统一按「这个符号」称呼，不假设它多长。
+            {
+                std::string t = tok.text.empty() ? lexer.kindToString(tok.kind)
+                                                  : std::string(tok.text);
+                reportError("这一行不该出现 " + t +
+                            "（它出现在语句位置上）。若它本该属于上一条语句，"
+                            "多半是上一句少了收尾符号：检查这一行之前"
+                            "每个 '(' 都有配对的 ')'、每个 '{' 都有配对的 '}'、"
+                            "每个 '[' 都有配对的 ']'，以及上一句末尾的分号 ';'。");
+            }
         }
     }
 

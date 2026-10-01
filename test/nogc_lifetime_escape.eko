@@ -1,0 +1,18 @@
+// B0.3 编译期检查 1/4 —— **正例**：应当被拦下。
+//
+// 期望行为：
+//   --gc=none（无 import "gc"）  -> 编译期报错，带行号列号
+//   默认（mark-sweep）           -> 通过（有 GC 时这段代码完全正确）
+//   --gc=none + import "gc"     -> 通过（import 把策略改回 mark-sweep）
+//
+// 违规点：x 是本函数的局部数组，作用域退出即失效；
+// 而 m 被 return 出去，m["k"] 会持有一个已释放的指针。
+func build() {
+	m := {}
+	x := [1, 2, 3]
+	m["k"] = x
+	return m
+}
+
+r := build()
+print(r)

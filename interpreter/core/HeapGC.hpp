@@ -313,6 +313,8 @@ public:
     //   但删掉它属于**行为改动**：markValue 从"返回时传递闭包已算完"
     //   变成"返回时只标了自身"。当前没有任何调用点在 markValue 返回后读
     //   marked 位，所以**输出确实不会变**；可是：
+    //   [已作废 —— M1-E 步骤 4 执行了这一步，见下方 markValue 的注释。
+    //    原三条保留在此仅为追溯，不再是当前决策：]
     //     · 这已经不是"只改分配器出口"了，越过了本轮"不要顺手优化"的边界；
     //     · 一旦某个 IGC 实现（分代 GC）照 IGC.hpp 的 A 语义来做，
     //       HeapGC 的 B 语义与它不一致这件事就会变成真 bug。
@@ -321,7 +323,28 @@ public:
     void markValue(Value& val) override {
         if (!val.isObject()) return;
         pushMarked(static_cast<Object*>(val.getObject()));
-        drainMark();   // ← 解法 B：立即排空。见上方说明，**不要删**。
+        // ← M1-E 步骤 4：这里原来还有一行 drainMark()（解法 B：立即排空），
+        //   本轮**删除**，实现与 IGC.hpp 的解法 A 契约对齐。
+        //
+        //   删它的依据（不是"看着多余"，是可复算的）：
+        //   markAll()（:527-547）在根遍历之后本来就 drainMark() 一次，
+        //   而 markValue 的所有调用点**只在 root_tracer 回调内**发生
+        //   （VM.hpp / VMOptimized.hpp 的 tracer 是 setRootTracer 传进来的，
+        //   回调只被 collect() 的根遍历调用，见 IGC.hpp 的 A 契约）。
+        //   所以那次排空不是「漏了它就不收敛」，而是**收敛点本来就在 markAll**。
+        //
+        //   ⚠ A 契约新增的前置条件（这一条是删掉 drainMark 之后才成立的，
+        //     以前不需要担心）：markValue **只能**在 collect() 的标记阶段里调。
+        //     因为 markAll() 开头有 mark_stack_.clear()，在 collect() 之外调
+        //     markValue 会把标记压进一个随后被清空的栈 ⇒ 静默漏标 ⇒ 悬垂。
+        //     这个前置条件是**结构性**成立的，不是靠约定：全代码库调
+        //     markValue 的地方只有两个 VM 的 root_tracer 回调，而回调的
+        //     唯一注册入口是 setRootTracer，唯一调用时机在 collect() 内部。
+        //     若将来有人在 collect() 之外拿到 IGC& 调 markValue，
+        //     那就破坏了这条结构保证 —— 判据是 IGC.hpp 接线清单第 2 条。
+        //
+        //   上方那段「为什么保留 B」的注释到此作废：它自己写的
+        //   「论证本身是成立的」正是本轮执行的那一步。
     }
 
     // ── IGC：回收 ──────────────────────────────────────────────────────────

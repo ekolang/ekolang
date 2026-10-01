@@ -5,9 +5,17 @@
 #include "../core/Value.hpp"
 #include "../core/Opcode.hpp"
 #include "../core/Object.hpp"
-#include "GC.hpp"
+// M1-E 步骤 1：GC 成员从 `HeapGC gc;` 改成 `std::unique_ptr<IGC> gc_`，
+// 实现由构造时注入。**本文件现在只 include IGC.hpp，不 include 具体实现** ——
+// 换 GC 实现不再需要动这个文件，这是本轮改动的实际收益。
+//
+// vm/GC.hpp **没有删**：它里面那个旧名→HeapGC 兼容别名仍被
+// test/gc_stress.cpp 直接使用（那个自测不经过 VM）。等调用点迁完才能删。
+#include "../core/IGC.hpp"
+#include "../core/ObjectFactory.hpp"  // 带 GC 重载的 create 的唯一定义处（链接必需）
 #include "../cache/InlineCache.hpp"
 #include <vector>
+#include <memory>
 #include <algorithm>
 #include <unordered_map>
 #include <stdexcept>
@@ -47,10 +55,19 @@ private:
     std::unordered_map<std::string, uint8_t> method_table;
     std::vector<Value> call_stack; // 实参 + 局部变量按槽存放
 
-    // GC 实例用具体类 HeapGC（成员总得能构造出来，接口没法实例化）。
-    // 但**所有对外交互**——setRootTracer 的回调参数、markValue 的调用点——
-    // 一律走 IGC 接口，见下方 tracer。耦合 1 就破在这里。
-    HeapGC gc;
+    // GC 持有方式与 VMOptimized.hpp **完全同构**（技术债 #2 的教训：
+    // 这两个文件历史上分叉过一次，理由、判据、注释都要对得上）。
+    //
+    //   std::unique_ptr<IGC>，VM 自己拥有，实现由构造时注入。
+    //   1. 怎么持有：unique_ptr。裸 IGC* 会让 GC 的生死变成调用方的责任，
+    //      而 VM 有多条创建路径（Interpreter.hpp 的 initVM 被 5 处调用），
+    //      少配一次就是悬垂；引用成员则没法表达「可能没有」。
+    //   2. 析构顺序：成员 ⇒ ~VM 函数体之后才析构 GC，顺序由 C++ 规则保证。
+    //      刻意不选「Interpreter 拥有 GC、VM 持非拥有裸指针」——那条路
+    //      要靠人记住 delete vm 必须在 reset(gc) 之前。
+    //   3. 构造失败：unique_ptr 成员在构造抛异常时按逆序析构，不泄漏。
+    //      IGC 有虚析构（IAllocator.hpp:88），unique_ptr<IGC> 删派生类是对的。
+    std::unique_ptr<IGC> gc_;
 
     // 9.1 对象字段访问内联缓存（GET_FIELD/SET_FIELD/NEW_OBJECT 共用）
     PropertyCache field_cache;
@@ -119,7 +136,11 @@ private:
     std::string valueToString(const Value& val);
 
 public:
-    VM();
+    // GC 由调用方构造后移交进来（Interpreter::initVM 按 gcOptions() 选实现，
+    // 见 doc/m1e-wire-vm-to-igc.md §步骤2）。本文件因此不含选实现的分支。
+    // 刻意不给默认参数：留一个 VM() 等于留一条「忘了传 GC」的路，而那条路的
+    // 失败现场要到第一次 collect() 才出现，离犯错处几百行远。
+    explicit VM(std::unique_ptr<IGC> g);
     ~VM();
 
     void load(const uint8_t* code, size_t size);
@@ -130,6 +151,8 @@ public:
 
     bool hasError() const { return !error_message.empty(); }
     const std::string& getErrorMessage() const { return error_message; }
+
+    void adoptOnce(Object* o);
 
     void addConstant(const Value& val);
     void setFunctions(const std::vector<VMBase::FunctionEntry>& fns) override { function_table = fns; }
@@ -142,31 +165,34 @@ public:
     Value getRegister(uint8_t reg) const { return registers[reg]; }
     void setRegister(uint8_t reg, const Value& val) { registers[reg] = val; }
 
-    // 返回 HeapGC& 而不是 IGC&：Interpreter.hpp:807 有一句
-    //     GarbageCollector* g = &vmPtr->getGC();
-    // 若这里返回 IGC&，&getGC() 就是 IGC*，赋给 GarbageCollector*（=HeapGC*）
-    // 需要向下转型，那会编译不过 —— 而 Interpreter.hpp 不归本任务所有。
-    // Interpreter.hpp 迁到 IGC* 之后，这里就可以收窄成 IGC&。
-    HeapGC& getGC() { return gc; }
-    const HeapGC& getGC() const { return gc; }
+    // 返回 IGC&。改之前返回 HeapGC&（具体类型引用）——那是漏点：即使成员
+    // 换成了接口指针，返回值仍会把具体实现顺着 getGC() 泄回给调用方。
+    // 理由与 VMOptimized.hpp 的同名函数一字不差（两个文件必须一致）。
+    //
+    // 取地址得到 IGC*：Interpreter.hpp:807 的 `&vmPtr->getGC()` 因此从
+    // 那个旧别名指针变成 IGC*，那一句本轮已跟着改。
+    IGC& getGC() { return *gc_; }
+    const IGC& getGC() const { return *gc_; }
 
     // 8.5 内存上限透传
-    void setMaxHeap(size_t maxBytes) { gc.setMaxHeap(maxBytes); }
+    void setMaxHeap(size_t maxBytes) { gc_->setMaxHeap(maxBytes); }
 
     // 8.x 调试跟踪开关：开启后向 stderr 输出每条指令轨迹
     void setTrace(bool on) { trace_ = on; }
 };
 
-inline VM::VM()
-    : ip(nullptr)
+inline VM::VM(std::unique_ptr<IGC> g)
+    : gc_(std::move(g))
+    , ip(nullptr)
     , bytecode(nullptr)
     , bytecode_size(0)
     , running(false) {
+    if (!gc_) throw std::invalid_argument("VM: GC 实例为 nullptr");
     for (int i = 0; i < MAX_REGISTERS; ++i) {
         registers[i] = Value::fromNil();
     }
     // 8.1 将寄存器/调用栈/常量表注册为 GC 根，保证存活对象不被误回收。
-    gc.addRootRange(registers, MAX_REGISTERS);
+    gc_->addRootRange(registers, MAX_REGISTERS);
     //
     // ── 本回调依赖的 GC 契约（规格书 §5.3 耦合 1）────────────
     //
@@ -195,11 +221,11 @@ inline VM::VM()
     //      靠结构保证：本文件所有 markValue 调用点都在这个回调内，
     //      而回调只会被 collect() 的根遍历调用。
     //
-    // 参数类型用 IGC&（接口）而非 GarbageCollector&（具体类别名）：
+    // 参数类型用 IGC&（接口）而非具体类别名：
     // 这是耦合 1 的最后一环 —— 回调只依赖接口，换任何 GC 实现都不用改这里。
-    // 副作用是 vm/GC.hpp 里那个 `using GarbageCollector = HeapGC;`
-    // 兼容别名在本文件已无用处（Interpreter.hpp 仍在用，待其迁移后即可删除）。
-    gc.setRootTracer([this](IGC& g) {
+    // 副作用是 vm/GC.hpp 里那个旧名→HeapGC 兼容别名在本文件已无用处
+    // （test/gc_stress.cpp 仍在用，等它迁完即可删除整个 shim）。
+    gc_->setRootTracer([this](IGC& g) {
         for (auto& kv : globals) g.markValue(kv.second);
         for (Value& v : call_stack) g.markValue(v);
         for (Value& v : constants) g.markValue(v);
@@ -235,20 +261,35 @@ inline void VM::load(const std::vector<uint8_t>& code) {
     load(code.data(), code.size());
 }
 
+// M1-E 步骤 3：VM 侧唯一一处「把对象交给 GC」的入口（与 VMOptimized.hpp 的
+// adoptOnce 同构 —— 两个文件必须一致，技术债 #2 的教训）。
+//
+// 改之前这里散着 2 个直接调注册原语的调用点，其中**只有 setGlobal 带**「已挂链」
+// 判断，addConstant 没有。正确性靠人记。现在两个调用点都走这里，
+// 重复递交在递交前被挡住（next != nullptr ⇒ 已挂链，注册原语头插所以判据成立）。
+//
+// ⚠ 残留漏洞如实标注：判据看不见链表头，「该 GC 注册的第一个对象」的重复递交
+//   查不出来；彻底堵死要改 core/HeapGC.hpp 的注册原语（不在本轮权限内）。
+//   详见 doc/m1e-wire-vm-to-igc.md §步骤3 与 core/ObjectFactory.hpp:75-78。
+inline void VM::adoptOnce(Object* o) {
+    if (!o) return;
+    if (o->next != nullptr) return;   // 已挂链
+    gc_->adoptObject(o);
+}
+
 inline void VM::addConstant(const Value& val) {
     // 8.3 常量中的对象（如字符串字面量）必须在进入常量表时接入 GC 链，
     // 否则 GC 回收运行期字符串后会因常量表引用悬空指针而崩溃。
     if (val.isObject() && val.getObject()) {
-        gc.registerObject(static_cast<Object*>(val.getObject()));
+        adoptOnce(static_cast<Object*>(val.getObject()));
     }
     constants.push_back(val);
 }
 
 inline void VM::setGlobal(const std::string& name, const Value& val) {
-    if (val.isObject() && val.getObject() &&
-        static_cast<Object*>(val.getObject())->next == nullptr) {
-        // 仅注册尚未链入 GC 的对象（运行期分配的对象已自带 next 链）。
-        gc.registerObject(static_cast<Object*>(val.getObject()));
+    if (val.isObject() && val.getObject()) {
+        // 「仅递交尚未链入 GC 的对象」这条判据搬进 adoptOnce 了。
+        adoptOnce(static_cast<Object*>(val.getObject()));
     }
     globals[name] = val;
 }
@@ -825,7 +866,7 @@ inline int VM::run() {
 
             case OP_NEW_OBJECT: {
                 uint8_t dst = readByte();
-                MapObject* obj = MapObject::create(16, &gc);
+                MapObject* obj = MapObject::create(16, gc_.get());
                 registers[dst] = Value::fromObject(static_cast<void*>(obj));
                 break;
             }
@@ -873,7 +914,7 @@ inline int VM::run() {
                 int64_t cap = registers[capReg].getInt();
                 if (cap < 0) cap = 0;
                 ArrayObject* obj = ArrayObject::create(
-                    static_cast<uint32_t>(cap), &gc);
+                    static_cast<uint32_t>(cap), gc_.get());
                 registers[dst] = Value::fromObject(static_cast<void*>(obj));
                 break;
             }
@@ -904,7 +945,7 @@ inline int VM::run() {
                         if (n > 0) {
                             registers[dst] = Value::fromObject(
                                 StringObject::create(str->chars + idx,
-                                                     static_cast<uint32_t>(n), &gc));
+                                                     static_cast<uint32_t>(n), gc_.get()));
                         } else {
                             registers[dst] = Value::fromNil();
                         }
@@ -944,7 +985,7 @@ inline int VM::run() {
                         if (idx >= 0) {
                             uint32_t u = static_cast<uint32_t>(idx);
                             if (!arr->set(u, registers[valReg])) {
-                                ArrayObject* grown = ArrayObject::create(u + 1, &gc);
+                                ArrayObject* grown = ArrayObject::create(u + 1, gc_.get());
                                 for (uint32_t i = 0; i < arr->length; ++i) {
                                     grown->set(i, arr->get(i));
                                 }
@@ -999,7 +1040,7 @@ inline int VM::run() {
                 uint8_t dst = readByte();
                 std::string line;
                 std::getline(std::cin, line);
-                StringObject* obj = StringObject::create(line.c_str(), &gc);
+                StringObject* obj = StringObject::create(line.c_str(), gc_.get());
                 registers[dst] = Value::fromObject(static_cast<void*>(obj));
                 break;
             }
@@ -1010,7 +1051,7 @@ inline int VM::run() {
                 uint8_t b = readByte();
                 std::string sa = valueToString(registers[a]);
                 std::string sb = valueToString(registers[b]);
-                StringObject* obj = StringObject::create((sa + sb).c_str(), &gc);
+                StringObject* obj = StringObject::create((sa + sb).c_str(), gc_.get());
                 registers[dst] = Value::fromObject(static_cast<void*>(obj));
                 break;
             }
@@ -1071,7 +1112,7 @@ inline int VM::run() {
             case OP_MAKE_TYPE: { // 造 class 实例：空 map + 保留键 `__type`
                 uint8_t dst = readByte();
                 uint8_t nameIdx = readByte();
-                MapObject* obj = MapObject::create(4, &gc);
+                MapObject* obj = MapObject::create(4, gc_.get());
                 obj->set("__type", constants[nameIdx]);
                 registers[dst] = Value::fromObject(static_cast<void*>(obj));
                 break;
