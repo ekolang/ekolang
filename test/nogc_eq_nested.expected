@@ -1,0 +1,20 @@
+N1 len 4
+N1 id0 0
+N1 cells1 [1, 2, 3]
+N1 deep 4
+N1 tag row3
+N2 l4 [10, 11]
+N2 l4e 11
+N2 note n2
+N3 write 777
+N3 sib-untouched 1
+N3 grid 555 2
+N4 sum 843
+N5 equal true
+N5 before 0:777:1,1:10:11,2:20:21,
+N5 after 0:777:1,1:10:11,2:20:21,
+N6 v 20
+N6 k 1
+N6 mut 99 10
+N6 len 1 2
+nogc_eq_nested done

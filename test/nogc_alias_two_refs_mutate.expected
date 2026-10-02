@@ -1,0 +1,15 @@
+start a = [0, 0, 0]  b = [0, 0, 0]
+a wrote [0, 10, 0] | b reads 10
+b wrote [0, 10, 100] | a reads 100
+a wrote [0, 10, 20] | b reads 20
+b wrote [200, 10, 20] | a reads 200
+a wrote [30, 10, 20] | b reads 30
+b wrote [30, 300, 20] | a reads 300
+a wrote [30, 40, 20] | b reads 40
+b wrote [30, 40, 400] | a reads 400
+a wrote [30, 40, 50] | b reads 50
+b wrote [500, 40, 50] | a reads 500
+a wrote [60, 40, 50] | b reads 60
+b wrote [60, 600, 50] | a reads 600
+final a = [60, 600, 50]  b = [60, 600, 50]  same object -> true
+unrelated other = [1, 0, 0]  a[0] = 60

@@ -1,0 +1,5 @@
+rounds= 300  kmax= 48
+objs_checked= 14400
+len_bad= 0  stamp_bad= 0
+spill_bad= 0  str_bad= 0  canary_bad= 0
+NO_CORRUPTION_OK

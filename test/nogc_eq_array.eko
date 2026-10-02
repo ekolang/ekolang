@@ -1,0 +1,198 @@
+// ============================================================================
+// nogc_eq_array.eko —— B04 维度 1「基础等价」/ 1b 数组
+// ----------------------------------------------------------------------------
+// 阶段:**阶段 A**（`--gc=none`，arena 后端，今天就能跑）
+//       阶段 B（逃逸分析落地后的默认路径）**不需要改本文件** ——
+//       本用例测的是「两种内存策略下数组操作结果一致」，它对策略不敏感。
+//
+// 覆盖的具体风险（方案 §2 维度 1 表第 2 行）:**栈分配数组的槽位数算错**。
+//   今天的 `--gc=none` 里数组来自 arena 切块；未来的默认路径上，
+//   **不逃逸的数组要落到栈上**。那时候「槽位数」是一个必须算对的数字。
+//
+//   槽位数的定义在 `interpreter/core/Object.hpp:138`（实测校准过，见小节 2.4）:
+//       ArrayObject::slotsFor(n) = n * 2 + 4
+//   它预分配 slotsFor(n) 个**槽位**给下标写入留原地扩容的余量，于是分两种:
+//     下标 < 槽位数 → 原地扩展 length，**对象身份不变**，已有别名能看见这次写入
+//     下标 ≥ 槽位数 → 槽位不够，必须换一个新对象，**别名看不见**这次写入
+//   槽位数算错的症状是**静默损坏**，不是崩:
+//     算小了 → 明明还有余量却换对象，别名静默失效（`q = p; p[9] = v` 后 q 看不到）
+//     算大了 → 写穿到相邻栈槽 / 相邻 arena 块，**踩坏别的对象**，永不报错
+//   所以本用例把「边界在哪」直接量出来（小节 2.4），而不是只测「不崩」。
+//   不崩是不能拿来当判据的 —— 静默损坏本来就不崩。
+//
+// 两种模式下的预期:stdout **逐字节相同**。
+//   --gc=none       → arena，不回收
+//   --gc=mark-sweep → 回收。小节 2.11 的 churn 保证 collections > 0，
+//                     否则「两模式相同」只证明了「两件事都没发生」。
+//
+// 刻意**不做**（留给别的维度，避免一个用例测两件事，失败时无法归因）:
+//   ✘ 不测数组的 `==` —— 实测 `[1,2] == [1,2]` 是 **false**，数组的 `==`
+//     比的是引用身份不是内容。那是维度 4 别名可见性的地盘。
+//   ✘ 不测两个逻辑无关对象相邻分配、交替写（`nogc_alias_arena_adjacent`）。
+//   ✘ 不测 `append` 搬迁后旧别名是否悬空（`nogc_alias_append_no_move`）。
+//     本用例只记录 append 的返回值语义。
+//   ⚠ 小节 2.4 用到「别名」是**当作量槽位数的仪器**，不是测别名语义本身。
+//     槽位数没有别的可观测量（`cap()` 报的是元素数不是槽位数，已实测），
+//     「别名有没有跟着长」是唯一能读出边界的手段。
+// ============================================================================
+
+print("=== 2.1 字面量与 len ===")
+ints := [1, 2, 3, 4, 5]
+print(ints, len(ints))
+one := [42]
+print(one, len(one))
+empty := []
+print(empty, len(empty))
+
+print("=== 2.2 下标读 ===")
+print(ints[0], ints[1], ints[2], ints[3], ints[4])
+// 下标用变量 / 表达式，值必须跟着变
+i := 2
+print(ints[i], ints[i+1], ints[i-1])
+i = 4
+print(ints[i])
+// 下标嵌进表达式
+print(ints[0]+ints[4], ints[1]*ints[2])
+
+print("=== 2.3 下标写 ===")
+ints[0] = 100
+ints[4] = 500
+print(ints)
+ints[2] = ints[1] + ints[3]
+print(ints)
+j := 3
+ints[j] = 0
+print(ints)
+print("len 未因赋值而变:", len(ints))
+
+print("=== 2.4 槽位数边界(核心风险点):slotsFor(n) = n*2 + 4 ===")
+// 仪器:数组按引用语义,b 与 al 是同一个对象。
+//   b[k] = -1 原地扩展  → len(al) 跟着长 → 读回值 > n
+//   b[k] = -1 换新对象  → len(al) 停在 n       → 读回值 == n
+// 于是「第一个读回 n 的下标」= 槽位数。
+func vis(n, k) {
+  b := []
+  for q := 0; q < n; q = q + 1 { b = append(b, q) }
+  al := b
+  b[k] = 0-1
+  return len(al)
+}
+func slotcount(n) {
+  for k := n; k < 300; k = k + 1 {
+    if (vis(n, k) == n) { return k }
+  }
+  return 0-1
+}
+print("len 1  槽位数 =", slotcount(1), " 期望 1*2+4 =", 1*2+4)
+print("len 2  槽位数 =", slotcount(2), " 期望 2*2+4 =", 2*2+4)
+print("len 3  槽位数 =", slotcount(3), " 期望 3*2+4 =", 3*2+4)
+print("len 5  槽位数 =", slotcount(5), " 期望 5*2+4 =", 5*2+4)
+print("len 8  槽位数 =", slotcount(8), " 期望 8*2+4 =", 8*2+4)
+// 字面量数组与 append 攒出来的数组，槽位数必须一致
+print("字面量 [1,2,3] 写 [9] (槽内) 别名 len =", visL(9))
+print("字面量 [1,2,3] 写 [10](出槽) 别名 len =", visL(10))
+func visL(k) {
+  b := [1, 2, 3]
+  al := b
+  b[k] = 0-1
+  return len(al)
+}
+
+print("=== 2.5 越界读 → nil；越界写 → 补 nil 并增长 ===")
+// 槽内越界写不该崩、不该丢数据。
+ov := [1, 2, 3]
+print("读越界:", ov[3], ov[99], ov[0-1])
+ov[6] = 66
+print("写越界后:", ov, len(ov))
+ov[6] = 67
+print("再写同一下标:", ov, len(ov))
+
+print("=== 2.6 元素类型混装 ===")
+mixed := [1, 1.5, true, "s"]
+print(mixed, len(mixed))
+print(mixed[0], mixed[1], mixed[2], mixed[3])
+print([nil, 1])
+print(["a", "b", "c"])
+
+print("=== 2.7 嵌套数组 ===")
+grid := [[1, 2], [3, 4], [5, 6]]
+print(grid, len(grid), len(grid[0]), len(grid[2]))
+print(grid[0][1], grid[2][0])
+// 内层是同一个对象:改内层，外层跟着变（引用语义）
+grid[0][1] = 99
+grid[2][0] = 88
+print(grid)
+outer := {"k": [1, 2, 3]}
+print(outer, len(outer["k"]), outer["k"][1])
+outer["k"][1] = 99
+print(outer["k"])
+sum2d := 0
+for r := 0; r < len(grid); r = r + 1 {
+  for c := 0; c < len(grid[r]); c = c + 1 {
+    sum2d = sum2d + grid[r][c]
+  }
+}
+print("二维求和:", sum2d)
+
+print("=== 2.8 引用语义:数组传参后原地改 ===")
+// 记录基线语义,不是测它。两种模式下这里必须都是「传引用」。
+func bumpFirst(arr) {
+  arr[0] = arr[0] + 100
+  return arr[0]
+}
+base := [1, 2, 3]
+print(bumpFirst(base))
+print(base)
+
+print("=== 2.9 append ===")
+// append 返回**新**数组,原数组不动 —— 这条语义两种模式必须一致。
+c := [1, 2]
+d := append(c, 3)
+print(c, d, len(c), len(d))
+grow := []
+print("空数组 append 前:", grow, len(grow))
+grow = append(grow, 7)
+grow = append(grow, 8)
+grow = append(grow, 9)
+print("三次 append 后:", grow, len(grow))
+print(append([], 1))
+print(append([1, 2], "s"))
+tail := [0, 0]
+tail = append(tail, 0)
+tail[2] = 5
+tail = append(tail, 6)
+print(tail, len(tail))
+
+print("=== 2.10 切片 ===")
+// 切片是**新**数组（拷贝），改它不影响原数组。
+src := [1, 2, 3, 4, 5]
+sl := src[1:3]
+print(src[1:3], sl, len(sl))
+sl[0] = 42
+print("改切片后 原:", src, " 切片:", sl)
+print("整段与省略端:", src[:], src[:2], src[3:])
+
+print("=== 2.11 churn:反复建数组 / 改下标 / 攒校验和 ===")
+// 每轮分配 1 个 3 槽数组 + 1 个 2×2 嵌套结构。
+// 迭代次数与 HeapGC 的 1MB 阈值有关（core/HeapGC.hpp:424 DEFAULT_THRESHOLD，
+// 每次回收后阈值翻倍 `:356`）:3000+2000 次时只分配 1.5MB，恰好擦着阈值过,
+// 回收次数只有 1,余量太小。现取 14000+9000（实测 6732184 字节 ≈ 6.7MB，collections=6）。
+// 校验和 = Σ 4i+4 (i=0..N-1) = 2N² + 2N
+sum := 0
+for t := 0; t < 14000; t = t + 1 {
+  row := [t, t+1, t+2]
+  row[1] = row[1] * 2
+  sum = sum + row[0] + row[1] + row[2]
+}
+print("churn sum", sum)
+// 嵌套 churn:每轮建 2×2 再改一个格子
+// 校验和 = Σ 4i+7 = 2N² + 5N
+nsum := 0
+for t := 0; t < 9000; t = t + 1 {
+  pair := [[t, t+1], [t+2, t+3]]
+  pair[1][0] = pair[1][0] + 1
+  nsum = nsum + pair[0][0] + pair[0][1] + pair[1][0] + pair[1][1]
+}
+print("churn nested sum", nsum)
+
+print("=== 2.12 完成 ===")

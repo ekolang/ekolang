@@ -1,0 +1,36 @@
+ctl_got 1
+ctl_pass 1
+ctl_arr_got 1
+ctl_arr_pass 1
+shadow_scalar_inner 2
+shadow_scalar_outer 2
+shadow_array_pre [1, 2, 3]
+shadow_array_inner_len 1
+shadow_array_outer_len 1
+shadow_array_outer [100]
+shadow_nested_pre L1
+shadow_nested_mid_pre L2
+shadow_nested_deepest L3
+shadow_nested_mid L3
+shadow_nested_outer L3
+fresh_block_inner_len 4
+fresh_block_outer [1, 2, 3]
+func_same_inner IN
+func_same_outer IN
+func_fresh_inner FRESH
+func_fresh_outer OUT
+global_before GLOBAL
+global_inside LOCAL
+global_after LOCAL
+shadow_map_pre [1, 2, 3]
+shadow_map_inner_len 1
+shadow_map_outer_len 1
+shadow_map_outer_k nil
+shadow_type_pre aaa
+shadow_type_inner_len 2
+shadow_type_outer_len 2
+leak_count 7
+noleak_count 2
+digest 142
+KNOWN_DEFECT block_scope_no_shadow
+SHADOW_OK

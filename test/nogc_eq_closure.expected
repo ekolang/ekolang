@@ -1,0 +1,22 @@
+K1 3 6 100
+K2 11 12 13
+K3 [31, 2, 303]
+K4 len 2 b 2 c 3 a nil
+K5 get 12 n 12
+K6 11 21 31
+K7 0 0 7
+K7 1 100 7
+K7 2 200 7
+K7 3 300 7
+K8 in-else 22 0
+K8 in-if 11 1
+K8 in-else 22 2
+K9 [1, 2, 3, 4] v [9, 8]
+K9 junklen 3000
+K9 [1, 2, 3, 4] v [9, 8]
+K10 15 75 380
+K11 r 3
+K11 q 2
+K11 p 1
+K12 120 3628800
+nogc_eq_closure done

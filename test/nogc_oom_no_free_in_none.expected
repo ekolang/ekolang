@@ -1,0 +1,5 @@
+prot= 1200  churn_rounds= 600  churn_per= 60
+churn_objs= 36000
+early_bad= 0  late_bad= 0
+checksum= 720600
+PROT_INTACT_OK

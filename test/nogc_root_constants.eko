@@ -1,0 +1,86 @@
+// ============================================================================
+// nogc_root_constants.eko — B04 维度 6「常驻对象」/ 常量池对象活到末尾
+// ----------------------------------------------------------------------------
+// 阶段 A（--gc=none 与 --gc=mark-sweep 下 stdout 必须逐字节相同）
+//
+// 覆盖的具体风险：VMOptimized.hpp:100 `std::vector<Value> constants`
+// 与 globals 是**并列的根集合**。GC 侧标记时必须把 constants 里的对象
+// 也当根（doc/GC-LIBRARY-REFACTOR-SPEC.md:140 明确列了
+// `for (auto& kv : globals) g.markValue(kv.second);` 这一路，constants 同理）。
+//
+// arena 侧的风险更隐蔽：常量池里的对象是**进程启动时**就分配好的，
+// 后面程序跑几万次 bump 分配。如果常量对象和后续 arena 块算在了同一段地址
+// 区间、或 arena 的「已用/空闲」边界记账把常量区当成了可复用块，
+// 那么常量就会被后续分配**覆盖** —— 而常量是被反复引用的，
+// 一旦被改写，字符串比较 / map 键查找会集体出错，且不报任何错。
+//
+// 因此本用例的判据是：**同一个常量被引用几百次之后，内容仍逐字节正确**。
+// 若常量被覆盖，末尾的 len/比较会立刻对不上。
+//
+// 语法实测：字符串字面量进常量池（addStringConstant），`==` 比较字符串内容。
+// ============================================================================
+
+// 反复引用的常量字符串。放在顶层，确保它进 constants 而不是局部寄存器。
+var g_label = "root-constant-alpha"
+
+// 常量在循环里被反复引用（每轮：读一次、比较一次、取 len 一次）。
+func use_constant_heavily(n) {
+    var hits = 0
+    var acc = 0
+    var i = 0
+    while (i < n) {
+        if (g_label == "root-constant-alpha") {
+            hits = hits + 1
+        }
+        acc = acc + len(g_label)
+        i = i + 1
+    }
+    return [hits, acc]
+}
+
+// 第二个常量：证明「多个常量」不是只有第一个被登记为根。
+var g_label2 = "root-constant-beta"
+
+func use_second_constant() {
+    var acc = 0
+    var i = 0
+    while (i < 100) {
+        acc = acc + len(g_label2)
+        i = i + 1
+    }
+    return acc
+}
+
+// ── 先把常量用掉（产生大量引用）──
+var r1 = use_constant_heavily(500)
+print("hits", r1[0])
+print("acc", r1[1])
+print("second", use_second_constant())
+
+// ── 再做一次大分配，制造「常量区可能被后续 bump 覆盖」的条件 ──
+func churn(n) {
+    var keep = [0]
+    var i = 0
+    while (i < n) {
+        var tmp = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        keep = tmp
+        i = i + 1
+    }
+    return keep
+}
+
+var junk = churn(20000)
+print("junk_len", len(junk))
+
+// ── 末尾再读常量：若它被覆盖，下面两行必然对不上 ──
+print("len1", len(g_label))
+print("len2", len(g_label2))
+print("eq1", g_label == "root-constant-alpha")
+print("eq2", g_label2 == "root-constant-beta")
+print("label", g_label)
+print("label2", g_label2)
+
+// 用常量做 map 键：被覆盖的字符串会让键查找失败（读到 nil）
+var m = {}
+m[g_label] = 42
+print("map_lookup", m["root-constant-alpha"])

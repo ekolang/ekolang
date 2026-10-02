@@ -1,0 +1,5 @@
+cells= 30000
+checksum= 449985000
+len_bad= 0  order_bad= 0
+spill_bad= 0  hi_bad= 0
+ADJACENT_NO_OVERLAP_OK

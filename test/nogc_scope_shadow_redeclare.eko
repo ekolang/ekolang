@@ -1,0 +1,287 @@
+// ============================================================================
+// nogc_scope_shadow_redeclare.eko
+// B04 维度 2「作用域边界」—— 同名 `:=` 在块级 / 函数级 / 全局级的写穿行为
+// ============================================================================
+//
+// 阶段 A（--gc=none 与 --gc=mark-sweep 两种模式 stdout 必须逐字节相同）
+//
+// 覆盖的风险（方案 §2 维度 2 第 2 行「遮蔽后栈槽复用错位」）：
+//   内层 `x :=` 与外层同名时，如果编译器给内层分配了**另一个**槽，两层各写各的，
+//   看起来没问题；但一旦某条路径算错槽号，就会出现「内层写坏外层」
+//   「外层读出内层的值」这类**静默错位**。本用例把当前真实行为固定下来。
+//
+// ============================================================================
+// ⚠ 这是**已知缺陷的自觉表征**，不是对正确行为的断言
+// ============================================================================
+//
+// 末尾的 `KNOWN_DEFECT block_scope_no_shadow` 就是显式标记。
+// 如果有人修好了块级作用域（让内层 `:=` 新建槽），本用例**必须变红**，
+// 而且那是对的变红 —— 修好了就该显式改 golden，而不是让门禁悄悄继续绿。
+// 同理，如果哪条路径算错了槽号，这里也会变红，只是原因不同。
+//
+// 根因（读码定位，非推导）：
+//   `interpreter/compiler/Compiler.hpp:2419 parseBlock()`
+//   —— 它**完全不碰 `scope`**：没有 push、没有 pop、没有新建 locals 表。
+//   于是「块」在字节码生成期根本不是一个作用域，`scope.locals` 是整个函数
+//   一张平表。
+//   块内的 `x := expr` 走 `parseShortVarDecl` → `storeToName`（:2509）
+//   → `resolveStoreTarget`（:2484），而它第一步就是 `lookupLocal(name)`（:2485），
+//   外层 x 早就在这张平表里，于是直接 `return 0`（STORE_LOCAL 同一个槽），
+//   **永远不会走到 `declareLocal`**。
+//   对照 `SemanticAnalyzer.hpp:1085`：语义分析阶段是有作用域层的
+//   （`current_scope->declare`），所以块内**换个名字**能通过、块外**读不到**
+//   （`变量 'y' 未声明`）；只有「同名」这一档在字节码侧漏掉了。
+//
+// ── 本轮实测修正了旧注释里的一个错误结论 ──────────────────────────────────
+//
+// 旧注释断言「嵌套 func 是真作用域，所以遮蔽语义在函数层是成立的」。
+// **实测不成立。** 函数级同样写穿，只是走的是另一条分支：
+//   `resolveStoreTarget` 里 `lookupLocal` 在内层函数的新 scope 上查不到，
+//   于是落到 `:2490` 的 `lookupInChain` → `addUpvalue` → STORE_UPVALUE，
+//   写的是**外层那个槽**。所以 `a := "IN"` 在内层函数里也是覆盖外层，
+//   不是遮蔽。函数级与块级的差别只在「通过哪条指令写穿」，不在「是否写穿」。
+// 另一条独立路径：顶层声明的名字进了 `globalNames_`（:2497），
+// 所以函数里 `g := "LOCAL"` 是 STORE_GLOBAL，直接改全局。
+//
+// 三条写穿路径，全部在本用例里被钉住：
+//   块级同名 → STORE_LOCAL 同槽（Compiler.hpp:2485）
+//   函数级同名 → STORE_UPVALUE 写外层槽（Compiler.hpp:2490-2495）
+//   全局同名 → STORE_GLOBAL 改全局（Compiler.hpp:2497-2499）
+//
+// ── 判据为什么不能只是 print ─────────────────────────────────────────────
+//
+// 单纯 `print("scalar-outer", x)` 被 golden 钉住，确实能挡住「行为变了」。
+// 但它挡不住「判据本身变成死代码」：把 `x` 换成一个恒定的新数组，
+// print 照旧、门禁照绿。所以每个场景都额外累一个**计数器**，
+// 并且写成 `if (cond) { leak = leak + 1 } else { noleak = noleak + 1 }`
+// —— 检查和它的计数器在同一条语句里，删不掉其中一个。
+//
+// ── 计数器机制的自证（阳性 + 阴性对照）────────────────────────────────────
+//
+// `ctl_got / ctl_pass` 用同一套 `if/else` 形状，两个分支各触发一次。
+// 没有它，「leak_count 恒为 0」与「leak_count 正常工作」在干净仓库上无法区分。
+//
+// ============================================================================
+
+leak_count := 0
+noleak_count := 0
+
+// ── 对照组 0：计数机制自身是活的 ────────────────────────────────────────
+//
+// 同一个 `if (cond) { got++ } else { pass++ }` 形状，条件一次真一次假。
+// got=1 / pass=1 说明两个分支都被走到、且比较结果真的被读了。
+ctl := "OUT"
+ctl = "IN"
+ctl_got := 0
+ctl_pass := 0
+if (ctl == "IN") { ctl_got = ctl_got + 1 } else { ctl_pass = ctl_pass + 1 }
+ctl2 := "OUT"
+if (ctl2 == "IN") { ctl_got = ctl_got + 1 } else { ctl_pass = ctl_pass + 1 }
+print("ctl_got", ctl_got)
+print("ctl_pass", ctl_pass)
+
+// 数组形状的对照：证明下标比较也能被读到。
+ctl_arr := [1, 2, 3, 4]
+ctl_arr[1] = 99
+ctl_arr_got := 0
+ctl_arr_pass := 0
+if (ctl_arr[1] != 2) { ctl_arr_got = ctl_arr_got + 1 } else { ctl_arr_pass = ctl_arr_pass + 1 }
+if (ctl_arr[2] != 3) { ctl_arr_got = ctl_arr_got + 1 } else { ctl_arr_pass = ctl_arr_pass + 1 }
+print("ctl_arr_got", ctl_arr_got)
+print("ctl_arr_pass", ctl_arr_pass)
+
+// ── 场景 1：块级同名，标量 ──────────────────────────────────────────────
+//
+// 预期缺陷：内层 `x := 2` 写穿外层槽，退出块后外层读到 2（不是 1）。
+// 返回值是「本场景实际校验到的数值之和」，让这一段本身也对 golden 有贡献。
+func shadow_scalar() {
+    x := 1
+    {
+        x := 2
+        print("shadow_scalar_inner", x)
+    }
+    print("shadow_scalar_outer", x)
+    if (x == 2) { leak_count = leak_count + 1 } else { noleak_count = noleak_count + 1 }
+    return x
+}
+
+// ── 场景 2：块级同名，数组 ──────────────────────────────────────────────
+//
+// 预期缺陷：内层 `x := [9]` 把外层槽整个换掉，于是外层长度从 3 变成 1，
+// 且外层 `x[0] = 100` 写进的是内层那个对象（打出 [100]，不是 [100, 2, 3]）。
+func shadow_array() {
+    x := [1, 2, 3]
+    // 「写穿之前」的基线也钉住：没有它，把外层初值从 [1,2,3] 改成 [1,2]
+    // 在输出上完全看不出来（本场景只观测 len==1，写穿前后都成立）。
+    print("shadow_array_pre", x)
+    {
+        x := [9]
+        print("shadow_array_inner_len", len(x))
+    }
+    print("shadow_array_outer_len", len(x))
+    x[0] = 100
+    print("shadow_array_outer", x)
+    if (len(x) == 1) { leak_count = leak_count + 1 } else { noleak_count = noleak_count + 1 }
+    return len(x) + x[0]
+}
+
+// ── 场景 3：块级同名，三层嵌套 ──────────────────────────────────────────
+//
+// 预期缺陷：最内层写什么，退出两层之后外层读出来还是最内层的值。
+// 这条排除了「只有一层会漏」的解释 —— 漏的是槽，不是层数。
+// 三层嵌套。每层都在「下一层跑之前」先读一次自己的 x，
+// 这样「哪一层开始漏」是逐层可观测的，而不是只有最终值。
+// 若只打最终值，中层是否写穿与最内层是否写穿会给出同一个结果
+// （最内层本来就会把同一个槽覆盖掉），中层就成了不可观测的死环节。
+func shadow_nested() {
+    x := "L1"
+    print("shadow_nested_pre", x)
+    {
+        x := "L2"
+        print("shadow_nested_mid_pre", x)
+        {
+            x := "L3"
+            print("shadow_nested_deepest", x)
+        }
+        print("shadow_nested_mid", x)
+    }
+    print("shadow_nested_outer", x)
+    if (x == "L3") { leak_count = leak_count + 1 } else { noleak_count = noleak_count + 1 }
+    return len(x)
+}
+
+// ── 场景 4（阴性对照）：块内**不同名** ───────────────────────────────────
+//
+// 这一条必须**不**写穿。块内 `y` 是新槽，外层 x 不受影响。
+// 有了它，场景 1/2/3 的写穿才是「同名才漏」而不是「块一律写穿」。
+// 同时它也钉住语义分析侧的行为：y 在块外不可见（那条由
+// nogc_scope_exit_unreachable 负责报「变量 'y' 未声明」）。
+func fresh_in_block() {
+    x := [1, 2, 3]
+    {
+        y := [7, 7, 7, 7]
+        print("fresh_block_inner_len", len(y))
+        y[0] = 55
+    }
+    print("fresh_block_outer", x)
+    if (len(x) == 3) { noleak_count = noleak_count + 1 } else { leak_count = leak_count + 1 }
+    return x[0] + len(x)
+}
+
+// ── 场景 5：函数级同名（**旧注释结论被本条实测推翻**）────────────────────
+//
+// 预期缺陷：内层函数里 `a := "IN"` 走 STORE_UPVALUE 写外层槽，
+// 函数返回后外层 a 变成 "IN"。与块级同样写穿，只是指令不同。
+func func_same_name() {
+    a := "OUT"
+    func inner() {
+        a := "IN"
+        print("func_same_inner", a)
+    }
+    inner()
+    print("func_same_outer", a)
+    if (a == "IN") { leak_count = leak_count + 1 } else { noleak_count = noleak_count + 1 }
+    return len(a)
+}
+
+// ── 场景 6（阴性对照）：函数内不同名 ─────────────────────────────────────
+//
+// 与场景 4 配对：函数级也只在「同名」时写穿。inner 里的 yy 是新局部槽，
+// 外层 a 不受影响。
+func func_fresh_name() {
+    a := "OUT"
+    func inner() {
+        yy := "FRESH"
+        print("func_fresh_inner", yy)
+    }
+    inner()
+    print("func_fresh_outer", a)
+    if (a == "OUT") { noleak_count = noleak_count + 1 } else { leak_count = leak_count + 1 }
+    return len(a)
+}
+
+// ── 场景 7：全局同名（第三条写穿路径）───────────────────────────────────
+//
+// 顶层 `g := "GLOBAL"` 进了 `globalNames_`（Compiler.hpp:2497），
+// 于是函数里的 `g := "LOCAL"` 是 STORE_GLOBAL，直接改全局。
+// 三个阶段各读一次，把「改之前 / 改之中 / 改之后」都钉住 ——
+// 只打改之后的值的话，「函数内同名声明意外改了全局」和
+// 「全局本来就等于那个值」无法区分。
+g := "GLOBAL"
+
+func global_before() {
+    print("global_before", g)
+    return len(g)
+}
+
+func global_write() {
+    g := "LOCAL"
+    print("global_inside", g)
+    return len(g)
+}
+
+func global_after() {
+    print("global_after", g)
+    if (g == "LOCAL") { leak_count = leak_count + 1 } else { noleak_count = noleak_count + 1 }
+    return len(g)
+}
+
+// ── 场景 8：块级同名，map 根 ────────────────────────────────────────────
+//
+// 预期缺陷：内层换掉整个 map，外层长度从 3 变 1，且外层 `m["k"]` 变 nil。
+// 「读不到」和「读到垃圾」是两种不同的损坏，分别由本条和场景 9 覆盖。
+func shadow_map() {
+    m := {"k": [1, 2, 3]}
+    print("shadow_map_pre", m["k"])
+    {
+        m := {"z": [9]}
+        print("shadow_map_inner_len", len(m))
+    }
+    print("shadow_map_outer_len", len(m))
+    print("shadow_map_outer_k", m["k"])
+    if (len(m) == 1) { leak_count = leak_count + 1 } else { noleak_count = noleak_count + 1 }
+    return len(m)
+}
+
+// ── 场景 9：块级同名，类型被换掉 ────────────────────────────────────────
+//
+// 外层是 string、内层是 array。「类型不同」时写穿表现为外层被换成内层的值，
+// 读出来的 len 变成 2 而不是 3。这条与场景 2 合起来覆盖两种表现形态：
+// 同类型表现为就地覆盖，异类型表现为整体替换。
+func shadow_type_change() {
+    s := "aaa"
+    print("shadow_type_pre", s)
+    {
+        s := [1, 2]
+        print("shadow_type_inner_len", len(s))
+    }
+    print("shadow_type_outer_len", len(s))
+    if (len(s) == 2) { leak_count = leak_count + 1 } else { noleak_count = noleak_count + 1 }
+    return len(s)
+}
+
+// ── 汇总 ────────────────────────────────────────────────────────────────
+
+digest := 0
+digest = digest + shadow_scalar()
+digest = digest + shadow_array()
+digest = digest + shadow_nested()
+digest = digest + fresh_in_block()
+digest = digest + func_same_name()
+digest = digest + func_fresh_name()
+digest = digest + global_before()
+digest = digest + global_write()
+digest = digest + global_after()
+digest = digest + shadow_map()
+digest = digest + shadow_type_change()
+
+// leak_count 预期 7（场景 1,2,3,5,7,8,9）；noleak_count 预期 2（场景 4,6）。
+// 把计数也并进 digest：删掉任何一个场景，两处都会变。
+digest = digest + leak_count
+digest = digest + noleak_count
+
+print("leak_count", leak_count)
+print("noleak_count", noleak_count)
+print("digest", digest)
+print("KNOWN_DEFECT block_scope_no_shadow")
+print("SHADOW_OK")

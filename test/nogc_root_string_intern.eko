@@ -1,0 +1,96 @@
+// ============================================================================
+// nogc_root_string_intern.eko — B04 维度 6「常驻对象」/ 字符串驻留表归属
+// ----------------------------------------------------------------------------
+// 阶段 A（--gc=none 与 --gc=mark-sweep 下 stdout 必须逐字节相同）
+//
+// 覆盖的具体风险：**字符串驻留表（intern table）在 arena 下归谁所有**。
+//
+// 驻留表的语义前提是「同内容字符串共享同一个 StringObject」。
+// 一旦驻留表在 arena 下把一个已驻留字符串**重新分配**了一份新对象，
+// 或者反过来 —— 把某个临时字符串错误地登记成驻留 ——
+// 就会出现两种后果：
+//   1. 键查找失配：m["alpha"] 写入用的是对象 A，取出用对象 B，字符串比较
+//      若退化成指针比较就读到 nil（静默错误，不崩）。
+//   2. 驻留表本身成为悬挂引用：它持有的一批 StringObject 若被 arena
+//      后续分配覆盖，表里的 key 全变垃圾。
+//
+// 所以本用例的判据覆盖三件事：
+//   a) 同内容字符串反复做 map 键，**必须命中同一个条目**（len 不增长）
+//   b) 驻留串在几千次分配压力之后内容仍正确
+//   c) 内容相同但运行时构造的字符串（拼接出来的）也能命中同一个条目
+//      —— 这一条专门区分「真驻留」与「碰巧相等」
+//
+// 语法实测：`==` 比较字符串**内容**；map 键接受任意字符串表达式；
+// `len` 对字符串返回字符数。字符串拼接走 StringObject::create。
+// ============================================================================
+
+// ── 驻留串，反复作为 map 键 ──
+var g_key = "intern-key-alpha"
+
+// 用拼接构造出的**内容相同**字符串：它不是字面量，
+// 因此一定走 StringObject::create，能区分「驻留」与「碰巧相等」。
+func make_same_key() {
+    return "intern-" + "key-" + "alpha"
+}
+
+var g_map = {}
+
+// ── 阶段 1：同一个键写 200 次，len 必须恒为 1 ──
+// 若驻留失效，每次 put 都会新增一个条目，len 会涨到 200。
+func hammer_same_key(n) {
+    var i = 0
+    while (i < n) {
+        g_map[g_key] = i
+        i = i + 1
+    }
+    return len(g_map)
+}
+
+print("after_hammer", hammer_same_key(200))
+
+// ── 阶段 2：不同键，确认 map 本身工作正常（对照组）──
+func put_many(n) {
+    var i = 0
+    while (i < n) {
+        g_map["k" + i] = i * 2
+        i = i + 1
+    }
+    return len(g_map)
+}
+print("after_many", put_many(8))
+
+// ── 阶段 3：大分配压力 ──
+func churn(n) {
+    var keep = [0]
+    var i = 0
+    while (i < n) {
+        var tmp = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+        keep = tmp
+        i = i + 1
+    }
+    return keep
+}
+
+var junk = churn(20000)
+print("junk_len", len(junk))
+
+// ── 阶段 4：末尾校验驻留表仍然完好 ──
+print("key_len", len(g_key))
+print("eq_literal", g_key == "intern-key-alpha")
+print("eq_built", g_key == make_same_key())
+
+// 用拼接串（另一个对象，内容相同）查表 —— 必须命中
+print("lookup_literal", g_map["intern-key-alpha"])
+print("lookup_built", g_map[make_same_key()])
+
+// 反例对照：一个**没有**被写过的键必须读到 nil。
+// 这一行防止「查什么都返回非 nil」这种被前几行掩盖的错误。
+print("lookup_missing", g_map["intern-key-zzz"])
+
+// 逐个确认阶段 2 写入的键都在（避开 range —— map 遍历顺序不确定）
+print("k0", g_map["k0"], "k3", g_map["k3"], "k7", g_map["k7"])
+
+// 把驻留串再当一次新 map 的键，末尾读回
+var m2 = {}
+m2[g_key] = "kept"
+print("m2", m2["intern-key-alpha"], len(m2))

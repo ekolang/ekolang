@@ -1,0 +1,8 @@
+before      q[3] = 40
+after p[3]=4   q[3] = 4
+after q[0]=111 p[0] = 111
+identity p == q -> true
+q as a whole = [111, 20, 30, 4, 50]
+map alias: m[v] after n[v]=99 -> 99
+map identity m == n -> true
+control: fresh r[3] = 40  r == q -> false

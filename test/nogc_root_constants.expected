@@ -1,0 +1,11 @@
+hits 500
+acc 9500
+second 1800
+junk_len 10
+len1 19
+len2 18
+eq1 true
+eq2 true
+label root-constant-alpha
+label2 root-constant-beta
+map_lookup 42

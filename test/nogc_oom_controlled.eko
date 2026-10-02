@@ -1,0 +1,112 @@
+// ============================================================================
+// nogc_oom_controlled —— 维度 5 / arena 耗尽
+// ============================================================================
+// 阶段:A(`--gc=none` 可跑;本文件不 import "gc")
+//
+// ── 覆盖的具体风险 ──────────────────────────────────────────────────────────
+// 维度 5 的总纲:「要求**受控 OOM,不是段错误**」。
+// 派单里记的现状缺陷是「gc_oom.eko 在 VM 下实测 rc=0xC00000FD(栈溢出)」——
+// **实测无法复现**,见 doc/b04-d5-arena-findings.md §1。但「受控 OOM」这件事
+// 本身是**可以做到的**,而且已经做到,所以这一条改成钉住「通往受控 OOM 的那条路
+// 在正常分配量下不产生损坏」,把 OOM 断言交给能传参的运行器。
+//
+// ── 为什么是「链表」这个形状 ────────────────────────────────────────────────
+// 每一层 `a[0] = chain` 把整条链串起来 ⇒ **全部可达,一个都回收不掉**。
+// 这正是「内存只增不减」在两种策略下都会遇到的形状,也是唯一能确定性地
+// 逼近 OOM 而不依赖系统内存状况的形状(实测:同一程序在 mark-sweep 与
+// `--gc=none` 下 bytes_freed 都远小于分配总量,见 findings §4)。
+//
+// ── 本用例在门禁里断言什么 / 不断言什么 ────────────────────────────────────
+// 收口清单 E14:本文件原先**不断言 OOM** 却打印 `OOM_CONTROLLED_OK`,
+// 那个 token 名与它实际断言的东西不符 —— 是误导性标签,比缺断言更糟。
+// 现已改名 `CHAIN_INTACT_OK`,名字只描述它真正断言的那件事。
+//
+// 断言分两层,分属两个文件,不要混:
+//
+//   [数据层] 就是本文件。建一条 60000 层的链(约 24.5MB,全部可达、
+//            一个都回收不掉),然后从头走到尾,逐层校验 len、标记,
+//            最后落在最初的空数组上,并累加出一个可独立复算的 stamp_sum。
+//            门禁里它跑在默认后端、要求 rc==0,比的是本文件的 .expected。
+//
+//   [stats 层 + OOM 层] 不在本文件里,在 test/run_gc_matrix.py 的
+//            `OOM_EXPECT["nogc_oom_controlled.eko"]`(2026-10-01 由另一条线
+//            落地,本文件只消费它的结论)。它分**三次独立运行**,每次只回答
+//            一个问题 —— 因为 OOM 那一次跑不完,`printGCStats()` 到不了:
+//              (1) rc==0 的那次:stdout 与 .expected 逐字节比对。
+//              (2) 不带 --max-heap 的那次:`--gc-stats` 拿
+//                  collections / bytes_freed,分后端断言
+//                  (--gc=none: collections=0; --gc=mark-sweep: collections=5)。
+//              (3) `--max-heap 8388608` 的那次:rc **必须等于约定值 1**
+//                  (不是「非零就算过」—— 非零也可能是段错 0xC0000005、
+//                  栈溢出 0xC00000FD、缺 DLL 0xC0000135),
+//                  stderr 必须匹配
+//                  `RE_RUNTIME: OutOfMemory: requested (\d+) bytes but heap
+//                   limit reached after GC`,且请求字节数落在 [1, 65536)。
+//
+// ★ 为什么 OOM 断言只能来自 runner,不能来自本文件 ——
+//   实测(2026-10-01,exe sha256 1992e8cc…0fcf79):
+//       ekoc --gc=none --max-heap 8388608 test/nogc_oom_controlled.eko
+//       → rc=1
+//         stderr = 错误 [0:0]: RE_RUNTIME: OutOfMemory: requested 408 bytes
+//                            but heap limit reached after GC
+//         stdout = <完全为空>
+//   OOM 时**stdout 一行都没有**,所以 OOM 的证据只可能来自 rc + stderr。
+//   而本文件无法自己表达「本用例期望非零退出」,也无法在语言里观测
+//   OOM 的类型:
+//     ✗ 语言**没有 try/catch**,`recover()` 是 Compiler.hpp:1252-1264 明确的
+//       编译期报错(结构性死代码),`panic()` 直接终止程序;
+//     ✗ `--max-heap` / `--gc-stats` 是 **runner 侧的命令行开关**,
+//       .eko 文件里没有任何内建能设置它们(内建清单见 core/Builtins.hpp,
+//       没有 alloc / sizeof / 任何内存尺寸查询)。
+//   所以「断言是 OutOfMemoryError 且 rc 明确」这件事,本文件**结构上做不到**,
+//   只能由 run_gc_matrix.py 做。
+//
+// ── 设计约束 ────────────────────────────────────────────────────────────────
+// 单次分配 < 65536 字节(见 nogc_oom_adjacent_no_overlap 头部与 findings §2)。
+// 每层数组 408 字节,安全。DEPTH=60000 → 约 24.5MB,单跑约 1s。
+// ============================================================================
+
+var DEPTH = 60000
+var WIDE = 10
+
+// ── 建:一条 DEPTH 层的链,每层第 0 槽指向前一层,第 5 槽写自己的创建序号 ─────
+var chain = []
+var i = 0
+while (i < DEPTH) {
+    var a = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    a[0] = chain
+    a[5] = i
+    chain = a
+    i = i + 1
+}
+
+// ── 验:从链头一路走到链尾 ──────────────────────────────────────────────────
+// 走法:`cur = cur[0]`。走到最初的 `[]`(长度 0)时停。
+// 顺序反着才对得上:最后一次创建的是链头,它的标记 = DEPTH-1。
+var cur = chain
+var steps = 0
+var stamp_bad = 0
+var shape_bad = 0
+var stamp_sum = 0
+while (steps < DEPTH) {
+    if (len(cur) != WIDE) { shape_bad = shape_bad + 1 }
+    if (cur[5] != DEPTH - 1 - steps) { stamp_bad = stamp_bad + 1 }
+    stamp_sum = stamp_sum + cur[5]
+    cur = cur[0]
+    steps = steps + 1
+}
+// 走完 DEPTH 步之后必须正好落在最初的空数组上
+if (len(cur) != 0) { shape_bad = shape_bad + 1 }
+
+print("depth=", DEPTH)
+print("walked=", steps)
+print("stamp_bad=", stamp_bad, " shape_bad=", shape_bad)
+// 手算:第 5 槽沿链依次是 DEPTH-1, DEPTH-2, …, 1, 0,和 = 60000*59999/2
+//      = 1799970000。这个数是真的走一遍累加出来的,不是印一个常量 ——
+//      「链没断且顺序没乱」需要一个能独立复算的量,印常量等于没断言。
+print("stamp_sum=", stamp_sum)
+// 收口清单 E14:原来这里打印 `OOM_CONTROLLED_OK`,但本文件从头到尾
+// 没有断言过 OOM —— 名字与实际断言的东西不符。现改名 `CHAIN_INTACT_OK`,
+// 只描述本文件真正断言的那件事(链完整无损坏)。
+// 「真的发生受控 OOM 且 rc 明确」由 run_gc_matrix.py 断言,见头部说明。
+print("CHAIN_INTACT_OK")

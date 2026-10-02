@@ -1,0 +1,123 @@
+// ============================================================================
+// nogc_oom_small_block —— 维度 5 / arena 耗尽
+// ============================================================================
+// 阶段:A(`--gc=none` 可跑;本文件不 import "gc")
+//
+// ── 覆盖的具体风险 ──────────────────────────────────────────────────────────
+// 「小块下 bump 指针边界更容易错」。arena 是一串固定大小的块,分配只在
+// 「当前块放不下」时才开新块,所以**块边界是 bump 指针唯一会走特殊分支的地方**:
+// `off = alignUp(current_->used, kAlign)` 要在跨过块尾时正确回退,
+// 下一块要从偏移 0 重新开始。块越小,这段逻辑被执行得越频繁 ——
+// 默认 16MB 的块在多数程序里一次都碰不到,64KB 的块每个程序都碰到几百次。
+//
+// 所以这个用例的全部设计目标就一句:**在尽可能多的块边界上做校验**。
+//
+// ── 本用例在门禁里怎么跑 / 64KB 下怎么跑 ───────────────────────────────────
+// 门禁 runner 不传 --gc*,所以门禁里这一跑是默认后端 + 默认 16MB 块,
+// 只跨过 2 个块边界。此时它仍然有效(30000 次相邻分配的内容完整性),
+// 但**它真正要压的「几百次跨块」需要显式传参**:
+//     ekoc --gc=none --gc-arena-size 65536 test/nogc_oom_small_block.eko
+// 那条命令归 B4.0.3 的 run_gc_matrix.py。实测 21MB / 64KB 块 = 跨 319 次
+// 块边界,见 doc/b04-d5-arena-findings.md §4。
+//
+// ── ⚠ 设计约束:单次分配必须 < 65536 字节,这不是保守,是被迫 ────────────────
+// 派单假设「把 --gc-arena-size 调到 64KB 跑同一程序」是安全的。**实测不是。**
+// 当前 ArenaAllocator 在「单次请求 > 块大小」时会开一块 capacity = want 的
+// 专用块,而 want 不保证 16 字节对齐;下一笔分配里
+// `current_->capacity - off` 于是下溢成天文数字,「放得下」判定通过,
+// 往块尾之外写 → 堆损坏。实测:数组 2046 个元素(请求 65560 字节)在 64KB
+// 块下必崩,2045 个元素(65528 字节)不崩 —— 分界正好落在 65536,见 findings §2。
+//
+// 也就是说:**只要 64KB 块下存在任何一次 >64KB 的分配,这个用例就会崩。**
+// 崩在这里是「被测缺陷暴露」而不是「用例写错了」,但一个天天崩的用例没人受用。
+// 所以本用例刻意把每个对象做成 1..37 元素的小对象(最大请求 1272 字节),
+// 让它能在 64KB 块下完整跑完 319 次跨块 —— **跨块压力照旧,专用块路径不碰。**
+// 专用块路径的缺陷由 findings §2 的复现程序单独钉,不该混进这个用例。
+//
+// ── 尺寸为什么要循环 1..37 ─────────────────────────────────────────────────
+// 相邻两次分配尺寸相同时,对齐 padding 的误差可能被下一个同尺寸分配「盖住」
+// 看不出来。尺寸在 1..37 之间循环,每个 cell 的实际占用都不同,
+// 于是「上一块的尾巴 + 对齐 padding + 下一块的头」这个三元组在 319 个
+// 边界上取了 37 种不同形状 —— 这正是能把对齐算错撞出来的条件。
+//
+// ── 断言范围 ───────────────────────────────────────────────────────────────
+// 门禁里走默认后端;压 arena 需要传 --gc=none。两种模式 stdout 逐字节相同(实测)。
+// ============================================================================
+
+var KMAX = 37
+var ROWS = 260
+var COLS = 110
+
+var len_bad = 0
+var stamp_bad = 0
+var spill_bad = 0
+var order_bad = 0
+var checksum = 0
+var cells_checked = 0
+
+// ── 建:ROW 行 × COL 列个 cell,cell 的宽度按全局序号循环取 1..KMAX ─────────
+var grid = []
+var r = 0
+while (r < ROWS) {
+    var row = []
+    var c = 0
+    while (c < COLS) {
+        var idx = r * COLS + c
+        var k = (idx % KMAX) + 1
+
+        var cell = [0]
+        var j = 1
+        while (j < k) {
+            cell = append(cell, 0)
+            j = j + 1
+        }
+        cell[0] = idx + 1
+        if (k > 1) { cell[k - 1] = idx + 1 + 1000000 }
+        row = append(row, cell)
+
+        c = c + 1
+    }
+    grid = append(grid, row)
+    r = r + 1
+}
+
+// ── 验:全部建完之后才读回(理由同相邻性用例:跨对象的覆盖发生在下一次分配时)──
+r = 0
+while (r < ROWS) {
+    var row = grid[r]
+    if (len(row) != COLS) { order_bad = order_bad + 1 }
+    // 列下标叫 v,不复用上面建库时那个 c —— 理由同
+    // nogc_oom_adjacent_no_overlap 的同名注释:同深度兄弟块里重复 `var`
+    // 同名变量会让 native 后端丢掉第二次声明,g++ 编译不过。
+    var v = 0
+    while (v < COLS) {
+        var idx = r * COLS + v
+        var k = (idx % KMAX) + 1
+        var cell = row[v]
+
+        if (len(cell) != k) { len_bad = len_bad + 1 }
+        if (cell[0] != idx + 1) { order_bad = order_bad + 1 }
+        if (k > 1) {
+            if (cell[k - 1] != idx + 1 + 1000000) { stamp_bad = stamp_bad + 1 }
+        }
+        if (k >= 3) {
+            if (cell[1] != 0) { spill_bad = spill_bad + 1 }
+        }
+        checksum = checksum + cell[0]
+        cells_checked = cells_checked + 1
+        v = v + 1
+    }
+    r = r + 1
+}
+
+print("rows=", ROWS, " cols=", COLS, " kmax=", KMAX)
+print("cells_checked=", cells_checked)
+// 手算:标记是 idx+1,idx 从 0 到 260*110-1 = 28599,和 = 28600*28601/2
+//     = 408994300。
+//     (实测第一次跑出来是 408994300,与此处一致。留这一行的原因是:
+//      注释里先写成过 409094300 —— 纯口算错,而程序是对的。
+//      .expected 与这个数不符时,**先怀疑自己算错了**,别去改 golden。)
+print("checksum=", checksum)
+print("len_bad=", len_bad, " order_bad=", order_bad)
+print("stamp_bad=", stamp_bad, " spill_bad=", spill_bad)
+print("SMALL_BLOCK_OK")

@@ -1,0 +1,128 @@
+// ============================================================================
+// nogc_oom_alloc_zero —— 维度 5 / arena 耗尽
+// ============================================================================
+// 阶段:A(`--gc=none` 可跑;本文件不 import "gc")
+//
+// ── 覆盖的具体风险 ──────────────────────────────────────────────────────────
+// IAllocator.hpp 对 size == 0 的原文契约:
+//     「必须返回一个**非空、可传给 free 的唯一指针**。不能返回 nullptr,
+//       ……但「唯一」是必须的,否则 free(0 字节) 无从判断释放的是哪一块。」
+// 「唯一」这两个字是承重的:一旦 N 次零字节分配返回同一个地址,
+// 那 N 个对象就是**同一个对象**,写一个就改掉全部。
+// ArenaAllocator 对这条的实现是「alloc(0) 按 1 字节分配」(文件头「size == 0
+// 的归一化」),所以理论上每次都拿到不同地址 —— 本用例把这个「理论」钉住。
+//
+// ── 为什么是「零长度容器」而不是 alloc(0)────────────────────────────────────
+// 语言里没有 alloc 内建、没有指针、没有地址运算符,`.eko` 写不出 `alloc(0)`。
+// 唯一能表达的零字节分配是**零长度容器**:`[]`、`""`、`{}`。
+// 诚实说明:本用例**没有**证明这些容器的底层请求字节数就是 0 —— 那需要读
+// ArenaAllocator 的统计或加 C++ 侧探针(见 doc/b04-d5-arena-findings.md §5)。
+// 本用例钉住的是这条契约的**可观测后果**,它在「零字节分配真的共用地址」时
+// 一定会响,在「容器请求字节数其实 > 0」时安静通过 —— 后者不是漏测,
+// 是这条断言的固有上限,写在这里免得后来的人以为它验得更强。
+//
+// ── 三个可观测后果,一一对应契约的三个要求 ─────────────────────────────────
+//   1. 零长度容器之间不得互相污染 → Z 个空 map 各写各的键,读回必须只看到自己的
+//      (map 是唯一「零长度但可写」的容器,所以它是这里最锐的探针;
+//       实测 `var m = {}` 每次都产生独立对象,不是常量池共享 —— 见 findings §3)
+//   2. 零长度容器的长度必须恒为 0 → 被别人的分配踩了就非 0
+//   3. 零长度分配不得与**后续**真实分配重叠 → 每个空容器后面紧跟一个
+//      真实数组 / 真实字符串,验它们是否完好
+//
+// ── 设计约束 ────────────────────────────────────────────────────────────────
+// 单次分配 < 65536 字节(原因见 nogc_oom_adjacent_no_overlap 头部与 findings §2)。
+// 本用例最大请求是 8 元素数组(344 字节),安全。
+//
+// ── 断言范围 ───────────────────────────────────────────────────────────────
+// 门禁 runner 不传 --gc*,门禁里走默认后端;真正压 arena 需要 B4.0.3 的
+// run_gc_matrix.py 传 `--gc=none`。两种模式 stdout 逐字节相同(实测,§4)。
+// 契约里「非空」「可传给 free」两条在 `.eko` 层不可观测(没有 free、没有 nullptr),
+// 只能由 C++ 侧探针覆盖 —— 见 findings §5。
+// ============================================================================
+
+var ROUNDS = 300
+var Z = 16
+var RWIDE = 8
+
+var zero_len_bad = 0
+var map_len_bad = 0
+var map_crosstalk = 0
+var real_bad = 0
+var str_bad = 0
+var pairs_checked = 0
+
+var rnd = 0
+while (rnd < ROUNDS) {
+    var earr = []
+    var estr = []
+    var emap = []
+    var rarr = []
+    var rstr = []
+    var i = 0
+
+    // ── 分配:零长度容器与真实对象严格交替 ────────────────────────────────
+    // 「交替」是刻意的:全部零长度先来、全部真实对象后来的话,零字节分配的
+    // 复用地址只会在自己内部暴露;交替才能让「零字节块压住后面的真实块」
+    // 这条路径也被走到。
+    while (i < Z) {
+        earr = append(earr, [])
+        estr = append(estr, "")
+
+        var m = {}
+        m["k"] = rnd * Z + i + 1
+        emap = append(emap, m)
+
+        var q = [0, 0, 0, 0, 0, 0, 0, 0]
+        q[0] = rnd * Z + i + 1
+        q[RWIDE - 1] = rnd * Z + i + 1 + 1000000
+        rarr = append(rarr, q)
+
+        var sv = "B"
+        var t = 1
+        while (t < RWIDE) {
+            sv = sv + "B"
+            t = t + 1
+        }
+        rstr = append(rstr, sv)
+
+        i = i + 1
+    }
+
+    // ── 验:分配全部结束后才读回 ─────────────────────────────────────────
+    i = 0
+    while (i < Z) {
+        // 后果 1:零长度容器的长度必须还是 0
+        if (len(earr[i]) != 0) { zero_len_bad = zero_len_bad + 1 }
+        if (len(estr[i]) != 0) { zero_len_bad = zero_len_bad + 1 }
+
+        // 后果 2:零长度 map 之间不得互相污染。
+        // 全部 Z 个 map 用**同一个键名** "k",值各不相同。
+        // 若零字节分配共用地址,后写的会覆盖先写的,于是除最后一个之外
+        // 全部会读到最后那个值 —— map_crosstalk 立刻等于 Z-1。
+        var mm = emap[i]
+        if (len(mm) != 1) { map_len_bad = map_len_bad + 1 }
+        if (mm["k"] != rnd * Z + i + 1) { map_crosstalk = map_crosstalk + 1 }
+
+        // 后果 3:零长度分配不得与后续真实分配重叠
+        var q = rarr[i]
+        if (len(q) != RWIDE) { real_bad = real_bad + 1 }
+        if (q[0] != rnd * Z + i + 1) { real_bad = real_bad + 1 }
+        if (q[RWIDE - 1] != rnd * Z + i + 1 + 1000000) { real_bad = real_bad + 1 }
+
+        var sv = rstr[i]
+        if (len(sv) != RWIDE) { str_bad = str_bad + 1 }
+        if (sv[0] != "B") { str_bad = str_bad + 1 }
+        if (sv[RWIDE - 1] != "B") { str_bad = str_bad + 1 }
+
+        pairs_checked = pairs_checked + 1
+        i = i + 1
+    }
+
+    rnd = rnd + 1
+}
+
+print("rounds=", ROUNDS, " z=", Z)
+print("pairs_checked=", pairs_checked)
+print("zero_len_bad=", zero_len_bad, " map_len_bad=", map_len_bad)
+print("map_crosstalk=", map_crosstalk, " real_bad=", real_bad, " str_bad=", str_bad)
+print("ALLOC_ZERO_OK")

@@ -1,0 +1,5 @@
+rounds= 300  z= 16
+pairs_checked= 4800
+zero_len_bad= 0  map_len_bad= 0
+map_crosstalk= 0  real_bad= 0  str_bad= 0
+ALLOC_ZERO_OK

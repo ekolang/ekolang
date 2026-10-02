@@ -1,0 +1,20 @@
+control_violations 252
+control_first_bad_round 1
+control_passed 0
+guard_control_violations 1
+guard_control_passed 1
+guard_negative_control_violations 0
+guard_negative_control_passed 1
+canary_low [11, 22, 33, 44, 55, 66, 77, 88]
+checksum 10000900000
+checksum_rounds 100000
+stale_array_digest 40001599980
+stale_passed_arr 799992
+stale_first_bad_round -1
+stale_map_digest 4999850001
+stale_passed_map 99999
+stale_map_first_bad_round -1
+guard_passed 200000
+guard_last_buf [599999, 100000, 100001, 100002, 100003, 100004, 100005, 699999]
+canary_high [11, 22, 33, 44, 55, 66, 77, 88]
+violations 0

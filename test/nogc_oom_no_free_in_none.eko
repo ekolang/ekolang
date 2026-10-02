@@ -1,0 +1,137 @@
+// ============================================================================
+// nogc_oom_no_free_in_none —— 维度 5 / arena 耗尽
+// ============================================================================
+// 阶段:A(`--gc=none` 可跑;本文件不 import "gc")
+//
+// ── 覆盖的具体风险 ──────────────────────────────────────────────────────────
+// 「防止『arena 偷偷回收了』这种**比不回收更糟**的行为」。
+// `--gc=none` 的语义是「分配了就不还」(NoneGC.hpp 文件头第一句)。
+// 一个偷偷做 LIFO 回退或块复用的 arena 比一个什么都不做的 arena 危险得多:
+// 用户按「我 alloc 了 10MB 就一定占 10MB」做内存预算(这正是这个策略要卖的
+// 性质),而实际占用不可预测,并且踩掉的不是内存占用而是**别人的数据**。
+//
+// ArenaAllocator 的 free() 确实有一条 LIFO 回退(只对「正好是最后一次分配」
+// 生效),所以这条契约不是空话 —— 它有真实的实现面需要钉住。
+//
+// ── 三阶段结构:这是本用例的全部意义 ────────────────────────────────────────
+//   阶段 1 建立「保护区」:P 个对象,每个写唯一标记,**全程持有**
+//   阶段 2 制造压力:大量分配远大于保护区的其它对象 ——
+//                    这正是一个会偷偷回收的分配器最想动手的时机
+//   阶段 3 重验保护区:每一个标记都必须原样还在
+// 少一个、变一个、被清零,三个症状都归这里。
+// 单阶段(建完立刻验)测不到任何东西:偷偷回收发生在**后续分配**时。
+//
+// ── 断言范围:门禁里能断言什么 / 必须传参才能断言什么 ────────────────────────
+// 派单要求断言的是 `--gc-stats` 的 `bytes_freed` 恒为 0、`collections` 恒为 0。
+// **门禁 runner(run_all_expected.py)里做不到**:它只传 `--no-cache`,
+// 不传 `--gc-stats`,只比 stdout、不看 stderr、不解析统计字段。
+//
+// 那条断言归 test/run_gc_matrix.py。实测值(2026-10-01,exe sha256
+// 1992e8cc…0fcf79),它此前在本文件头部是「实测应得」的**预测**,现换成实测:
+//
+//   --gc=none   → bytes_freed: 0        collections: 0        objects_alive: 75025
+//     默认后端   → bytes_freed: 73540336 collections: 100      objects_alive: 1727
+//
+// ★ 有区分度的是 `collections`(0 vs 100),不是 `bytes_freed` ——
+//   默认后端下 `bytes_freed` 高达 73MB,因为它**真的回收了**。
+//   所以「bytes_freed 恒为 0」这句话只在 `--gc=none` 下成立,
+//   **必须分后端写死判据**:用同一个判据套两种模式,等于把两者的差异抹掉,
+//   而那正是本用例要守的东西。
+//
+// 门禁里能断言、且本文件实际断言的是它的**数据层等价物**:
+// 「压力之后,先前建立的数据一个字节都没被改动」。
+// 这是「偷偷回收」唯一会伤害用户的东西 —— 内存占用偏多是可测量的,
+// 数据被改是静默的,所以优先钉后者。
+// 两种模式 stdout 逐字节相同(实测)。
+//
+// 末行 token 原为 `NO_FREE_IN_NONE_OK`,但本文件**无法**断言「没有 free」
+// —— 那要看 bytes_freed,而门禁里看不到它(理由如上)。该 token 同样属于
+// 收口清单 E14 点名的「误导性标签」,现改名 `PROT_INTACT_OK`,
+// 只描述本文件真正断言的那件事(保护区未被改动)。
+//
+// ── 设计约束 ────────────────────────────────────────────────────────────────
+// 单次分配 < 65536 字节(见 nogc_oom_adjacent_no_overlap 头部与 findings §2)。
+// 保护区容器 1200 个元素(请求 38488 字节),压力容器 60 个元素,均安全。
+// ============================================================================
+
+var PROT = 1200
+var PWIDE = 16
+var CHURN_ROUNDS = 600
+var CHURN_PER = 60
+var CWIDE = 8
+
+// ── 阶段 1:保护区。标记 = i+1,尾槽 = i+1+1000000 ─────────────────────────
+var prot = []
+var i = 0
+while (i < PROT) {
+    var p = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+    p[0] = i + 1
+    p[PWIDE - 1] = i + 1 + 1000000
+    prot = append(prot, p)
+    i = i + 1
+}
+
+// 阶段 1 结束时先验一遍 —— 用来区分「一开始就坏」和「被阶段 2 弄坏的」。
+// 两个计数分开报,归因时不用猜。
+var early_bad = 0
+i = 0
+while (i < PROT) {
+    var p = prot[i]
+    if (len(p) != PWIDE) { early_bad = early_bad + 1 }
+    if (p[0] != i + 1) { early_bad = early_bad + 1 }
+    if (p[PWIDE - 1] != i + 1 + 1000000) { early_bad = early_bad + 1 }
+    i = i + 1
+}
+
+// ── 阶段 2:压力。分配量远大于保护区(约 17 倍),且每次都是真实的新对象 ──────
+// 压力对象不进保护区,它们只被本轮的临时容器引用一轮就丢掉 ——
+// 「丢掉」在 arena 下不等于释放,块还在,分配量还在涨。
+var churn_objs = 0
+var n = 0
+while (n < CHURN_ROUNDS) {
+    var batch = []
+    var j = 0
+    while (j < CHURN_PER) {
+        var c = [0, 0, 0, 0, 0, 0, 0, 0]
+        c[0] = n * CHURN_PER + j + 1
+        c[CWIDE - 1] = n * CHURN_PER + j + 1 + 1000000
+        batch = append(batch, c)
+        churn_objs = churn_objs + 1
+        j = j + 1
+    }
+    // 顺手把本轮压力对象也验一遍:它们此刻仍然存活,
+    // 若有任何回收/复用的行为已经发生,这里就会响。
+    j = 0
+    while (j < CHURN_PER) {
+        var c = batch[j]
+        if (len(c) != CWIDE) { early_bad = early_bad + 1 }
+        if (c[0] != n * CHURN_PER + j + 1) { early_bad = early_bad + 1 }
+        if (c[CWIDE - 1] != n * CHURN_PER + j + 1 + 1000000) { early_bad = early_bad + 1 }
+        j = j + 1
+    }
+    n = n + 1
+}
+
+// ── 阶段 3:重验保护区。这是本用例真正要说的那句话 ─────────────────────────
+var late_bad = 0
+var checksum = 0
+i = 0
+while (i < PROT) {
+    var p = prot[i]
+    if (len(p) != PWIDE) { late_bad = late_bad + 1 }
+    if (p[0] != i + 1) { late_bad = late_bad + 1 }
+    if (p[PWIDE - 1] != i + 1 + 1000000) { late_bad = late_bad + 1 }
+    checksum = checksum + p[0]
+    i = i + 1
+}
+
+print("prot=", PROT, " churn_rounds=", CHURN_ROUNDS, " churn_per=", CHURN_PER)
+print("churn_objs=", churn_objs)
+print("early_bad=", early_bad, " late_bad=", late_bad)
+// 手算:保护区标记是 i+1,i 从 0 到 1199,和 = 1200*1201/2 = 720600。
+// 这是「保护区一个字节都没被改动」的独立可复算凭证。
+print("checksum=", checksum)
+// 「bytes_freed 恒为 0 / collections 恒为 0」这条断言归 run_gc_matrix.py,
+// 本文件看不到 stats(理由见头部)。所以这个 token 只描述本文件断言的那件事:
+// 保护区一个字节都没被改动。
+print("PROT_INTACT_OK")

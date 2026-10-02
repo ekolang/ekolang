@@ -1,0 +1,168 @@
+// nogc_eq_ctrlflow — 维度 1「基础等价」:if/while/for/switch 全分支
+//
+// 阶段 A(`--gc=none` 今天就能跑;本文件不 import "gc",两种模式同一份源码)。
+//
+// 覆盖的具体风险:控制流改变逃逸判定的作用域边界。
+//   逃逸分析是**控制流敏感**的:同一个 `x := [1,2,3]`,写在函数体
+//   顶层、写在 if 分支里、写在循环体里、被 continue 跳过、被 break
+//   带走、被 switch 的某个 case 选中 —— 得到的「这块内存活多久」
+//   的答案可能完全不同。
+//   判据必须落在**跨控制流边界的对象**上:
+//     - 对象在分支里建,在分支外读(逃逸边界跨越 {} 的结尾)
+//     - 对象在循环里建,循环结束后读(逃逸边界跨越迭代)
+//     - continue / break 让某条路径上的对象「建了但没用上」
+//     - switch 命中不同 case,逃逸判定走不同分支
+//   本文件用「同一个数组被多个控制流路径访问」来钉这些边界。
+
+// ---- 1. if / else if / else:三路都走 ----
+func pick(n) {
+    if (n < 0) {
+        return "neg"
+    } else if (n == 0) {
+        return "zero"
+    } else {
+        return "pos"
+    }
+}
+print("C1", pick(-5), pick(0), pick(5))
+
+// ---- 2. 分支内建对象,分支外读:逃逸边界跨 {} ----
+func branchEscape(n) {
+    if (n > 0) {
+        a := [n, n + 1, n + 2]
+        print("C2 in-if", a[2])
+    } else {
+        a := [-n, 0, n]
+        print("C2 in-else", a[0])
+    }
+    // 分支外不再触碰 a —— 建了、用完、丢弃
+    print("C2 after-branch")
+}
+branchEscape(3)
+branchEscape(-3)
+
+// ---- 3. 对象跨分支存活:同一个名字在两个分支都被赋值,分支外可读 ----
+func survive(n) {
+    v := [0, 0, 0]
+    if (n > 0) {
+        v[0] = n
+    } else {
+        v[0] = -n
+    }
+    v[1] = v[0] * 2
+    v[2] = v[1] + 1
+    return v
+}
+print("C3", survive(4), survive(-4))
+
+// ---- 4. while + break / continue:部分迭代建的对象 ----
+w := []
+i := 0
+while (i < 8) {
+    i = i + 1
+    if (i == 2) { continue }
+    if (i == 6) { break }
+    w = append(w, [i, i * i])
+}
+print("C4 len", len(w))
+print("C4 w", w)
+print("C4 i-after-break", i)
+
+// ---- 5. 三段式 for:循环体内分配,循环外读全部结果 ----
+sq := []
+for k := 0; k < 6; k = k + 1 {
+    t := [k, k * k]
+    if (k == 3) { continue }
+    sq = append(sq, t)
+}
+print("C5", sq)
+
+// ---- 6. 嵌套 for + break 只跳内层 ----
+pairs := []
+for x := 0; x < 3; x = x + 1 {
+    for y := 0; y < 4; y = y + 1 {
+        if (y == 2) { break }
+        pairs = append(pairs, [x, y])
+    }
+}
+print("C6", pairs)
+
+// ---- 7. switch 全分支命中 ----
+func grade(n) {
+    switch (n) {
+    case 1:
+        return "one"
+    case 2:
+        return "two"
+    case 3:
+        return "three"
+    default:
+        return "many"
+    }
+}
+print("C7", grade(1), grade(3), grade(99))
+
+// ---- 8. switch 命中不同 case,被捕获对象的读出路径不同 ----
+func viaCase(n) {
+    out := [0, 0]
+    switch (n) {
+    case 0:
+        s0 := [10, 20]
+        out[0] = s0[0]
+        out[1] = s0[1]
+    case 1:
+        s1 := [30, 40]
+        out[0] = s1[1]
+        out[1] = s1[0]
+    default:
+        s2 := [50, 60]
+        out[0] = s2[0] + s2[1]
+        out[1] = 0
+    }
+    return out
+}
+print("C8", viaCase(0), viaCase(1), viaCase(2))
+
+// ---- 9. 嵌套 switch ----
+a := 1
+b := 2
+switch (a) {
+case 1:
+    switch (b) {
+    case 2:
+        print("C9 hit")
+    default:
+        print("C9 inner-miss")
+    }
+default:
+    print("C9 outer-miss")
+}
+
+// ---- 10. 循环 + switch + continue 组合 ----
+hit := []
+for n := 0; n < 6; n = n + 1 {
+    switch (n) {
+    case 0:
+        continue
+    case 5:
+        break
+    default:
+        hit = append(hit, n * 11)
+    }
+}
+print("C10", hit)
+
+// ---- 11. 控制流压测:大量分支跳转后重读同一个嵌套对象 ----
+holder := {"data": [1, 2, 3], "sub": {"x": [10, 20]}}
+for n := 0; n < 500; n = n + 1 {
+    if (n % 3 == 0) {
+        holder["sub"]["x"][1] = n
+    } else if (n % 3 == 1) {
+        holder["data"][0] = n
+    } else {
+        continue
+    }
+}
+print("C11 data", holder["data"])
+print("C11 x", holder["sub"]["x"])
+print("nogc_eq_ctrlflow done")

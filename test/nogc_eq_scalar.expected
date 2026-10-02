@@ -1,0 +1,44 @@
+=== 1.1 整数四则与取模 ===
+10 4 21 2 1
+-4 -10 -21 -2 -1
+-2 1
+2 -1
+=== 1.2 整数比较:全部六个运算符 ===
+false false true true false true
+false true false true true false
+false true
+=== 1.3 int64:字面量与乘法的精度 ===
+1000000000000
+9007199254740993
+4611686018427387904
+4294967294
+-1000000000000
+=== 1.4 浮点四则 ===
+3.75 -0.75 3.375 0.666667
+3.5 7 0.75 4.5
+3 3.5 3.5
+3.5 4.5 5
+7 1 100 0.333333 3.14286
+1000000 10000000 100000000 100000000000000 1e+15
+1e-06 1.23457e+08 123456789012345
+0 -1
+=== 1.5 浮点比较 ===
+true true false false false true
+true false true false
+false true
+=== 1.6 布尔:运算与比较的产物 ===
+true false false true
+false true true true
+true false true false false true
+if: t && !f
+if: !(t && f)
+if: 混合比较
+123
+456
+5.5
+6.5
+22
+=== 1.7 churn:装箱 / 拆箱往返 ===
+churn int sum 287964000
+churn float sum 575964000
+=== 1.8 完成 ===

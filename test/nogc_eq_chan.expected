@@ -1,0 +1,18 @@
+H1 10 20 30
+H2 1 2 3
+H3 1 2 3 4
+H4 7 8 9
+H5 got 30 expect 30
+H6 junklen 3000
+H6 drain 31 32 33 34 sum 130
+H7 str 16 a -
+H7 chan 1 2 3
+nogc_eq_chan sync done
+H8 main-sent
+H9 main-dispatched
+nogc_eq_chan done
+H8-recv-4242
+H9-val-101
+H9-val-102
+H9-val-103
+H9 worker-end

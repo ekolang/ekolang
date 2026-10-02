@@ -1,0 +1,27 @@
+control_violations 112
+control_first_bad_round 8
+control_passed 0
+lag_selftest_violations 0
+lag_selftest_passed 112
+canary_control_violations 1
+canary_control_passed 1
+canary_negative_control_violations 0
+canary_negative_control_passed 1
+wholeblock_control_violations 1
+wholeblock_control_passed 2
+crossobj_control_violations 1
+crossobj_control_passed 1
+A and B are distinct objects -> false  lens 8 8
+phase1 whole-block fill-then-verify violations = 0
+phase1 passed = 16
+phase2 rounds = 100000  digest = 1009918300072
+phase2 passed = 199984
+phase2 violations = 0  first_bad_round = -1
+A2 = [1099992, 1099993, 1099994, 1099995, 1099996, 1099997, 1099998, 1099999]
+B2 = [9099997, 9099998, 9099999, 9099992, 9099993, 9099994, 9099995, 9099996]
+phase3 rounds = 20000  digest = 401980000
+phase3 passed = 120000
+phase3 violations = 0  first_bad_round = -1
+A = [2000000, 2000001, 2000002, 2000003, 2000004, 2000005, 2000006, 2000007]
+B = [8000000, 8000001, 8000002, 8000003, 8000004, 8000005, 8000006, 8000007]
+TOTAL violations = 0

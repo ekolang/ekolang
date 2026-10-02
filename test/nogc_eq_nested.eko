@@ -1,0 +1,88 @@
+// nogc_eq_nested — 维度 1「基础等价」:数组套 map 套数组,三层以上
+//
+// 阶段 A(`--gc=none` 今天就能跑;本文件不 import "gc",两种模式都走同一份源码)。
+//
+// 覆盖的具体风险:嵌套对象的 arena 块跨分配。
+//   arena 是 bump 指针:每个对象占一段连续空间,块用完换新块。
+//   三层嵌套意味着「父对象已分配、子对象还没分配」这个窗口出现在
+//   分配序列的**任意位置**。若某一层的指针算错(比如子数组的
+//   data 指针按值算而不是按引用算),父对象里存的就是野指针 ——
+//   而且**不报错**,直到后面某次分配踩进去才崩,或者更糟:永不崩,
+//   只是读出垃圾。GC 模式下这些对象会被 mark-sweep 追踪并保持可达,
+//   所以同一个 bug 在 GC 模式下可能**看不见**。这正是等价性判据的价值。
+
+// ---- 1. 三层:数组 -> map -> 数组 ----
+func mkRow(i) {
+    return {"id": i, "cells": [i, i + 1, i + 2], "tag": "row" + i}
+}
+grid := []
+for i := 0; i < 4; i = i + 1 {
+    grid = append(grid, mkRow(i))
+}
+print("N1 len", len(grid))
+print("N1 id0", grid[0]["id"])
+print("N1 cells1", grid[1]["cells"])
+print("N1 deep", grid[2]["cells"][2])
+print("N1 tag", grid[3]["tag"])
+
+// ---- 2. 四层:数组 -> map -> map -> 数组 ----
+func mkNode(i) {
+    return {"id": i, "inner": {"leaf": [i * 10, i * 10 + 1], "note": "n" + i}}
+}
+nest := []
+for i := 0; i < 3; i = i + 1 {
+    nest = append(nest, mkNode(i))
+}
+print("N2 l4", nest[1]["inner"]["leaf"])
+print("N2 l4e", nest[1]["inner"]["leaf"][1])
+print("N2 note", nest[2]["inner"]["note"])
+
+// ---- 3. 深层写穿透:改最内层,外层必须同步看到 ----
+nest[0]["inner"]["leaf"][0] = 777
+print("N3 write", nest[0]["inner"]["leaf"][0])
+print("N3 sib-untouched", nest[0]["inner"]["leaf"][1])
+grid[1]["cells"][0] = 555
+print("N3 grid", grid[1]["cells"][0], grid[1]["cells"][1])
+
+// ---- 4. 递归遍历四层结构:每层都要解引用,漏一层就崩在这里 ----
+func sumNest(rows) {
+    t := 0
+    for i := 0; i < len(rows); i = i + 1 {
+        lf := rows[i]["inner"]["leaf"]
+        t = t + rows[i]["id"] + lf[0] + lf[1]
+    }
+    return t
+}
+print("N4 sum", sumNest(nest))
+
+// ---- 5. 分配压力:先建好嵌套结构,再做大量无关分配,末尾重读 ----
+//
+// 这是本用例的**核心**。arena 只增不减,后来的分配不会回收前面的对象,
+// 但如果 arena 的块边界算错(bump 指针越过块尾、或块切换时基址没对齐),
+// 早先建好的嵌套结构就会被**后来者覆盖**。
+// 判据是「压力前 == 压力后」,不是某个绝对值。
+func snapshot(rows) {
+    s := ""
+    for i := 0; i < len(rows); i = i + 1 {
+        s = s + rows[i]["id"] + ":" + rows[i]["inner"]["leaf"][0] + ":" + rows[i]["inner"]["leaf"][1] + ","
+    }
+    return s
+}
+before := snapshot(nest)
+junk := []
+for i := 0; i < 3000; i = i + 1 {
+    junk = append(junk, {"pad": i, "deep": [i, i, i], "s": "xxxxxxxxxxxxxxxx"})
+}
+after := snapshot(nest)
+print("N5 equal", before == after)
+print("N5 before", before)
+print("N5 after", after)
+
+// ---- 6. 嵌套容器混装:数组里放 map,map 里放数组,数组里再放 map ----
+mix := [{"name": "a", "subs": [{"k": 1, "v": [10, 11]}, {"k": 2, "v": [20, 21]}]}]
+print("N6 v", mix[0]["subs"][1]["v"][0])
+print("N6 k", mix[0]["subs"][0]["k"])
+mix[0]["subs"][0]["v"][1] = 99
+print("N6 mut", mix[0]["subs"][0]["v"][1], mix[0]["subs"][0]["v"][0])
+print("N6 len", len(mix), len(mix[0]["subs"]))
+print("nogc_eq_nested done")

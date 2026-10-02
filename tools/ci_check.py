@@ -106,6 +106,7 @@ ROOT = os.path.dirname(HERE)                               # .../ekolang
 TESTDIR = os.path.join(ROOT, "test")
 RUN_ALL = os.path.join(TESTDIR, "run_all_expected.py")
 DIFF_BK = os.path.join(TESTDIR, "diff_backends.py")
+MANIFEST_CHK = os.path.join(TESTDIR, "verify_expected_manifest.py")
 AUDIT_MD = os.path.join(TESTDIR, ".expected-audit.md")
 CI_ART = os.path.join(ROOT, "build", "agent-ci")
 DIFF_ART = os.path.join(ROOT, "build", "agent-diff", "artifacts")
@@ -115,6 +116,24 @@ DIFF_REPORT = os.path.join(DIFF_ART, "diff_backends_report.txt")
 def find_ekoc():
     """优先 EKO_BIN，其次 interpreter/ekoc.exe，与两个 runner 的口径一致。"""
     return os.environ.get("EKO_BIN") or os.path.join(ROOT, "interpreter", "ekoc.exe")
+
+
+def disp_rel(path):
+    """给「显示用的相对路径」兜底，理由与 verify_expected_manifest.py 同款。
+
+    os.path.relpath 遇到跨盘符会抛 `ValueError: path is on mount 'D:', start on
+    mount 'C:'`。这不是沙箱才有的场景：并发线换被测二进制是常规操作，
+    `$env:EKO_BIN` 指向另一个盘上的构建产物完全正常。
+
+    实测后果（本轮撞到）：不带这个兜底时，ci_check 在 main() 里
+    `relpath(ekoc, ROOT)` 处抛未捕获异常 → **整个门禁带 traceback 死掉**，
+    退出码 1，而报告文件根本没写出来。**崩掉不等于拦住** —— 它把「门禁红了」
+    伪装成「门禁崩了」，把归因彻底搅乱。所以这里不能裸调 relpath。
+    """
+    try:
+        return os.path.relpath(path, ROOT)
+    except ValueError:
+        return path
 
 
 def fingerprint(path):
@@ -279,7 +298,19 @@ def load_audit(gated):
 # ═══════════════════════════════════════════════════════════════
 
 RE_BUCKET = re.compile(r"^\s*(both-ok|vm-only|vm-bad|both-bad)\s+(\d+)\s*$", re.M)
-RE_BOTH_SUM = re.compile(r"^====\s*(\d+)\s*cases:\s*(\d+)\s*both-ok\s*/\s*(\d+)\s*need attention\s*====", re.M)
+# run_all_expected.py 的汇总行有两种格式并存期：
+#   旧（:256）==== N cases: X both-ok / Y need attention ====
+#   新（:607）==== N cases: X passed / Y failed (both/both) ====
+# 2026-10-02 实测：run_all 在 18:55 改成了新格式而本正则没跟着改，于是
+# **parse_run_all 恒返回 None** → ci_check 恒报 P0「找不到汇总行」→ 门禁恒 exit 2。
+# 这是一条「数据源换了格式、门禁的解析器没跟上」的真实断裂（不是本次接线引入的，
+# 但它会让任何「接了一根新线」的验证都无法归因，所以必须一起修）。
+# 两套都接受，是为了让格式再次切换时不要又断一次。
+RE_BOTH_SUM = re.compile(
+    r"^====\s*(\d+)\s*cases:\s*"
+    r"(?:(\d+)\s*both-ok\s*/\s*(\d+)\s*need attention"      # 旧格式
+    r"|(\d+)\s*passed\s*/\s*(\d+)\s*failed)"                # 新格式
+    r"(?:\s*\([^)]*\))?\s*====", re.M)
 RE_CASE_STATUS = re.compile(
     r"^\s*(?:\[FAIL\]\s+)?(\S+\.eko)\s+vm=(\S+)\s+native=(\S+)\s*$", re.M)
 
@@ -325,8 +356,19 @@ def parse_run_all(stdout, expected_total):
     buckets = {k: int(v) for k, v in RE_BUCKET.findall(stdout)}
     m = RE_BOTH_SUM.search(stdout)
     if not m:
-        return None, "run_all 输出里找不到 '==== N cases: X both-ok / Y need attention ====' 汇总行"
-    total, both_ok, need_attention = int(m.group(1)), int(m.group(2)), int(m.group(3))
+        return None, ("run_all 输出里找不到汇总行（两种格式都试过："
+                      "'==== N cases: X both-ok / Y need attention ====' 与 "
+                      "'==== N cases: X passed / Y failed (both/both) ===='）"
+                      "—— run_all 又改格式了，门禁的解析器没跟上")
+    g = m.groups()
+    total = int(g[0])
+    # g[1:3] 是旧格式的 (both-ok, need attention)，g[3:5] 是新格式的 (passed, failed)。
+    # 两种格式下「需要人看的例数」语义相同：旧格式直接叫 need attention，
+    # 新格式叫 failed（run_all 自己按 both-bad + vm-only/both-bad 分桶汇总）。
+    if g[1] is not None:
+        both_ok, need_attention = int(g[1]), int(g[2])
+    else:
+        both_ok, need_attention = int(g[3]), int(g[4])
     if total != expected_total:
         return None, ("run_all 跑的是 %d 例，与目录扫描得到的 %d 例不一致 —— "
                       "两个数据源的用例集合对不上，结论不能合并"
@@ -448,12 +490,175 @@ CATEGORY_NOTE = {
 # ═══════════════════════════════════════════════════════════════
 
 def run_script(script, extra_args, timeout, label):
-    cmd = [sys.executable, script] + extra_args
+    # `-X utf8` 不是锦上添花，是**必需**：子进程拿到的是管道 stdout，
+    # 此时 Python 用控制台 ANSI 代码页（这里 936）编码，于是 run_all_expected.py
+    # 在 :549 打印一个 `⇒` 时抛 UnicodeEncodeError **中途死掉** —— 它的
+    # 「==== N cases ... ====」汇总行根本没机会打出来。
+    # 实测（本轮，双向对照，MUTATION LANDED=True）：
+    #   带 -X utf8 → exit 0，stdout 1893 B，汇总行可见
+    #   不带        → exit 1，stdout  382 B，UnicodeEncodeError
+    # 后果非常严重且**长期被忽略**：parse_run_all 拿到 382 字节残缺输出 →
+    # 恒返回 None → 门禁恒报 P0「找不到汇总行」→ **门禁恒 exit 2**。
+    # 换句话说在这根线修好之前，本门禁的 VM/native 数字**全部无效**。
+    cmd = [sys.executable, "-X", "utf8", script] + extra_args
     t0 = time.time()
     p = subprocess.run(cmd, capture_output=True, timeout=timeout)
     out = p.stdout.decode("utf-8", "replace")
     print("  · %-22s exit=%s  用时 %.1fs" % (label, p.returncode, time.time() - t0))
+    if p.returncode != 0 and "UnicodeEncodeError" in p.stderr.decode("utf-8", "replace"):
+        print("  · %-22s ⚠ 子进程因 stdout 编码崩了（缺 -X utf8？）" % label)
     return p.returncode, out, p.stderr.decode("utf-8", "replace")
+
+
+# ═══════════════════════════════════════════════════════════════════
+# 6b. .expected 哈希清单校验（防线 2 / E16）
+# ═══════════════════════════════════════════════════════════════════
+#
+# 为什么它必须挂在这里，而不是留在「谁记得跑谁跑」的状态
+# ---------------------------------------------------------
+# `verify_expected_manifest.py` 自 2026-10-01 起就存在，但**全仓零执行调用点**：
+# grep `manifest` / `gate_all` / `verify_` 在本文件里 0 命中，`run_gate_all.py`
+# 的 `REQUIRED_GATES` 也不含它。于是它的 exit 2 一直挂着却没人跑 ——
+# **这比不接线更坏**：它给人「有防线」的错觉，而实际效果是 0。
+#
+# 挂进来的代价是明摆着的：本门禁从今天起会**因为清单不自洽而恒定 exit 2**
+# （当前 22 条 P0）。这是**正确状态**，不是回归 —— 那 17 条未登记基线
+# 是并发线新产出、尚未审的，「还没人审」这个标记必须保持显眼。
+# 想让它变绿，正确做法是逐条走 `--amend` / `--update` 留痕，不是绕过本检查。
+#
+# `--no-manifest-gate` 只为**证伪实验**存在（见 doc/b04-E7-*.md）：
+# 用来证明「拆掉这根线之后 exit 0 立刻回来」，即这根线确实是拦它的。
+# 日常使用不要加。
+
+_RE_MANIFEST_P0 = re.compile(r"^\s*\[P0\]\s*(.+?)\s*$")
+# P1 也要搬（2026-10-02 补）。原来只抄 [P0]，规则是「不偷偷降级别人定的级」——
+# 但那条规则有个漏洞：**把别人报的 P1 直接丢了**，等于让清单校验器的一部分
+# 结论在门禁里凭空消失。实测踩到：`--reproduce-all` 把 test_goroutine 判成
+# 「基线不稳定」并发了 [P1]，而门禁的 findings 里一条都没有，只在
+# build/agent-ci/expected_manifest_report.txt 里躺着 —— 看门禁报告的人
+# 根本不会去翻那个文件，于是「有一个基线是不稳定的」这件事等于没报。
+#
+# 现在两条规则合起来是完整的：**不降级 P0，也不静默丢弃 P1**。
+_RE_MANIFEST_P1 = re.compile(r"^\s*\[P1\]\s*(.+?)\s*$")
+# 「复现结果: 88 / 89 逐字节复现」—— 把分子分母都带上来，因为「有没有跑」
+# 和「跑了几个」是两件事，后者才是「这次到底测了多少」的诚实口径。
+_RE_REPRO = re.compile(r"^复现结果:\s*(\d+\s*/\s*\d+\s*逐字节复现.*)$")
+# 头部计数行：键后面允许跟一句解释（例如「未登记（磁盘有清单无）: 17」），
+# 所以正则不能要求键与冒号紧邻 —— 否则「未登记」这类计数会被整条漏掉，
+# 报告上就只剩「不一致=4」，看上去比实际干净。
+_RE_MANIFEST_HEAD = re.compile(
+    r"^(哈希比对|不一致|未登记|僵尸条目|孤儿基线|清单条目不变量被破坏)"
+    r"[^:：]*[:：]\s*(.+?)\s*$")
+
+
+def check_expected_manifest(say, disabled=False, reproduce=True):
+    """跑 `verify_expected_manifest.py`，把它的 P0 原样搬进本门禁的 findings。
+
+    返回 (findings, detail_dict)。detail_dict 供 --json 输出。
+
+    设计上刻意**不重新实现**任何校验：清单口径（哪些文件算、哈希怎么归一、
+    能不能复现）只在 verify_expected_manifest.py 里有一份。这里只做三件事：
+      1. 跑它；
+      2. 把它的 [P0] 和 [P1] 行**按原等级**抄成 findings —— 两条规则合起来是
+         「既不偷偷降级别人定的 P0，也不静默丢弃别人报的 P1」。第一版只抄 P0，
+         结果校验器的一半结论在门禁报告里凭空消失（实测踩到，见 _RE_MANIFEST_P1）；
+      3. 它自己崩了 / 输出解析不了 → P0（查不了 ≠ 通过）。
+
+    `reproduce` 会额外带上 `--reproduce-all`：用基线 exe 把每一份**已登记**基线
+    实跑一遍（两个 GC 模式），逐字节对比。这才是「基线还成不成立」的硬判据 ——
+    清单哈希只能证明「.expected 没被改过」，证明不了「.expected 还对得上现在的
+    源码产出的东西」。缺了它，「MATCH」有可能只是没人重跑过。
+
+    实测代价：89 份基线 × 2 个 GC 模式 = 178 次 VM 调用，**9 秒**。
+    便宜到这个程度就没有理由不默认开 —— 一个 9 秒的硬判据被留在 opt-in 里，
+    等于下一任接手的人不会开它。
+    """
+    if disabled:
+        say("哈希清单校验:          **已按 --no-manifest-gate 跳过**")
+        return [], {"skipped": True}
+    if not os.path.exists(MANIFEST_CHK):
+        msg = ("**清单校验器缺席**（%s）—— 防线 2 无从执行。"
+               "「防线在位」这件事本身无法被检验" % disp_rel(MANIFEST_CHK))
+        say("哈希清单校验:          %s" % msg)
+        return [("P0", msg)], {"missing": True}
+
+    t0 = time.time()
+    # 显式传 EKO_BIN：清单校验器的复现闸要用固定基线 exe，不能让它自己挑一个。
+    env = dict(os.environ)
+    env.setdefault("EKO_BIN", find_ekoc())
+    # --out 写权威副本到 build/agent-ci/，stdout 只留摘要（避免整屏刷屏）。
+    rep = os.path.join(CI_ART, "expected_manifest_report.txt")
+    mcmd = [sys.executable, "-X", "utf8", MANIFEST_CHK, "--out", rep]
+    if reproduce:
+        mcmd.append("--reproduce-all")
+    try:
+        p = subprocess.run(mcmd, capture_output=True, env=env, cwd=ROOT, timeout=3600)
+    except subprocess.TimeoutExpired:
+        msg = ("清单校验器跑满 3600s 未返回 —— 无法判定清单是否自洽，"
+               "**查不了 ≠ 通过**")
+        say("哈希清单校验:          %s" % msg)
+        return [("P0", msg)], {"timeout": True}
+    out = p.stdout.decode("utf-8", "replace")
+
+    detail = {"exit": p.returncode, "report": disp_rel(rep)}
+    if p.returncode not in (0, 2):
+        err = p.stderr.decode("utf-8", "replace").strip()[:400]
+        msg = ("清单校验器返回 %d（它只该返回 0 或 2）—— 它自己崩了，"
+               "防线 2 当前**不在位**，而崩掉不等于拦住" % p.returncode)
+        if err:
+            msg += "  stderr: %s" % err
+        say("哈希清单校验:          %s" % msg)
+        detail["crashed"] = True
+        return [("P0", msg)], detail
+
+    # 摘头部计数 + 复现结论 + 抄 [P0]/[P1] 行
+    p0 = []
+    p1 = []
+    stats = {}
+    repro = None
+    for line in out.splitlines():
+        m = _RE_MANIFEST_HEAD.match(line)
+        if m:
+            stats[m.group(1)] = m.group(2)
+            continue
+        m = _RE_REPRO.match(line)
+        if m:
+            repro = m.group(1).strip()
+            continue
+        m = _RE_MANIFEST_P0.match(line)
+        if m:
+            body = m.group(1)
+            if body.startswith("明细 "):     # 明细行与上面那条重复，不重复报
+                continue
+            p0.append(body)
+            continue
+        m = _RE_MANIFEST_P1.match(line)
+        if m:
+            p1.append(m.group(1))
+
+    parts = ["exit=%d" % p.returncode]
+    parts += ["%s=%s" % (k, v) for k, v in stats.items()
+              if k in ("不一致", "未登记", "僵尸条目", "孤儿基线",
+                       "清单条目不变量被破坏")]
+    if repro:
+        parts.append("复现 " + repro)
+    say("哈希清单校验:          %s" % "  ".join(parts))
+    if p0:
+        say("                       ⚠ %d 条 P0（详见 %s）—— 清单不自洽，"
+            "本门禁因此 exit 2" % (len(p0), disp_rel(rep)))
+        say("                       这些是**待审基线**（未登记 / 哈希与清单不符），"
+            "不是回归。想变绿请逐条走 --amend / --update 留痕。")
+    if p1:
+        say("                       ⚠ %d 条 P1（详见 %s）—— 已一并搬进本门禁的"
+            "框架层问题清单（等级不变）" % (len(p1), disp_rel(rep)))
+    detail["p0_count"] = len(p0)
+    detail["p1_count"] = len(p1)
+    detail["stats"] = stats
+    detail["reproduce"] = repro
+    detail["p0"] = p0
+    detail["p1"] = p1
+    return ([("P0", "清单校验: %s" % b) for b in p0] +
+            [("P1", "清单校验: %s" % b) for b in p1]), detail
 
 
 def check_run_all_fingerprint(run_all_stdout):
@@ -489,6 +694,15 @@ def main():
     ap.add_argument("--no-reuse-diff", action="store_true",
                     help="强制重跑 diff_backends，不复用旧报告")
     ap.add_argument("--json", action="store_true", help="额外产出机器可读结果")
+    ap.add_argument("--no-manifest-gate", action="store_true",
+                    help="【仅证伪用】跳过 .expected 哈希清单校验。日常使用不要加："
+                         "该开关存在的唯一目的是让 doc/b04-E7 里的对照组能证明"
+                         "「拆掉这根线 exit 0 就回来」，从而证明这根线确实在拦")
+    ap.add_argument("--no-reproduce-all", action="store_true",
+                    help="清单校验时跳过「全量基线复现」（省 ~9s + 2N 次 VM 调用）。"
+                         "代价是少掉唯一一条不看 mtime 的硬判据 —— "
+                         "清单哈希只能证明 .expected 没被改过，证明不了它还对得上"
+                         "现在的源码产出")
     ap.add_argument("--out", default=os.path.join(CI_ART, "ci_check_report.txt"),
                     help="权威报告副本写到哪里（默认 build\\agent-ci\\）")
     args = ap.parse_args()
@@ -511,7 +725,7 @@ def main():
         _emit(out_lines, args)
         return 2
     fp = fingerprint(ekoc)
-    say("ekoc        : %s" % os.path.relpath(ekoc, ROOT))
+    say("ekoc        : %s" % disp_rel(ekoc))
     say("             sha256:%s   %d 字节" % (fp, os.path.getsize(ekoc)))
 
     # ── 新鲜度门禁（2026-10-01）──
@@ -542,6 +756,13 @@ def main():
     else:
         say("源码新鲜度  : 新鲜（比所有 %d 个源文件都新）"
             % _pl.get("source_count", 0))
+
+    # ── 防线 2 / E16：.expected 哈希清单校验 ──
+    # 位置在「用例发现」之前：本门禁后面所有的数字都建立在「基线没被洗过」
+    # 这个前提上，清单不自洽时那些数字没有意义。
+    man_findings, man_detail = check_expected_manifest(say, args.no_manifest_gate,
+                                                     reproduce=not args.no_reproduce_all)
+    findings.extend(man_findings)
 
     missing = [p for p in (RUN_ALL, DIFF_BK) if not os.path.exists(p)]
     if missing:
@@ -579,11 +800,48 @@ def main():
     ra_args = ["--target", ra_target] + (["--only", args.only] if args.only else [])
     ra_code, ra_out, ra_err = run_script(RUN_ALL, ra_args, timeout=3600,
                                          label="run_all (%s)" % ra_target)
+    native_axis_unverified = None
     if ra_code == 2:
-        findings.append(("P0", "run_all_expected.py 返回 2 —— 它自己没跑起来"
-                                "（找不到 ekoc）。本轮 VM/native 数字全部无效"))
-        say("  · run_all 返回 2，本轮无效")
-        say(ra_err.strip()[:300])
+        # exit 2 有**三个**成因（run_all_expected.py:438/442/644），不能一律
+        # 写成「找不到 ekoc」。2026-10-02 实测：本机 g++ 不在 PATH，命中 :442，
+        # 而 ekoc.exe 一直好好的（:722 的存在性检查刚刚通过）—— 同一轮里
+        # 「ekoc 存在」和「找不到 ekoc」同时出现，就是归因错的现场证据。
+        #
+        # 分级用门禁自己的定义（:736-737：前提不成立时整份报告都不成立
+        # ⇒ P0 = 被测对象坏了 / 数字不描述它自称的东西）：
+        #   ekoc-unusable / ekoc-replaced → P0：仓库产物坏了，数字全无效
+        #   toolchain-missing            → P2：**本机**缺工具链，native 轴
+        #                                    「未验证」。VM 轴数字仍然成立。
+        # 匹配不到就报 unknown=P0，绝不猜 —— 猜一个像样的原因比说不知道更坏。
+        reason = ""
+        for line in (ra_err or "").splitlines():
+            if line.startswith("EKOGATE_REASON="):
+                reason = line.split("=", 1)[1].strip()
+                break
+        if reason == "toolchain-missing":
+            native_axis_unverified = "toolchain-missing"
+            findings.append((
+                "P2",
+                "native 轴**未验证**（本机 g++ 不在 PATH）—— 这**不是**"
+                "「验证过并且不通过」，native 一根轴本轮没有数据。"
+                "ekoc.exe 本身是好的，VM 轴数字仍然有效。两条出路："
+                "(1) 把 C:\\Environment\\cpp\\mingw64\\bin 加进 PATH；"
+                "(2) 只想验 VM 轴就加 --quick（实测 --target vm rc=0、106/106）"))
+            say("  · run_all 返回 2：**native 轴未验证**（工具链缺失，非产品缺陷）")
+            say("  · 下一步：加 PATH 或用 --quick；不要去查 ekoc，它没坏")
+        elif reason in ("ekoc-unusable", "ekoc-replaced"):
+            findings.append(("P0", "run_all_expected.py 返回 2（%s）—— "
+                                   "**被测的 ekoc 产物不可用**，本轮 VM/native "
+                                   "数字全部无效" % reason))
+            say("  · run_all 返回 2（%s），本轮无效" % reason)
+        else:
+            findings.append(("P0", "run_all_expected.py 返回 2 但**没给出成因码**"
+                                   "（EKOGATE_REASON 未见）—— 无法归因，本轮"
+                                   "数字全部无效。下面是它的原始 stderr"))
+            say("  · run_all 返回 2，成因未知")
+        # 原先截断到 300 字符，实测恰好把唯一那条出路 `--target vm` 砍掉了
+        #（stderr 465 → 300，少 165 字符）。归因信息不该被截断。
+        say((ra_err or "").strip()[:1200])
     ra, ra_err2 = (None, None)
     if ra_code != 2:
         parser = parse_run_all_vm if args.quick else parse_run_all
@@ -640,7 +898,7 @@ def main():
         findings.append(("P0", "golden 分级文件缺席（%s）。**「多少个通过是人审的期望值、"
                                "多少个是从实现抓回去的同义反复」，结构上无法回答** —— "
                                "这是比「有没有测试」更根本的问题"
-                        % os.path.relpath(AUDIT_MD, ROOT)))
+                        % disp_rel(AUDIT_MD)))
     elif not tiers:
         findings.append(("P1", "golden 分级文件存在但解析不出任何逐例分级 —— "
                                "该文件格式可能已变（本门禁的正则会静默失配）"))
@@ -669,7 +927,7 @@ def main():
                tier_summary.get("L3", 0), tier_summary.get("L4", 0),
                sum(tier_summary.values())))
     else:
-        say("golden 可信度: 未分级 —— 缺少 %s" % os.path.relpath(AUDIT_MD, ROOT))
+        say("golden 可信度: 未分级 —— 缺少 %s" % disp_rel(AUDIT_MD))
     if tiers:
         say("               本门禁逐例解析 L1=%d  L2=%d  L3=%d  L4=%d  未识别=%d（共 %d 份）"
             % (parsed.get("L1", 0), parsed.get("L2", 0), parsed.get("L3", 0),
@@ -854,17 +1112,25 @@ def main():
     # 框架层问题压过用例失败，是因为「数字不可信」比「有 bug」更要紧：
     # 前者意味着下面的通过数根本不该被引用。
     hard = any(lv == "P0" for lv, _ in findings)
-    if hard or no_golden:
+    # 「有轴没验」也必须让退出码说真话（2026-10-02）。
+    # 只认 P0 的话，一份**只有** P2 的报告会拿到 exit 0 —— 那比喊狼更坏：
+    # 喊狼教人忽略，exit 0 教人相信一个谎（调用方脚本会以为 native 已验证）。
+    degraded = native_axis_unverified is not None
+    if hard or no_golden or degraded:
         code = 2
     elif any(c in BAD_CLASSES for c in per_case.values()):
         code = 1
     else:
         code = 0
+    if degraded:
+        say("⚠ native 轴未验证（%s）——「未验证」不等于「通过」。"
+            "本退出码为 2，不代表 native 有缺陷，只代表它没有数据。"
+            % native_axis_unverified)
     if args.strict and any(lv == "P1" for lv, _ in findings):
         code = 2
     say("=" * 78)
     say("退出码 %d —— %s" % (code, {0: "全绿", 1: "有用例失败",
-                                    2: "框架层问题（静默跳过 / 数据源不自洽）"}[code]))
+                                    2: "框架层问题（静默跳过 / 数据源不自洽 / 有轴未验证）"}[code]))
     say("=" * 78)
 
     _emit(out_lines, args, json_data={
@@ -872,6 +1138,14 @@ def main():
         "tiers": tiers, "tier_summary": tier_summary,
         "per_case": per_case, "tally": tally,
         "findings": findings, "exit": code,
+        "expected_manifest": man_detail,
+        # 「未验证」要可被**计数**，而不只是可被阅读。想忽略它就必须
+        # 刻意读过一个结构化字段 —— 这是对抗习惯性忽略唯一有效的机制。
+        "axis_status": {
+            "vm": "unverified:toolchain-missing" if degraded else "verified",
+            "native": ("unverified:%s" % native_axis_unverified) if degraded
+                      else ("unverified:--quick" if args.quick else "verified"),
+        },
     } if args.json else None)
     return code
 

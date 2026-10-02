@@ -1,0 +1,27 @@
+root_control_violations 1
+root_control_passed 1
+pre_arr 1 8
+pre_map 20 21
+pre_str_len 19
+pre_call 7
+churn_iters 20000
+churn_keep 1 9 219999
+churn_rounds 20000
+churn_acc 199990000
+junk [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+post_arr_len 8
+post_arr 1 2 3 4 5 6 7 8
+post_arr_whole [1, 2, 3, 4, 5, 6, 7, 8]
+post_map_len 3
+post_k0 10 11
+post_k1 20 21
+post_k2 30 31
+post_deep 100 200 300
+post_str_len 19
+post_str survives-churn-root
+post_str_eq true
+post_call 7 7 7 7
+post_missing nil
+root_digest 806
+violations 0
+SURVIVES_OK

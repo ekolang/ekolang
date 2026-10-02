@@ -1,0 +1,12 @@
+  after bump 0 : peek() sees box[1] = 10
+  after bump 1 : peek() sees box[1] = 20
+  after bump 2 : peek() sees box[1] = 30
+  after bump 3 : peek() sees box[1] = 40
+  after bump 4 : peek() sees box[1] = 50
+box escaped its frame = [5, 50]
+two closures, one captured object:
+  before: frame sees 7  rd sees 7
+  after w: frame sees 8  rd sees 8
+  after w: frame sees 9  rd sees 9
+  id1() == id2() -> true
+  id1() == box   -> true

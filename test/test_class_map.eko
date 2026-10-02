@@ -28,3 +28,4 @@ class Counter {
     }
 }
 print("class-ok");
+import "gc";

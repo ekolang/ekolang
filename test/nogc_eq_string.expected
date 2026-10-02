@@ -1,0 +1,46 @@
+=== 4.1 拼接 ===
+foobar
+foo-bar
+xyz
+foo bar
+空串参与拼接: [] 0
+逐段拼接后: foobar 6
+原串未变: foo bar
+=== 4.2 与数字拼接:自动转换 ===
+n=42
+f=1.5
+t=true
+43
+sum=50
+=== 4.3 相等比较 ===
+true false true
+算出来的串 == 字面量: true true
+按值比,不按地址比: false
+与数字串比: true true
+空串: true false
+v1 v2
+=== 4.4 索引与 len ===
+5
+h e o
+越界读: nil nil nil
+len("中文abc") = 9
+最后一个字节: o
+字符串放进数组: [a, bb, ccc] 2 3
+=== 4.5 切片 ===
+el he lo hello 2
+越界夹紧: hello 
+=== 4.6 作为 map 的键与值 ===
+{k1: v1, k2: v2} 2 v1 true false
+{k1: v1, k2: v2, k3: v3} 3
+读不存在的键: nil
+{dup: 2} 1 2
+=== 4.7 作为函数参数与返回值 ===
+hi eko
+hi hi x
+=== 4.8 churn:反复拼接(核心压力点) ===
+churn 长度和 268890
+churn 首尾字节都对 40000
+长串长度: 500 首字节: x 尾字节: x
+字符串键 map 长度: 2000
+2000 个字符串键值全对: 2000
+=== 4.9 完成 ===

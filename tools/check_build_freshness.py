@@ -98,6 +98,25 @@ def sha256_of(path):
     return h.hexdigest()
 
 
+def disp_rel(path):
+    """给「显示用的相对路径」兜底。
+
+    os.path.relpath 遇到**跨盘符**会抛 `ValueError: path is on mount 'D:',
+    start on mount 'C:'`。这不是理论问题：换被测二进制是常规操作，
+    `$env:EKO_BIN` / `--exe` 指到另一个盘上的构建产物完全正常。
+
+    实测后果（本轮撞到）：不兜底时 `check()` 直接抛异常，被 ci_check.py
+    的 except 捕获成 `新鲜度检查抛异常: ValueError(...)`，于是门禁报
+    「**无法判定 ekoc 的新鲜度**」的 P0。判据本身是对的（查不了≠通过），
+    但**归因是错的**：它说的是「新鲜度查不了」，真实原因是「只是想显示个
+    路径却崩了」。把工具故障说成数据不可信，会让人去查错的方向。
+    """
+    try:
+        return os.path.relpath(path, ROOT).replace("\\", "/")
+    except ValueError:
+        return path
+
+
 def iter_sources(src_dir):
     """产出 (mtime, relpath)，relpath 相对仓库根（报错时直接可读）。"""
     for dirpath, dirnames, filenames in os.walk(src_dir):
@@ -110,7 +129,7 @@ def iter_sources(src_dir):
                 mt = os.path.getmtime(full)
             except OSError:
                 continue
-            yield mt, os.path.relpath(full, ROOT).replace("\\", "/")
+            yield mt, disp_rel(full)
 
 
 def check(exe_path):
@@ -122,7 +141,7 @@ def check(exe_path):
 
     exe_mtime = os.path.getmtime(exe_path)
     payload = {
-        "exe": os.path.relpath(exe_path, ROOT).replace("\\", "/"),
+        "exe": disp_rel(exe_path),
         "exe_mtime": exe_mtime,
         "exe_size": os.path.getsize(exe_path),
         "exe_sha256": sha256_of(exe_path),

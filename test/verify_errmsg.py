@@ -28,10 +28,12 @@
     python test\\verify_errmsg.py                # VM
     python test\\verify_errmsg.py --target native
     python test\\verify_errmsg.py --target both
+    python test\\verify_errmsg.py --eko <path>   # 指定 ekoc.exe
 
-退出码 0 = 全部符合断言；1 = 有断言失败。
+退出码 0 = 全部符合断言；1 = 有断言失败；2 = 环境/用法问题。
 """
 import argparse
+import glob
 import os
 import re
 import subprocess
@@ -40,6 +42,12 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EKOC = os.path.join(ROOT, "interpreter", "ekoc.exe")
 SCRATCH = os.path.join(ROOT, "test", "_vem_scratch")
+
+# 源码护栏只扫优化 VM。非优化 VM（vm/VM.hpp）里目前还有同样一批 opcode 名泄漏
+# （doc/error-message-quality.md 遗留项 L9）—— 用户碰不到它，因为
+# use_optimized_vm 默认 true，而唯一的开关只会把它设为 true，没有关闭路径。
+# 本轮因此没改它，检查也**不**扫它，避免把一条已知负债变成每天的红。
+# L9 修掉之后，把下面这个单值扩成列表即可。
 VM_SRC = os.path.join(ROOT, "interpreter", "vm", "VMOptimized.hpp")
 
 # native 侧由 main.cpp 打的 eko 层诊断行前缀（reportNativeGxxAsEkoErrors）
@@ -50,6 +58,134 @@ EKO_DIAG = "-> eko 层诊断: "
 #   UNKNOWN  词法器未覆盖 token kind 时吐的占位名
 #   EkoValue / eko_xxx  代码生成的 C++ 内部 API
 FORBIDDEN = ("OP_", "UNKNOWN", "EkoValue", "eko_")
+
+# ── E5 / E34：exe 可用性预检 ──────────────────────────────────────────
+#
+# 收口清单 E34 记的是「31 个 FAIL 全是 DLL 环境假象」。核实过：那条是真的，
+# 而且危险之处正在于**它长得极像产品缺陷** —— 31 条 FAIL、每条都写
+# 「期望 rc=1，实际 rc=3221225781」，读的人只会得出「错误信息全坏了」。
+#
+# 所以本文件**不许**在 exe 跑不起来时照样往下跑用例并把结果当断言结论报出去。
+# 预检不通过就 exit 2，并说清「缺什么、从哪拿、为什么这不是产品结论」。
+#
+# DLL_NOT_FOUND_RC 的坑（有符号/无符号）：同一个 0xC0000135，在 PowerShell 的
+# `$LASTEXITCODE` 里是 -1073741515，在 Python 的 `returncode` 里是 3221225781。
+# 只写一个就会漏掉另一种宿主 —— E1a 报告 §3.5 记的就是这个坑（当时预检
+# 永远不会触发，被变异测试 M8 抓出来）。这里两个都认。
+DLL_NOT_FOUND_RC = 0xC0000135            # Python: 3221225781
+DLL_NOT_FOUND_RC_SIGNED = -1073741515     # PowerShell $LASTEXITCODE
+MINGW_DLLS = ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
+TIMEOUT_PROBE = 20
+
+
+def ekoc_candidates(explicit):
+    """候选 exe。顺序即优先级，第一个能跑的胜出。"""
+    if explicit:
+        return [explicit], "命令行 / $env:EKO_BIN 显式指定"
+    cands = [os.path.join(ROOT, "interpreter", "ekoc.exe"),
+             os.path.join(ROOT, "build", "baseline", "ekoc.exe")]
+    # 目录扫描，不写死 build 下的子目录名（并发线会新建 build/agent-*）。
+    for p in sorted(glob.glob(os.path.join(ROOT, "build", "*", "ekoc.exe"))):
+        if os.path.normcase(p) not in {os.path.normcase(x) for x in cands}:
+            cands.append(p)
+    return cands, "自动探测"
+
+
+def dll_neighbours(path):
+    """exe 所在目录旁**实测**有几个 MinGW DLL。**目录扫描，不写死。**"""
+    d = os.path.dirname(os.path.abspath(path))
+    if not os.path.isdir(d):
+        return d, []
+    have = [n for n in MINGW_DLLS if os.path.exists(os.path.join(d, n))]
+    return d, have
+
+
+def probe_ekoc(path):
+    """真的把它跑一次 `--version`。返回 (ok, rc, detail)。
+
+    **不查文件是否存在。** 「存在」不等于「能跑」：`ekoc.exe` 是动态链接的，
+    缺 MinGW 运行库时它照样存在、能被 stat 到，跑起来是 0xC0000135。
+    存在性检查会判它可用，然后 31 个用例整片假红 —— 那正是 E34 记的那件事。
+    """
+    if not os.path.exists(path):
+        return False, None, "文件不存在"
+    if not os.path.isfile(path):
+        return False, None, "不是文件"
+    try:
+        r = subprocess.run([path, "--version"], capture_output=True, text=True,
+                           encoding="utf-8", errors="replace",
+                           timeout=TIMEOUT_PROBE, cwd=ROOT)
+    except subprocess.TimeoutExpired:
+        return False, None, "--version 超时 %ds" % TIMEOUT_PROBE
+    except OSError as e:
+        return False, None, "无法启动: %s" % e
+    if r.returncode == 0 and (r.stdout or "").startswith("ekoc "):
+        return True, 0, r.stdout.strip()
+    if r.returncode in (DLL_NOT_FOUND_RC, DLL_NOT_FOUND_RC_SIGNED):
+        return False, r.returncode, "rc=0x%08X —— **缺 DLL**，不是程序问题" % (
+            DLL_NOT_FOUND_RC)
+    return False, r.returncode, "rc=%s stdout=%r stderr=%r" % (
+        r.returncode, (r.stdout or "")[:80], (r.stderr or "").strip()[:80])
+
+
+def resolve_ekoc(explicit):
+    """返回 (路径, 说明行)。全部候选都不可用时打印诊断并 sys.exit(2)。
+
+    显式指定的 exe 不可用时**不回退** —— 「指定了 A 却悄悄跑了 B」意味着
+    换了被测物，比报「A 跑不起来」严重得多。
+    """
+    cands, how = ekoc_candidates(explicit)
+    notes = ["ekoc 来源: %s" % how]
+    tried = []
+    for path in cands:
+        ok, rc, detail = probe_ekoc(path)
+        if ok:
+            d, have = dll_neighbours(path)
+            notes.append("ekoc: %s" % path)
+            notes.append("  可用性实测: `%s --version` → %s"
+                         % (os.path.basename(path), detail))
+            notes.append("  exe 旁 MinGW DLL: %d/%d%s"
+                         % (len(have), len(MINGW_DLLS),
+                            ("（%s）" % ", ".join(have)) if have else ""))
+            return path, notes
+        tried.append((path, rc, detail))
+
+    print("ERROR: 找不到**能跑起来**的 ekoc.exe。" if not explicit else
+          "ERROR: 你指定的 ekoc.exe 跑不起来（不回退到别的 exe："
+          "换了 exe 就是换了被测物）。")
+    for path, rc, detail in tried:
+        d, have = dll_neighbours(path)
+        print("  [%s]" % path)
+        print("      %s" % detail)
+        print("      同目录 MinGW DLL: %d/%d%s"
+              % (len(have), len(MINGW_DLLS),
+                 ("（缺 %s）" % ", ".join(n for n in MINGW_DLLS
+                                         if n not in have)) if len(have) < 3 else ""))
+    if any(rc in (DLL_NOT_FOUND_RC, DLL_NOT_FOUND_RC_SIGNED)
+           for _p, rc, _d in tried):
+        print()
+        print("  0x%08X = 缺 MinGW 运行库 DLL（ekoc.exe 是动态链接的）。" % DLL_NOT_FOUND_RC)
+        print("  两条修法，任选一条：")
+        for d in (os.path.join(ROOT, "build", "baseline"),
+                  os.path.join(ROOT, "interpreter")):
+            if not os.path.isdir(d):
+                continue
+            have = [n for n in MINGW_DLLS if os.path.exists(os.path.join(d, n))]
+            if have:
+                print("    · 用这个副本：$env:EKO_BIN = '%s'"
+                      % os.path.join(d, "ekoc.exe"))
+                print("        （该目录下已有 %d/%d 个 DLL: %s）"
+                      % (len(have), len(MINGW_DLLS), ", ".join(have)))
+        print('    · 把工具链 bin 加进 PATH：'
+              '$env:PATH = "C:\\Environment\\cpp\\mingw64\\bin;$env:PATH"')
+        print("    · 自己拷三个过去：把 %s 拷到 ekoc.exe 所在目录"
+              % ", ".join(MINGW_DLLS))
+    print()
+    print("  注意：**本文件不会在 exe 跑不起来时把结果当断言结论报出去**。")
+    print("        收口清单 E34 记的那 31 个 FAIL 就是缺 DLL 造成的整片假红 ——")
+    print("        照着跑下去，每条都会写「期望 rc=1，实际 rc=%d」，" % DLL_NOT_FOUND_RC)
+    print("        读起来像「错误信息全坏了」，实际一个产品缺陷都没有。")
+    sys.exit(2)
 
 
 class Case:
@@ -396,13 +532,6 @@ def check(case, target, rc, out, err):
     return (not bad), bad
 
 
-# 只扫优化 VM：非优化 VM（vm/VM.hpp）里目前还有同样一批 opcode 名泄漏
-# （doc/error-message-quality.md 遗留项 L9）。用户碰不到它 ——
-# use_optimized_vm 默认 true，而唯一的开关只会把它设为 true，没有关闭路径 ——
-# 所以本轮没改，本检查也**不**去扫它，避免把一条已知负债变成每天的红。
-# L9 修掉之后，应把 VM_SRC 扩成两个文件。
-VM_SRC = os.path.join(ROOT, "interpreter", "vm", "VMOptimized.hpp")
-
 OPNAME_RE = re.compile(r'(cerr\s*<<\s*"|error_message\s*=\s*")\s*OP_[A-Z_]+')
 
 
@@ -433,10 +562,18 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--target", choices=("vm", "native", "both"), default="vm")
     ap.add_argument("--only", help="只跑 tag 含该子串的用例")
+    ap.add_argument("--eko", default=os.environ.get("EKO_BIN"),
+                    help="指定 ekoc.exe（不可用时报错，不静默回退）")
     args = ap.parse_args()
-    if not os.path.exists(EKOC):
-        print("ERROR: ekoc.exe not found")
-        return 2
+
+    # ── E5/E34 预检：先证明 exe 能跑，再谈断言 ──
+    # 「存在」不算「能跑」。缺 DLL 时 exe 存在、能被 stat 到，跑起来是
+    # 0xC0000135，然后 31 个用例整片假红。预检不过就 exit 2。
+    global EKOC
+    EKOC, notes = resolve_ekoc(args.eko)
+    for n in notes:
+        print(n)
+    print()
 
     targets = ["vm", "native"] if args.target == "both" else [args.target]
     cases = [c for c in CASES if not args.only or args.only in c.tag]
