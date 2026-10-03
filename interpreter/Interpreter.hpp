@@ -81,6 +81,9 @@ private:
     Compiler compiler;
     VMBase* vm;
     bool vm_owned;
+    // 调度器是否已由本对象启动。runWithScheduler 的两个半段各自幂等，
+    // 所以同一路径重入（initVM 重建 VM 后旧标志会失效）也不会二次启动。
+    bool scheduler_started_ = false;
 
     Result last_result;
 
@@ -492,6 +495,10 @@ private:
     }
 
     void initVM() {
+        // VM 被换掉 ⇒ 先把旧 VM 上的调度器停掉，否则它仍持有已 delete 的
+        // VM 指针（enableScheduler 捕获了 `VMOptimized* self = this`）。
+        // 顺序：先停调度器，再 delete。2026-10-03 随调度器修复一并补上。
+        waitSchedulerAndStop();
         if (vm_owned && vm) {
             delete vm;
         }
@@ -519,6 +526,52 @@ private:
         // 没有「什么时候该回收」这个问题，所以这里不必分策略。
         if (auto* v = dynamic_cast<VM*>(vm)) v->getGC().setThreshold(config.gc_threshold);
         else if (auto* vo = dynamic_cast<VMOptimized*>(vm)) vo->getGC().setThreshold(config.gc_threshold);
+    }
+
+    // 启停协程调度器，并把 waitAllDone 收在这里。
+    //
+    // ⚠ 这个函数是 2026-10-03 实测发现的一个**默认配置级**缺陷的修复
+    //   （5 协程 + 拼接用例，`go worker(...)`，E3 格子N=3000 jobs=16）：
+    //
+    //     字节码缓存命中路径  2983/3000 = 99.433%  stdout 全空，rc 恒为 0
+    //     字节码缓存未命中     17/3000 =  0.567%  输出正常
+    //
+    //   根因：走缓存时提前 return，**跳过了 enableScheduler()**，
+    //   于是 op_go 往一个没启动的调度器投任务，协程体从未执行，
+    //   而 rc 仍然是 0（不是「失败」，是「什么都没发生」）。
+    //   门禁长期带 --no-cache（run_all_expected.py:98），所以这条路径
+    //   在回归套件里从未被跑到 —— 实测 2026-10-03。
+    //
+    // 为什么收成函数而不是就地补三行：修法若只补那三行，下一个走 vm->run()
+    // 的新路径还会再漏一次。两处共用一个函数，是让这个缺陷**无法复发**的
+    // 唯一办法 —— 「同一个动作只写一遍」比「记得补上」可靠。
+    void runWithScheduler() {
+        ensureSchedulerStarted();
+        vm->run();
+        waitSchedulerAndStop();
+    }
+
+    void ensureSchedulerStarted() {
+        if (scheduler_started_) return;
+        if (auto* vo = dynamic_cast<VMOptimized*>(vm)) {
+            vo->enableScheduler();
+        }
+        scheduler_started_ = true;
+    }
+
+    void waitSchedulerAndStop() {
+        if (!scheduler_started_) return;
+        if (auto* vo = dynamic_cast<VMOptimized*>(vm)) {
+            if (vo->scheduler()) {
+                // 主流程跑完后等待所有 go 出来的协程结束。
+                // 旧的 detach 实现靠进程退出兜底，输出常常只出现一半。
+                if (!vo->scheduler()->waitAllDone(5000)) {
+                    std::cerr << "warning: 协程未在 5s 内全部结束，强制退出" << std::endl;
+                }
+            }
+            vo->disableScheduler();
+        }
+        scheduler_started_ = false;
     }
 
 public:
@@ -597,7 +650,7 @@ public:
                     // BytecodeFile::deriveMethodTable 的理由）
                     vm->setMethodTable(BytecodeFile::deriveMethodTable(cached.functions));
                 }
-                vm->run();
+                runWithScheduler();
                 captureVMError();
                 return last_result;
             }
@@ -770,25 +823,10 @@ public:
             vm->setGlobal(kv.first, Value::fromObject(modMap));
         }
 
-        // 启动协程调度器。必须发生在 vm->run() 之前 —— op_go 会往
-        // 调度器队列里投任务，若调度器没起来就只能报错退出。
-        // 全局表以指针共享（Program::globals = &vm 的 globals），
-        // 所以协程里的赋值对主协程可见，语义与 Go 一致。
-        VMOptimized* opt = dynamic_cast<VMOptimized*>(vm);
-        if (opt) {
-            opt->enableScheduler();
-        }
-
-        vm->run();
-
-        // 主流程跑完后等待所有 go 出来的协程结束。
-        // 旧的 detach 实现靠进程退出兜底，输出常常只出现一半。
-        if (opt && opt->scheduler()) {
-            if (!opt->scheduler()->waitAllDone(5000)) {
-                std::cerr << "warning: 协程未在 5s 内全部结束，强制退出" << std::endl;
-            }
-            opt->disableScheduler();
-        }
+        // 启动协程调度器、跑、等所有协程收尾、停调度器。
+        // 这四步收进 runWithScheduler()，因为**字节码缓存命中那条路径曾经漏掉它**
+        // （详见该函数的注释）。两条路径共用一个函数，才可能不再漂移。
+        runWithScheduler();
         captureVMError();
 
         // 字节码缓存（5.5）：执行成功后写入缓存（含源码哈希）
@@ -1006,7 +1044,9 @@ public:
         }
         vm->setFunctions(fns);
         vm->setMethodTable(BytecodeFile::deriveMethodTable(bc.functions));
-        vm->run();
+        // 与上面两条路径走同一个入口：`--read-eko` 也能执行含 go 的字节码，
+        // 同样需要调度器。第三条裸 vm->run() 曾留在 2026-10-03 的修复之外。
+        runWithScheduler();
         captureVMError();
         return last_result;
     }

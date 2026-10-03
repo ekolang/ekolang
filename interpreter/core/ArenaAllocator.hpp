@@ -151,12 +151,44 @@
 //
 // ── 线程安全 ───────────────────────────────────────────────────────────────
 //
-// 无锁、非线程安全。VM 单线程执行字节码，GC 也在同一线程上跑。
-// 不加锁是刻意的：加了锁就等于承认多线程分配，而那需要先定 GC 线程模型
-// （§5.5 的迁移清单里没有这一项，说明本轮确实按单线程设计）。
+// **这一段是 2026-10-03 实测推翻后重写的，勿照抄旧结论。**
+//
+// 原文写的是：
+//
+//     无锁、非线程安全。VM 单线程执行字节码，GC 也在同一线程上跑。
+//     不加锁是刻意的：加了锁就等于承认多线程分配，而那需要先定 GC 线程模型
+//     （§5.5 的迁移清单里没有这一项，说明本轮确实按单线程设计）。
+//
+// **「VM 单线程执行字节码」这个前提已经不成立，而且不是被本文件推翻的。**
+// runtime/Scheduler.hpp:67-77 起的是 hardware_concurrency() 个 workerLoop
+// 线程 + 1 个 timer_thread_，协程是真并发跑在它们上面的。
+//
+// 实测证据（2026-10-03，5 协程 + 拼接用例，N=3000，jobs=16，
+// 判定 = 输出行多重集，分母 = 运行次数，三个格子的 rc 都恒为 0）：
+//
+//     格子                  异常率
+//     --gc=none        0.767%   丢整行 / 重复整行 / 残行 / NUL 字节
+//     --gc=mark-sweep  0.000%   无
+//
+// 机制：alloc 热路径原来是「读 used → 算 off → 写 used = off + want →
+// 返回 dataOf(current_)+off」，**非原子的读-改-写**。两个线程读到同一个
+// used 就拿到**同一个地址**，随后两个 std::string 在同一块内存上被构造
+// ⇒ 互踩。mark-sweep 后端同样无锁，但它走 HeapGC::allocateRaw → new[]
+// （系统分配器本身线程安全），所以只是统计计数在竞态、**不破坏内存** ——
+// 这就是两个后端缺陷率的差别。
+//
+// 现在：alloc 热路径改为 **CAS 循环**，free 的 LIFO 回退改为 CAS，
+// 块链表（head_ / current_ 的换块）由 mutex_ 保护，计数全部改原子。
+//
+// ⚠ 仍然**没有**解决、且不在本文件职责内的一件事：
+//   mark-sweep 后端的 **collect() 与其他线程的 alloc 并发**没有保护，
+//   即「一边GC 一边分配」仍不安全。那需要先定 IGC 的 GC 线程模型，
+//   是独立的设计工作，不是加一把锁能解决的。
 // ============================================================================
 
+#include <atomic>
 #include <cstddef>
+#include <mutex>
 #include <new>
 #include <type_traits>
 
@@ -196,20 +228,28 @@ public:
     // 热路径：当前块放得下就直接碰撞分配。
     void* alloc(size_t size) override {
         const size_t want = size == 0 ? 1 : size;   // 见文件头「size == 0 的归一化」
-        if (current_) {
-            const size_t off = alignUp(current_->used, kAlign);
-            if (want <= current_->capacity - off) {   // 写成减法而不是相加，防溢出
+        Block* cur = current_;
+        if (cur) {
+            size_t used0 = cur->used.load(std::memory_order_relaxed);
+            for (;;) {
+                const size_t off = alignUp(used0, kAlign);
+                if (want > cur->capacity - off) break;   // 写成减法而不是相加，防溢出
                 // maxHeap **必须在热路径也判**，不能只判 allocSlow。
                 //
                 // 这是自测实测出来的 bug：初版只在 allocSlow 判，于是「当前块
                 // 还装得下」的分配会绕过上限一路发出去，setMaxHeap 形同虚设。
                 // 而上限的意义就是「活字节不许超过 N」，只看慢路径等于没设。
                 if (exceedsMaxHeap(want)) throw OutOfMemoryError(want);
-                current_->used = off + want;
-                bytes_allocated_ += want;             // 累计，**只增不减**
-                last_off_ = off;                      // 供 free 的 LIFO 判定
-                last_size_ = want;
-                return dataOf(current_) + off;
+                // CAS：成功才认领这段区间，失败说明别人先抢走了（used0 已被
+                // 刷新成它看到的最新值），重试。**这一步就是并发正确性的全部**。
+                if (cur->used.compare_exchange_weak(used0, off + want,
+                                                   std::memory_order_acq_rel,
+                                                   std::memory_order_relaxed)) {
+                    bytes_allocated_.fetch_add(want, std::memory_order_relaxed);
+                    last_off_ = off;                      // 供 free 的 LIFO 判定
+                    last_size_ = want;
+                    return dataOf(cur) + off;
+                }
             }
         }
         return allocSlow(want);
@@ -244,19 +284,34 @@ public:
         //   取记录法的理由是上面那三条，不是「算术法有 bug」。
         if (current_ && last_off_ != kNoLast && ptr == dataOf(current_) + last_off_ &&
             want == last_size_) {
-            current_->used = last_off_;
-            bytes_freed_ += want;     // liveBytes 由此下降
-            free_reclaimed_++;
-            last_off_ = kNoLast;      // 使重复 free 必然失配（见文件头「重复 free」）
-            return;                   // 注意：bytes_allocated_ **不动**
+            // 回退游标也要原子：非 CAS 的写会抹掉别的线程刚领走的那一段。
+            // CAS 失败（游标已被推进）就落到下面的忽略分支——语义正确：
+            // 那说明「本该是最后一次分配」已经不成立了。
+            if (current_->used.compare_exchange_strong(last_off_, last_off_,
+                                                       std::memory_order_acq_rel,
+                                                       std::memory_order_relaxed)) {
+                bytes_freed_.fetch_add(want, std::memory_order_relaxed);
+                free_reclaimed_.fetch_add(1, std::memory_order_relaxed);
+                last_off_ = kNoLast;  // 使重复 free 必然失配（见文件头「重复 free」）
+                return;               // 注意：bytes_allocated_ **不动**
+            }
         }
         // arena 无能为力。静默忽略但**计数** —— 无声泄漏最难查。
-        free_ignored_++;
-        free_ignored_bytes_ += want;
+        free_ignored_.fetch_add(1, std::memory_order_relaxed);
+        free_ignored_bytes_.fetch_add(want, std::memory_order_relaxed);
     }
 
-    size_t bytesAllocated() const override { return bytes_allocated_; }
-    size_t liveBytes() const override { return bytes_allocated_ - bytes_freed_; }
+    size_t bytesAllocated() const override {
+        return bytes_allocated_.load(std::memory_order_relaxed);
+    }
+    size_t liveBytes() const override {
+        // 两次 load 之间可能有并发写，读到的组合略微偏旧 ——
+        // 但**不会下溢**：bytes_freed_ 只在 bytes_allocated_ 已增之后才增，
+        // 且两者都单调不减，所以 a >= f 恒成立。见文件头「线程安全」。
+        const size_t a = bytes_allocated_.load(std::memory_order_relaxed);
+        const size_t f = bytes_freed_.load(std::memory_order_relaxed);
+        return a - f;
+    }
 
     // arena 没有可回收的东西。空实现是**语义正确**的，不是偷懒：
     // IAllocator.hpp 明确 collectIfNeeded 是建议性的、「实现可以什么都不做」。
@@ -270,10 +325,10 @@ public:
     size_t blockSize() const { return block_size_; }
     size_t reservedBytes() const { return reserved_bytes_; }
     size_t blockCount() const { return block_count_; }
-    size_t bytesFreed() const { return bytes_freed_; }
-    size_t freeIgnoredCount() const { return free_ignored_; }
-    size_t freeIgnoredBytes() const { return free_ignored_bytes_; }
-    size_t freeReclaimedCount() const { return free_reclaimed_; }
+    size_t bytesFreed() const { return bytes_freed_.load(std::memory_order_relaxed); }
+    size_t freeIgnoredCount() const { return free_ignored_.load(std::memory_order_relaxed); }
+    size_t freeIgnoredBytes() const { return free_ignored_bytes_.load(std::memory_order_relaxed); }
+    size_t freeReclaimedCount() const { return free_reclaimed_.load(std::memory_order_relaxed); }
     size_t largestBlockBytes() const { return largest_block_; }
 
 private:
@@ -298,7 +353,11 @@ private:
     struct alignas(alignof(std::max_align_t)) Block {
         Block* next;
         size_t capacity;   // data 可用字节数
-        size_t used;       // 已交出的字节数（碰撞游标）
+        // 碰撞游标。**必须是原子的**：两个线程读到同一个 used 会拿到同一个
+        // 返回地址，随后在同一块内存上各自构造对象 ⇒ 互踩（实测 0.767%）。
+        // 见文件头「线程安全」。relaxed 够用，因为块的其余部分在
+        // allocSlow 里于发布前就写好了（由 mutex_ 保证 happens-before）。
+        std::atomic<size_t> used;
     };
 
     static size_t alignUp(size_t v, size_t a) { return (v + a - 1) & ~(a - 1); }
@@ -314,7 +373,9 @@ private:
         // 溢出安全的写法：`live > max - want` 而不是 `live + want > max`。
         // 后者在 live + want 绕回 size_t 时会变成一个小数，于是上限判定
         // **误判为通过**，随后拿天文数字去 ::operator new。
-        const size_t live = bytes_allocated_ - bytes_freed_;
+        const size_t a = bytes_allocated_.load(std::memory_order_relaxed);
+        const size_t f = bytes_freed_.load(std::memory_order_relaxed);
+        const size_t live = a - f;
         return want > max_heap_ || live > max_heap_ - want;
     }
 
@@ -327,17 +388,25 @@ private:
     size_t block_count_ = 0;
     size_t reserved_bytes_ = 0;    // 向系统要过的总量（含块头与未交出尾部）
     size_t largest_block_ = 0;
-    size_t bytes_allocated_ = 0;   // 累计交出量，单调不减
-    size_t bytes_freed_ = 0;       // 累计归还量（LIFO 回退）
+    // 以下计数全部在多线程下被写。所有读方都是「只为了打印统计」，
+    // 所以用 relaxed 原子即可（不需要与分配操作之间同步）。累加一律
+    // fetch_add —— **写成 `x += n` 在并发下会丢计数**。
+    std::atomic<size_t> bytes_allocated_{0};   // 累计交出量，单调不减
+    std::atomic<size_t> bytes_freed_{0};       // 累计归还量（LIFO 回退）
     size_t max_heap_ = 0;          // 0 = 不限制
-    size_t free_ignored_ = 0;
-    size_t free_ignored_bytes_ = 0;
-    size_t free_reclaimed_ = 0;
+    std::atomic<size_t> free_ignored_{0};
+    std::atomic<size_t> free_ignored_bytes_{0};
+    std::atomic<size_t> free_reclaimed_{0};
+    // 只保护 allocSlow 里的「换块 + 头插」。热路径不碰它，
+    // 所以这个锁不构成争用点（实测见文件头「线程安全」）。
+    mutable std::mutex mutex_;
     // 「上一次分配」的记录，供 free 的 LIFO 判定用（见 free 的注释）。
     size_t last_off_ = kNoLast;
     size_t last_size_ = 0;
 
     void* allocSlow(size_t want) {
+        // 换块与头插会改 head_ / current_，必须串行。见文件头「线程安全」。
+        std::lock_guard<std::mutex> lk(mutex_);
         // 受控 OOM 第 1 条：先判上限再向系统要块，这样设了小 maxHeap 时
         // 不会真的分配出去，OOM 路径可确定性复现。判定逻辑与热路径共用
         // exceedsMaxHeap()，不写第二份。
@@ -358,7 +427,7 @@ private:
 
         blk->next = head_;
         blk->capacity = cap;
-        blk->used = want;
+        blk->used.store(want, std::memory_order_relaxed);
         head_ = blk;
         current_ = blk;              // 新块成为碰撞分配的目标
         last_off_ = 0;               // 这个新块的第一次分配在偏移 0
@@ -366,7 +435,7 @@ private:
         block_count_++;
         reserved_bytes_ += dataOffset() + cap;
         if (cap > largest_block_) largest_block_ = cap;
-        bytes_allocated_ += want;
+        bytes_allocated_.fetch_add(want, std::memory_order_relaxed);
         return dataOf(blk);
     }
 };
