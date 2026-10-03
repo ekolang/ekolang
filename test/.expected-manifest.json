@@ -22,8 +22,58 @@
   ],
   "update_command": "python test\\verify_expected_manifest.py --update   # 仅新增",
   "amend_command": "python test\\verify_expected_manifest.py --amend <name> --reason \"<理由>\"",
-  "count": 89,
+  "count": 102,
   "files": {
+    "func_full.expected": {
+      "sha256": "8d08d4ba31438b59e802aef4835ac52671bd9709ceed6592f67eaa9e2d7232d4",
+      "bytes": 10,
+      "lines": 3,
+      "first_registered_sha256": "8d08d4ba31438b59e802aef4835ac52671bd9709ceed6592f67eaa9e2d7232d4",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
+    "gc_churn.expected": {
+      "sha256": "c06cf207752921de7816b206df6da50e58226cf3879967d180c04c51592f1907",
+      "bytes": 4042,
+      "lines": 3,
+      "first_registered_sha256": "c06cf207752921de7816b206df6da50e58226cf3879967d180c04c51592f1907",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
+    "gc_oom.expected": {
+      "sha256": "b93dc315ab0e645666babff8e5a59723d2710cf444906c5e6c903a7db9772c1e",
+      "bytes": 17,
+      "lines": 1,
+      "first_registered_sha256": "b93dc315ab0e645666babff8e5a59723d2710cf444906c5e6c903a7db9772c1e",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
+    "min2.expected": {
+      "sha256": "cb7dbbb6d97c9a78850c97c9649a849b1a4a08225eab9ded7260c2d48c91c51b",
+      "bytes": 5,
+      "lines": 2,
+      "first_registered_sha256": "cb7dbbb6d97c9a78850c97c9649a849b1a4a08225eab9ded7260c2d48c91c51b",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
+    "min3.expected": {
+      "sha256": "19bd43594d611fd3c5de3402d3d8639fca3b0adfc196be7f0624897dba519324",
+      "bytes": 4,
+      "lines": 2,
+      "first_registered_sha256": "19bd43594d611fd3c5de3402d3d8639fca3b0adfc196be7f0624897dba519324",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
     "nogc_alias_arena_adjacent.expected": {
       "sha256": "0350d180094d61df0dde487e04a89d718043871edc6eafa89fa47f2bc4553a36",
       "bytes": 1026,
@@ -360,6 +410,16 @@
       "amendments": [],
       "amend_count": 0
     },
+    "test_defer_min.expected": {
+      "sha256": "3028f953ebb3a9b8649c43189a8badbdac17fe8c04b4ca1a69f0170acc368141",
+      "bytes": 19,
+      "lines": 3,
+      "first_registered_sha256": "3028f953ebb3a9b8649c43189a8badbdac17fe8c04b4ca1a69f0170acc368141",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
     "test_delete.expected": {
       "sha256": "c93d459dea967be91f15f11581468c432a24e181e440b38a277f5e6b0fe8fce9",
       "bytes": 934,
@@ -510,6 +570,16 @@
       "amendments": [],
       "amend_count": 0
     },
+    "test_go_features.expected": {
+      "sha256": "73f0190c2c7d2e3d781b014297a06dd604c1c5521d3da175dd52657bf92f326e",
+      "bytes": 66,
+      "lines": 13,
+      "first_registered_sha256": "73f0190c2c7d2e3d781b014297a06dd604c1c5521d3da175dd52657bf92f326e",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
     "test_goroutine.expected": {
       "sha256": "0e7f8e266502b8059c2546d9fe756a98062b443d817f91587f44f458f2f66bb2",
       "bytes": 95,
@@ -569,6 +639,46 @@
       "registered_at": null,
       "amendments": [],
       "amend_count": 0
+    },
+    "test_int.expected": {
+      "sha256": "181210f8f9c779c26da1d9b2075bde0127302ee0e3fca38c9a83f5b1dd8e5d3b",
+      "bytes": 4,
+      "lines": 1,
+      "first_registered_sha256": "181210f8f9c779c26da1d9b2075bde0127302ee0e3fca38c9a83f5b1dd8e5d3b",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
+    "test_int2.expected": {
+      "sha256": "b48423a640db310a77dad17498abebd67502d2b1ae9d7ce3f7c76ca69a969d47",
+      "bytes": 8,
+      "lines": 2,
+      "first_registered_sha256": "b48423a640db310a77dad17498abebd67502d2b1ae9d7ce3f7c76ca69a969d47",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
+    "test_int_str.expected": {
+      "sha256": "181210f8f9c779c26da1d9b2075bde0127302ee0e3fca38c9a83f5b1dd8e5d3b",
+      "bytes": 4,
+      "lines": 1,
+      "first_registered_sha256": "181210f8f9c779c26da1d9b2075bde0127302ee0e3fca38c9a83f5b1dd8e5d3b",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
+    "test_int_val.expected": {
+      "sha256": "181210f8f9c779c26da1d9b2075bde0127302ee0e3fca38c9a83f5b1dd8e5d3b",
+      "bytes": 4,
+      "lines": 1,
+      "first_registered_sha256": "181210f8f9c779c26da1d9b2075bde0127302ee0e3fca38c9a83f5b1dd8e5d3b",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
     },
     "test_lang_fixes.expected": {
       "sha256": "41714ac65075e85738f927e9404fd44b328611af2ca59b305dc3ed83125945b6",
@@ -730,6 +840,16 @@
       "amendments": [],
       "amend_count": 0
     },
+    "test_range2.expected": {
+      "sha256": "7e24ca09ee9d2a42dba71d027f7ec580a326db187110d9fd886b856f5861bc8a",
+      "bytes": 13,
+      "lines": 4,
+      "first_registered_sha256": "7e24ca09ee9d2a42dba71d027f7ec580a326db187110d9fd886b856f5861bc8a",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
+    },
     "test_range_map.expected": {
       "sha256": "89a92125ff830089417ecf1b4a3ad0bbb0b3e1bb16479db583e50664e32918d0",
       "bytes": 846,
@@ -739,6 +859,16 @@
       "registered_at": null,
       "amendments": [],
       "amend_count": 0
+    },
+    "test_range_simple.expected": {
+      "sha256": "a1852ec81c3b20981618e10c24edce1a85ba43ef5f09aaf13bd44d6a715ed5b5",
+      "bytes": 9,
+      "lines": 3,
+      "first_registered_sha256": "a1852ec81c3b20981618e10c24edce1a85ba43ef5f09aaf13bd44d6a715ed5b5",
+      "first_registered_provenance": "registered-under-v2",
+      "registered_at": "2026-10-03T20:01:29+08:00",
+      "amend_count": 0,
+      "amendments": []
     },
     "test_rec.expected": {
       "sha256": "4c82a221b575ce7fe118b2e8cdf0764bf4ef570a3017e80b6d3438af9095f376",
