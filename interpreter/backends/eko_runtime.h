@@ -22,6 +22,7 @@
 // 容器类型（数组 / 字典）；native 侧以堆对象持有，对齐 VM 的 LIST/DICTIONARY。
 struct EkoVec;
 struct EkoMap;
+struct EkoChan;   // channel（对齐 VM 的 ChannelObject）
 
 // 堆上的字符串。引用计数**放在分配对象内部**而不是 EkoValue 里 —— payload
 // 只有 8 字节，装不下「指针 + 计数」两个词；计数与对象同生共死，也少一次
@@ -98,7 +99,7 @@ struct EkoValue {
     // 而且本项目 VM 侧的 Value 早就是同一个写法。与其在这里另立一套规矩，
     // 不如和参照实现保持一致 —— 真正要防的是「不看 tag 就读成员」，所以下面
     // 每个转换函数都把 tag 判全，不给误读留位置。
-    enum class T : uint8_t { NIL = 0, INT, NUM, BOOL, STR, VEC, MAP };
+    enum class T : uint8_t { NIL = 0, INT, NUM, BOOL, STR, VEC, MAP, CHAN };
 
     union {
         long long      i;      // T::INT；T::BOOL 复用（0/1）
@@ -192,6 +193,7 @@ struct EkoValue {
     // 的手段，现在标签分开了就不需要了）。
     static EkoValue vec(EkoVec* v) { EkoValue x; x.p = v; x.tag = T::VEC; return x; }
     static EkoValue map(EkoMap* m) { EkoValue x; x.p = m; x.tag = T::MAP; return x; }
+    static EkoValue chan(EkoChan* c) { EkoValue x; x.p = c; x.tag = T::CHAN; return x; }
 
     // 字符串。≤7 字节内联在 raw[1..] 里，一次分配都不做，也不需要计数；
     // 更长则 new 一个引用计数为 1 的 EkoStr。
@@ -229,11 +231,13 @@ struct EkoValue {
     bool isNum() const { return tag == T::INT || tag == T::NUM; }
     bool isVec() const { return tag == T::VEC; }
     bool isMap() const { return tag == T::MAP; }
+    bool isChan() const { return tag == T::CHAN; }
     bool isStr() const { return tag == T::STR; }
 
     bool        asBool() const   { return i != 0; }
     EkoVec*     vecp() const     { return static_cast<EkoVec*>(p); }
     EkoMap*     mapp() const     { return static_cast<EkoMap*>(p); }
+    EkoChan*    chanp() const    { return static_cast<EkoChan*>(p); }
 
     // 只在 tag == T::STR 时有效。内联长度被 raw[0] 的 bit1..7 限死（≤7），
     // 绝不会越出 payload 那 8 字节。
@@ -280,14 +284,154 @@ struct EkoValue {
             // 上直接分叉。这里跟 VM 对齐，别改回去。
             case T::STR:
             case T::VEC:
-            case T::MAP:  return true;
+            case T::MAP:
+            case T::CHAN: return true;
         }
         return false;
     }
 };
 static_assert(sizeof(EkoValue) == 16, "EkoValue 必须保持 16 字节（8 字节 payload + tag + 填充）");
 
-struct EkoVec { std::vector<EkoValue> items; };
+// 数组的槽位模型：**必须与 VM 的 ArrayObject（core/Object.hpp:115-178）逐字段对齐**。
+//
+// 以前这里是 `std::vector<EkoValue> items`，长度就是 size()，于是「越界写入」
+// 一律走 vector 原地扩容 —— 别名**永远**看得见。而 VM 是另一套：
+//     length   = 逻辑长度（len() 的返回值）
+//     capacity = 已分配槽位数 = slotsFor(length) = length*2 + 4
+//     下标 < capacity → 原地扩展 length，对象身份不变（别名可见）
+//     下标 >= capacity → 槽位不够，调用方必须**换一个新对象**（别名看不见）
+//
+// 这个差异是可观测的，不是内部细节：nogc_eq_array.eko 2.4 节就是用
+// 「别名长度跟不跟」当仪器量槽位数的。native 侧没有槽位模型，
+//     print("len 1 槽位数 =", slotcount(1))   →  native -1（永远量不到边界），
+//     print("字面量写[10] 别名 len =", visL(10)) → native 11（越界写原地扩了）
+// 两行都与 VM 分歧。修法不是「调个数字」，而是把槽位模型本身补上。
+//
+// 反例约束：**不能**像 VM 那样把 Value 塞进柔性数组。EkoValue 不是 POD
+// （长串带引用计数），core 的 `new (&elements[i]) Value()` + `(char*)obj` 分配
+// 在 native 会 UB。所以这里让槽位模型**骑在 std::vector 上**：
+//   · slots 是容量为 capacity 的真实槽位，用默认构造的 EkoValue 占位
+//   · length 是逻辑长度，与 capacity 分离
+// 于是「换对象」仍然由调用方（eko_set）显式做，语义与 VM 完全相同。
+struct EkoVec {
+    std::vector<EkoValue> slots;   // 已分配的槽位（size() == capacity）
+    size_t length = 0;             // 逻辑长度，len() 用它，**不是** slots.size()
+
+    // 与 ArrayObject::slotsFor(n) 同一个几何：n*2 + 4。两边必须同步改。
+    static size_t slotsFor(size_t n) { return n * 2 + 4; }
+
+    size_t capacity() const { return slots.size(); }
+    size_t size()   const { return length; }
+};
+
+// ── channel（对齐 VM 的 ChannelObject，core/Object.hpp:394-468）──
+//
+// 与 VM 同一套语义：容量 0 = 无缓冲（send 在满/无缓冲且无人接时挂起），
+// 容量 > 0 = 缓冲队列（FIFO），close 只置标记**不清空**缓冲，
+// 从「已 close 且取空」的 channel 接收得到 nil。
+//
+// 阻塞策略与 VM **必须不同**，这不是偷懒：VM 的 goroutine 是字节码级可挂起的
+// （op_chan_recv 直接 `park()` 然后 `return 0` 交还 OS 线程），而 native 的
+// `go` 是真 OS 线程、没有可挂起的调用栈。所以 native 侧用「真阻塞 + 唤醒」：
+// send/recv 阻塞在 cv 上，对面的 send/recv 调 notify 唤醒。容量 0 的
+// rendezvous 因此**可用**（VM 当前是一条已知缺陷，见 nogc_eq_chan 缺陷 F）。
+//
+// 语言层可观测语义（FIFO / capacity / close 后 drain / 取空给 nil）与 VM 一致；
+// 差异只在「谁能挂起、挂多久」，对不含 go 的单线程程序完全不可观测 ——
+// 而 VM 在单线程下用 blockingRecv / 直接 send，效果相同。
+struct EkoChan {
+    std::vector<EkoValue> buffer;
+    size_t capacity;
+    bool closed;
+    std::mutex m;
+    std::condition_variable cv;
+
+    explicit EkoChan(size_t cap) : capacity(cap), closed(false) {}
+
+    // 缓冲区有空位（或容量 0 无人接时由阻塞路径处理）就立即发送。
+    // 返回 false 表示「现在发不进去」：满了，或已关闭。
+    bool trySend(const EkoValue& v) {
+        std::lock_guard<std::mutex> lk(m);
+        if (closed) return false;
+        if (capacity > 0 && buffer.size() >= capacity) return false;
+        buffer.push_back(v);
+        cv.notify_all();
+        return true;
+    }
+
+    // 发送，必要时阻塞直到有空位、或 channel 关闭（关闭即放弃这次发送，
+    // 对齐 VM op_chan_send 里 `if (chan->isClosed()) DISPATCH();`）。
+    void send(const EkoValue& v) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&]{ return closed || (capacity > 0 && buffer.size() < capacity); });
+        if (closed) return;
+        buffer.push_back(v);
+        cv.notify_all();
+    }
+
+    // 快速接收：有数据就取；否则返回 false（含已关闭且取空）。
+    bool tryRecv(EkoValue& out) {
+        std::lock_guard<std::mutex> lk(m);
+        if (!buffer.empty()) {
+            out = buffer.front();
+            buffer.erase(buffer.begin());
+            return true;
+        }
+        return false;
+    }
+
+    // 阻塞接收：等到有数据 / 关闭。关闭且已取空 → 返回 false，调用方给 nil。
+    bool recv(EkoValue& out) {
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&]{ return closed || !buffer.empty(); });
+        if (!buffer.empty()) {
+            out = buffer.front();
+            buffer.erase(buffer.begin());
+            return true;
+        }
+        return false;
+    }
+
+    void close() {
+        std::lock_guard<std::mutex> lk(m);
+        closed = true;
+        cv.notify_all();
+    }
+};
+
+// 造一个 channel。size < 0 夹到 0（对齐 VM op_chan_make）。
+inline EkoValue eko_chan_make(long long size) {
+    if (size < 0) size = 0;
+    return EkoValue::chan(new EkoChan((size_t)size));
+}
+
+// `ch <- v`。非 channel 目标静默忽略（对齐 VM op_chan_send 对非 CHANNEL 的处理）。
+inline EkoValue eko_chan_send(const EkoValue& c, const EkoValue& v) {
+    if (c.isChan()) c.chanp()->send(v);
+    return v;
+}
+
+// `<-ch`。非 channel / 已关闭且取空 → nil（对齐 VM op_chan_recv）。
+inline EkoValue eko_chan_recv(const EkoValue& c) {
+    if (!c.isChan()) return EkoValue::nil_();
+    EkoValue out;
+    if (c.chanp()->recv(out)) return out;
+    return EkoValue::nil_();
+}
+
+// close(ch)。只认 channel；socket 的 close 由 eko_close 单独处理。
+inline EkoValue eko_chan_close(const EkoValue& c) {
+    if (c.isChan()) c.chanp()->close();
+    return EkoValue::nil_();
+}
+
+// 造一个 VM 意义上的数组：length = n，capacity = slotsFor(n)。
+inline EkoValue eko_vec_make(size_t n) {
+    EkoVec* v = new EkoVec();
+    v->slots.resize(EkoVec::slotsFor(n));
+    v->length = n;
+    return EkoValue::vec(v);
+}
 
 // map 的存储与**输出顺序**。
 //
@@ -431,10 +575,12 @@ inline void eko_print_impl(std::ostream& out, const EkoValue& v) {
         // 指针，不存在「标签是 OBJECT 但两个指针都为 null」这种值。
         case EkoValue::T::VEC: {
             out << "[";
-            const std::vector<EkoValue>& items = v.vecp()->items;
-            for (size_t i = 0; i < items.size(); ++i) {
+            // 打印按**逻辑长度** length 走，不是槽位数 capacity —— 槽位里下标
+            // >= length 的部分是默认 nil（VM 侧同样是 `elements[i]` 只到 length）。
+            const EkoVec* vec = v.vecp();
+            for (size_t i = 0; i < vec->length; ++i) {
                 if (i) out << ", ";
-                eko_print_impl(out, items[i]);
+                eko_print_impl(out, vec->slots[i]);
             }
             out << "]";
             break;
@@ -451,6 +597,7 @@ inline void eko_print_impl(std::ostream& out, const EkoValue& v) {
             out << "}";
             break;
         }
+        case EkoValue::T::CHAN:  out << "<chan>"; break;
     }
 }
 
@@ -663,11 +810,18 @@ inline EkoValue eko_float(const EkoValue& x) {
 inline EkoValue eko_string(const EkoValue& x) { return EkoValue::string_(eko_to_string(x)); }
 
 // ── append：返回**新**数组（对齐 VM 的 OP_APPEND，它同样复制后返回）──
+//
+// VM 的 OP_APPEND 造的新对象用 slotsFor(新长度) 定槽位（VMOptimized op_append：
+// ArrayObject::create(n+1)），所以这里也必须按槽位模型造，不能只 push_back ——
+// 否则 append 出来的数组 capacity 会被 std::vector 的增长策略决定（1,2,4,8…），
+// 与 slotsFor 的 n*2+4 不同，后续越界写的边界就跟着错。
 inline EkoValue eko_append(const EkoValue& arr, const EkoValue& elem) {
+    size_t n = arr.isVec() ? arr.vecp()->length : 0;
     EkoVec* nv = new EkoVec();
-    if (arr.isVec())
-        nv->items = arr.vecp()->items;   // std::vector 拷贝，天然对齐 VM 的逐元素复制
-    nv->items.push_back(elem);
+    nv->slots.resize(EkoVec::slotsFor(n + 1));
+    for (size_t i = 0; i < n; ++i) nv->slots[i] = arr.vecp()->slots[i];
+    nv->slots[n] = elem;
+    nv->length = n + 1;
     return EkoValue::vec(nv);
 }
 
@@ -691,6 +845,7 @@ inline EkoValue eko_eq(const EkoValue& a, const EkoValue& b) {
         // 都不相等。这里补上，两后端才一致。
         case EkoValue::T::VEC:  return EkoValue::boolean_(a.p == b.p);
         case EkoValue::T::MAP:  return EkoValue::boolean_(a.p == b.p);
+        case EkoValue::T::CHAN: return EkoValue::boolean_(a.p == b.p);
         // INT/NUM 走不到这里：上面的 isNum 分支已经兜住了。
         case EkoValue::T::INT:
         case EkoValue::T::NUM:  break;
@@ -730,8 +885,8 @@ inline EkoValue eko_index(const EkoValue& c, const EkoValue& k) {
     if (c.isVec()) {
         if (k.isNum()) {
             long long i = k.asInt();
-            if (i >= 0 && i < (long long)c.vecp()->items.size())
-                return c.vecp()->items[(size_t)i];
+            if (i >= 0 && i < (long long)c.vecp()->length)
+                return c.vecp()->slots[(size_t)i];
         }
         return EkoValue::nil_(); // 越界 → nil（对齐 VM）
     }
@@ -777,7 +932,7 @@ inline EkoValue eko_index(const EkoValue& c, const EkoValue& k) {
 // 两边要改就一起改成末尾倒数，不能一个夹 0 一个倒数。
 inline EkoValue eko_slice(const EkoValue& v, const EkoValue& lo, const EkoValue& hi) {
     if (v.isVec()) {
-        const size_t len = v.vecp()->items.size();
+        const size_t len = v.vecp()->length;
         long long low  = lo.isNil() ? 0 : (lo.isNum() ? lo.asInt() : 0);
         long long high = hi.isNil() ? static_cast<long long>(len)
                                      : (hi.isNum() ? hi.asInt()
@@ -799,8 +954,11 @@ inline EkoValue eko_slice(const EkoValue& v, const EkoValue& lo, const EkoValue&
         // 与 eko_append 同一形状：new 一个 EkoVec 逐元素搬（元素是 EkoValue，
         // 拷贝走的是共享 + 引用计数，见 EkoValue 的拷贝构造）。
         EkoVec* nv = new EkoVec();
+        const size_t n = (size_t)(high - low);
+        nv->slots.resize(EkoVec::slotsFor(n));
         for (long long i = low; i < high; ++i)
-            nv->items.push_back(v.vecp()->items[(size_t)i]);
+            nv->slots[(size_t)(i - low)] = v.vecp()->slots[(size_t)i];
+        nv->length = n;
         return EkoValue::vec(nv);
     }
     if (v.isStr()) {
@@ -841,28 +999,49 @@ inline EkoValue eko_get(const EkoValue& m, const std::string& key) {
     return EkoValue::nil_();
 }
 
-// 写入：a[i] = v / m[k] = v。越界数组写入会扩容（对齐 VM OP_SET_ELEM 的
-// 原地扩容语义；此处 std::vector 天然支持，故别名始终可见）。
+// 写入：a[i] = v / m[k] = v。
+//
+// **数组这一半必须与 VM 的 op_set_elem（VMOptimized.hpp:990 附近）逐条对齐**：
+//   下标 < capacity → 原地写，若下标 >= length 顺带扩展 length，对象身份不变；
+//   下标 >= capacity → 槽位不够，**造一个新对象**（槽位数为 slotsFor(index+1)），
+//                     拷旧元素、写新元素、length = index+1，别名看不见这次写入。
+// 返回值是「写入后的容器」：调用方（emitIndexAssignmentWrap）拿它回写变量名。
+// 这正是 VM 那条 `registers[objReg] = newObj` + `STORE` 的对应物。
 inline EkoValue eko_set(const EkoValue& c, const EkoValue& k, const EkoValue& v) {
     if (c.isVec()) {
         if (k.isNum()) {
             long long i = k.asInt();
             if (i >= 0) {
-                if (i < (long long)c.vecp()->items.size())
-                    c.vecp()->items[(size_t)i] = v;
-                else
-                    c.vecp()->items.resize((size_t)i + 1), c.vecp()->items[(size_t)i] = v;
+                EkoVec* vec = c.vecp();
+                if ((size_t)i < vec->capacity()) {           // 槽内：原地，别名可见
+                    vec->slots[(size_t)i] = v;
+                    if ((size_t)i >= vec->length) vec->length = (size_t)i + 1;
+                } else {                                      // 出槽：换对象，别名看不见
+                    EkoVec* nv = new EkoVec();
+                    nv->slots.resize(EkoVec::slotsFor((size_t)i + 1));
+                    for (size_t j = 0; j < vec->length; ++j) nv->slots[j] = vec->slots[j];
+                    nv->slots[(size_t)i] = v;
+                    nv->length = (size_t)i + 1;
+                    return EkoValue::vec(nv);
+                }
             }
         }
+        return c;
     } else if (c.isMap()) {
         c.mapp()->set(eko_to_string(k), v);
+        // 返回**容器本身**，不是 v。调用方（assignIndexTarget / emitAssign）
+        // 用 `doc = eko_set(doc, ...)` 回写目标：返回 v 会把 globalBag 这种
+        // 全局 map 直接覆盖成刚写进去的整数，之后 len(globalBag) 恒为 0。
+        // VM 的 op_set_elem 同样不返回被写值，这条以前靠「调用方丢弃返回值」
+        // 侥幸没暴露，越界换对象路径一上来就把它揭穿了。
+        return c;
     }
     return v;
 }
 
 inline EkoValue eko_len(const EkoValue& v) {
     // VM 的 op_len 返回 Value::fromInt(...)，所以这里也必须是 integer()
-    if (v.isVec()) return EkoValue::integer((long long)v.vecp()->items.size());
+    if (v.isVec()) return EkoValue::integer((long long)v.vecp()->length);
     // VM 的 OP_LEN 对 MAP 返回 visibleCount()（= entry_count 减去 `__` 内建键），
     // 不是桶数、也不是裸的 entry_count —— 用 count() 会把 class 实例的
     // `__type` 也算成「用户放进去的一个东西」，和打印结果对不上。
@@ -934,6 +1113,7 @@ inline std::string eko_dispatch_tag(const EkoValue& v) {
     }
     if (v.isVec()) return "array";
     if (v.isStr()) return "string";
+    if (v.isChan()) return "chan";
     if (v.type() == EkoValue::T::NIL)  return "nil";
     if (v.type() == EkoValue::T::BOOL) return "bool";
     if (v.type() == EkoValue::T::INT)  return "int";
@@ -1346,4 +1526,11 @@ inline EkoValue eko_close(const EkoValue& fdV) {
     eko_sock_t s = eko_sock_of(fdV);
     if (s != EKO_INVALID_SOCK) eko_sock_closefd(s);
     return EkoValue::nil_();
+}
+
+// 语言层 `close(c)` 的统一入口：按值类型在 channel 与 socket 之间分派。
+// 放在 socket 段之后（eko_close 已定义），生成的代码对 close(x) 一律调它。
+inline EkoValue eko_close_any(const EkoValue& v) {
+    if (v.isChan()) return eko_chan_close(v);
+    return eko_close(v);
 }

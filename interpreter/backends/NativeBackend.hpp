@@ -14,6 +14,8 @@
 #include <cstdlib>
 #include <memory>
 #include "compiler/Lexer.hpp"
+#include "compiler/SemanticAnalyzer.hpp"
+#include "core/GcOptions.hpp"   // isGcBuiltinModule：`import "gc"` 是内置策略模块
 #include "parser/parser.hpp"
 #include "ast/ast.hpp"
 #include "backends/eko_runtime.h"
@@ -59,6 +61,41 @@ public:
                 err = "词法错误: " + Lexer::describeErrorToken(toks.back());
                 return false;
             }
+
+            // ── 缺陷二（2026-10-03）：语义前置检查 ──
+            //
+            // 以前 native 只共用 Lexer，**不跑** SemanticAnalyzer：`break` /
+            // `continue` 不在循环内、变量未声明这类**语言级**错误不会被拦下，
+            // 而是被原样发射成非法 C++，交由 g++ 报
+            //     error: break statement not within loop or switch
+            // 后果有二：
+            //   1. 本应带行:列的语言诊断降级成 C++ 编译器错误，用户看到的是
+            //      .gen.cpp 的行号（与 .eko 源码没有可推导映射）；
+            //   2. 差分工具 error_site() 从 stderr 抠不到 [行:列]，只能判
+            //      「两侧都拒绝（不比对位置）」，丢掉了位置一致性这个信号。
+            //
+            // 选择方案 (a)：**复用 VM 的 SemanticAnalyzer**（同一份实现、
+            // 同一批消息），保证同一段非法程序在两端由**同一个位置**、
+            // **同一句话**拒绝。运行点与 VM 一致：词法之后、语法/发射之前
+            //（语义分析只需要 token 流，本后端此时已有 toks）。
+            //
+            // 注意：source 已被 main.cpp 注入内建数学库前置，VM 分析的也是
+            // 同一份文本，所以这里不会把 prelude 误判成「未声明」。
+            {
+                SemanticAnalyzer sa;
+                if (!sa.analyze(toks)) {
+                    const auto& es = sa.getErrors();
+                    if (!es.empty()) {
+                        err = "错误 [" + std::to_string(es.front().line) + ":" +
+                              std::to_string(es.front().column) + "]: " +
+                              es.front().message;
+                    } else {
+                        err = "语义错误（SemanticAnalyzer 报错但未给出细节）";
+                    }
+                    return false;
+                }
+            }
+
             bool hasErr = false;
             auto prog = parser::Parser::parse(toks, hasErr);
             if (hasErr) { err = "语法错误（parser 报 hadError）"; return false; }
@@ -293,6 +330,9 @@ public:
             for (const auto& m : nb.modules)
                 if (bodyHasDefer(m.topStmts)) anyTopDefer = true;
             if (anyTopDefer) o << "    eko_defer_stack __ds;\n";
+            // main 的 C++ 作用域栈：模块顶层与主程序顶层共用 main 的函数体作用域。
+            nb.varScopes.clear();
+            nb.varScopes.push_back({});
             for (const auto& m : nb.modules) {
                 if (m.topStmts.empty()) continue;
                 auto savedAlias = nb.currentAlias;
@@ -458,6 +498,18 @@ private:
         return it == currentAlias.end() ? n : it->second;
     }
 
+    // 名字当前是否已在某个 C++ 作用域里可见（形参 / 全局 / 任意外层作用域）。
+    bool varVisible(const std::string& n) const {
+        if (params.count(n) || globals.count(n)) return true;
+        for (const auto& s : varScopes)
+            if (s.count(n)) return true;
+        return false;
+    }
+    // 在当前（最内层）C++ 作用域登记一次声明。
+    void varDeclare(const std::string& n) {
+        if (!varScopes.empty()) varScopes.back().insert(n);
+    }
+
     // 按 Interpreter::resolveModulePath 的规则找模块文件（前两条：相对当前文件
     // 目录、其 lib/ 子目录；再退回 CWD 及其 lib/）。
     static std::string resolveModulePath(const std::string& baseDir, const std::string& mod) {
@@ -487,6 +539,13 @@ private:
             if (!imp) continue;
             const std::string& mod = imp->module;
             if (modulePrefix.count(mod)) continue;    // 已加载
+            // `import "gc"` 是**内置策略模块，不是源码文件**（core/GcOptions.hpp:197
+            // GC_BUILTIN_MODULE）。VM 的 Interpreter::preprocessImports 对它走
+            // applyGcImportToOptions() 只切内存策略、不注入任何符号。native 侧
+            // 没有 EkoChan/GC 策略要切，但**必须认出来并跳过**，否则会去磁盘找
+            // gc.eko（全仓库根本没有这个文件）并报「无法找到模块: gc.eko」，
+            // 把一条合法的程序判死（实测 test_class_map.eko）。
+            if (isGcBuiltinModule(mod)) continue;
             // 先占位再递归：模块 A import B、B import A 时避免无限递归
             modulePrefix[mod] = mod + "__";
 
@@ -550,6 +609,17 @@ private:
     std::set<std::string> numVars;   // 可证明「永远是数值」的变量名
     std::set<std::string> intVars;   // 其中可证明「永远是 int」的（可走 long long 特化）
     std::set<std::string> floatVars; // 其中可证明「永远是 float」的（可走 double 特化）
+    // 缺陷五（2026-10-03）：`:=` 名字的 C++ 作用域栈。
+    //
+    // 只用来把「同名再次 `:=`」发射成**赋值**而不是再次声明。动机：
+    //   · eko 的块 `{ ... }` 在 native 里不产生 C++ 作用域（BlockStmt 只是
+    //     把子语句平铺进当前函数体），而 VM 的槽位表也是整个函数一张平表
+    //     —— 同名 `:=` 是写穿同一个槽（已知缺陷，见 nogc_scope_shadow_redeclare）。
+    //     若 native 再发一次 `EkoValue x = ...`，g++ 直接报 redeclaration。
+    //   · if/else/for/while 的**花括号**是真的 C++ 作用域，所以要 push/pop，
+    //     否则 `if(c){v:=1} else {v:=2}` 的 else 会把 v 当已声明而发赋值。
+    // 作用域里的名字只增不减（C++ 声明可见到作用域结束）。
+    std::vector<std::set<std::string>> varScopes;
     std::set<std::string> globals;   // 顶层 var：已声明为文件作用域的 EkoValue，
                                      // 这里只用来避免 main 里重复声明
     // 临时量名字的唯一序号。同一作用域里可以有多条多变量声明（每条都要一个
@@ -723,6 +793,29 @@ private:
             if (auto* tgt = dynamic_cast<const ast::VariableExpr*>(a->target.get())) {
                 candidates.insert(tgt->name);
                 defs.push_back({tgt->name, a->value.get()});
+            }
+        } else if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) {
+            // 缺陷三（2026-10-03）：`x := expr` 以前**完全不参与**数值类型推断。
+            //
+            // 深度原因：parser 把 `x := expr` 造的是 ShortVarDeclStmt（parser.hpp:510），
+            // 而本函数过去只认 VarStmt / AssignExpr。于是变量名只能靠「后面某处对
+            // 它赋值」被 collectDefs 捡到 —— `for k := n; k < 300; k = k+1` 里，
+            // 唯一的定义来自增量 `k = k+1`，isIntExpr(k+1) 自洽成立，k 被推成 int；
+            // 但**声明处**的初值 `n` 是形参（EkoValue），于是
+            //     EkoValue k = n;
+            //     for (; ((k) < (300LL)); k = ((k) + (1LL)))
+            // 声明装箱、使用按 long long —— g++ 报 no match for 'operator<'
+            // (operand types 'EkoValue' and 'long long int')。
+            //
+            // 修法：把短声明也登记成一个定义（单值多名字走同一表达式，与
+            // emitShortVarDecl 的解构规则一致）。初值不是数值时（形参、调用、
+            // 容器…）变量自然被 solveNum 剔除，声明与使用回到一致。
+            for (size_t i = 0; i < sv->names.size(); ++i) {
+                candidates.insert(sv->names[i]);
+                const ast::Expr* val = nullptr;
+                if (sv->values.size() == 1) val = sv->values[0].get();
+                else if (i < sv->values.size()) val = sv->values[i].get();
+                defs.push_back({sv->names[i], val});
             }
         } else if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
             collectDefs(es->expression.get(), defs, candidates);
@@ -1123,19 +1216,33 @@ private:
         //     → 编译期 invalid initialization of reference。
         //     装箱后外层若也被降级（见 emitFuncDef 的同名处理），两边都是 EkoValue。
         // 代价只是闭包体内不省装箱；换来的是"不生成错代码"这条底线。
-        auto savedNum = numVars;
-        auto savedInt = intVars;
-        auto savedFloat = floatVars;
-        numVars.clear(); intVars.clear(); floatVars.clear();
+        // 缺陷四（2026-10-03）：闭包体内引用外层**数值特化**变量时不再降级。
+        //
+        // 原实现把三档数值集合**清空**再发射闭包体，于是外层声明成
+        // `long long i` 的变量在 lambda 里被当成裸 EkoValue 引用：
+        //     eko_print_impl(std::cout, i)   // i 是 long long
+        // g++ 报 invalid initialization of reference 'const EkoValue&' from
+        // 'long long int'（实测 nogc_eq_closure.gen.cpp:249/261/269）。
+        //
+        // 保留外层集合（不 clear）后，emitExprRaw(VariableExpr) 照常给 i 打
+        // NUM 标记，值上下文由 wrapVal 装箱成 EkoValue::integer(i)，条件/
+        // 原生比较保持未装箱 —— 两边类型一致。闭包体里**新声明**的名字不在
+        // 外层集合里，仍按原样装箱（局部 `:=" 不会被本改动波及）。
+        //
+        // 写穿语义也顺带对上：`[&]` 捕获的是外层同一个 C++ 变量，
+        // `n = n+1` 走 emitAssign 的原生路径直接改外层，与 VM 的
+        // STORE_UPVALUE 一致（此前靠「一律装箱」也一致，这里保持不变）。
         bool hasReturn = false;
+        // lambda 自带一层 C++ 作用域；外层作用域仍在栈上，所以闭包内
+        // 对**外层可见名字**的 `:=` 会被判成写穿（VM upvalue 语义）。
+        varScopes.push_back({});
+        for (const auto& p : f.params) varScopes.back().insert(p);
         for (auto& st : f.body->statements) {
             if (dynamic_cast<const ast::ReturnStmt*>(st.get())) hasReturn = true;
             o << emitStmt(*st, ind + 1);
         }
+        varScopes.pop_back();
         if (!hasReturn) o << I(ind + 1) << "return EkoValue::nil_();\n";
-        numVars = savedNum;
-        intVars = savedInt;
-        floatVars = savedFloat;
 
         o << I(ind) << "};\n";
         return o.str();
@@ -1358,7 +1465,17 @@ private:
                 else if (name == "accept")    callee = "eko_accept";
                 else if (name == "recv")      callee = "eko_recv";
                 else if (name == "send")      callee = "eko_send";
-                else if (name == "close")     callee = "eko_close";
+                else if (name == "close") {
+                    // close(c) 有两个重载，NATIVE 侧必须区分：
+                    //   · channel  → eko_chan_close（置 closed + 唤醒等待者）
+                    //   · socket   → eko_close（原来的行为）
+                    // VM 侧也是按值类型分派的：close 在 channel 上走 OP_CHAN_CLOSE，
+                    // 在 socket 上走 OP_SOCK_CLOSE。之前这里一律映射 eko_close
+                    // （socket 版），channel 的 close 会被丢进 socket 路径做类型
+                    // 误判。用 eko_close_any 在**运行期**按 tag 分派，静态类型
+                    // 推不出来时也不会走错。
+                    callee = "eko_close_any";
+                }
                 else if (name == "port")      callee = "eko_port";
                 // 协程控制内建。yield 无参、tasks 无参，所以下面 emitExprRaw
                 // 走的 `callee + "()"` 分支正好对上。语义对齐 VM 的 OP_YIELD
@@ -1424,6 +1541,29 @@ private:
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(&e)) {
             return { "eko_index(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ")", EmitRes::VALUE };
         }
+        // 造 channel：`make(chan T, n)` 与 `chan(T, n)` 归一成同一个 MakeChanExpr
+        // （ast.hpp:220）。元素类型 T **不参与运行期**（channel 不按类型分槽，
+        // 与 VM 的 op_chan_make 一致，它也只读 size），只有 capacity 有用。
+        // 省略 capacity = 无缓冲，补常量 0。
+        if (auto* mc = dynamic_cast<const ast::MakeChanExpr*>(&e)) {
+            std::string cap = mc->capacity ? emitExprVal(*mc->capacity)
+                                           : "EkoValue::integer(0LL)";
+            return { "eko_chan_make((" + cap + ").asInt())", EmitRes::VALUE };
+        }
+        // 类型名 / `chan T` 当**值**用（`x := chan int`、类型名作实参）。
+        // 类型不是运行期值，VM 侧同样给 nil（test_chan_type.eko「行为变化 4」：
+        // `x := bool` 得 nil 而非报错）。以前没有这一支，直接落到文件末尾的
+        //「不支持的表达式类型」，把一条合法程序判死 —— 这正是 test_channels
+        // 报「不支持的表达式类型」的原因（parseNot 对 `chan(T,n)` 的 T 走了
+        // primary，产出了 TypeExpr）。
+        if (dynamic_cast<const ast::TypeExpr*>(&e)) {
+            return { "EkoValue::nil_()", EmitRes::VALUE };
+        }
+        // 接收表达式 `<-ch`（ast.hpp:143）。可出现在语句位置（`v := <-ch`）
+        // 或嵌在表达式里（`print(<-ch)` / `t + (<-ch)`）。
+        if (auto* re = dynamic_cast<const ast::RecvExpr*>(&e)) {
+            return { "eko_chan_recv(" + emitExprVal(*re->channel) + ")", EmitRes::VALUE };
+        }
         if (auto* sl = dynamic_cast<const ast::SliceExpr*>(&e)) {
             // 省略的一端传 `nil`（不是 0）：`a[:2]` 的 low 和 `a[1:]` 的 high
             // 都是「这一端没写」，与「写了 0」是两回事 —— 靠 eko_slice 自己
@@ -1473,9 +1613,15 @@ private:
                      EmitRes::VALUE };
         }
         if (auto* li = dynamic_cast<const ast::ListExpr*>(&e)) {
+            // 按槽位模型造数组：length = 元素数，capacity = slotsFor(length)。
+            // 不能 `new EkoVec` 再逐个 push_back —— 那会得到 slots.size()==length
+            // 的「零余量」数组，越界写立刻换对象，与 VM 的 n*2+4 余量分歧。
             std::ostringstream o;
-            o << "([&]() -> EkoValue { EkoVec* __v = new EkoVec(); ";
-            for (auto& el : li->elements) o << "__v->items.push_back(" << emitExprVal(*el) << "); ";
+            o << "([&]() -> EkoValue { EkoVec* __v = new EkoVec(); "
+              << "__v->slots.resize(EkoVec::slotsFor(" << li->elements.size() << ")); ";
+            for (size_t i = 0; i < li->elements.size(); ++i)
+                o << "__v->slots[" << i << "] = " << emitExprVal(*li->elements[i]) << "; ";
+            o << "__v->length = " << li->elements.size() << "; ";
             o << "return EkoValue::vec(__v); })()";
             return { o.str(), EmitRes::VALUE };
         }
@@ -1519,12 +1665,20 @@ private:
             std::string n = vname(name);
             if (globals.count(name)) {
                 o << t << n << " = " << boxedExpr << ";\n";
+            } else if (varVisible(name)) {
+                // 同名再次 `:=` → 写穿（块级/函数级/闭包捕获均按 VM 平表槽位语义）。
+                if (intVars.count(name))        o << t << n << " = (" << boxedExpr << ").asInt();\n";
+                else if (floatVars.count(name)) o << t << n << " = (" << boxedExpr << ").asNum();\n";
+                else                            o << t << n << " = " << boxedExpr << ";\n";
             } else if (intVars.count(name)) {
                 o << t << "long long " << n << " = " << boxedExpr << ".asInt();\n";
+                varDeclare(name);
             } else if (floatVars.count(name)) {
                 o << t << "double " << n << " = " << boxedExpr << ".asNum();\n";
+                varDeclare(name);
             } else {
                 o << t << "EkoValue " << n << " = " << boxedExpr << ";\n";
+                varDeclare(name);
             }
         };
         if (sv.values.size() == 1 && sv.names.size() == 1) {
@@ -1532,11 +1686,24 @@ private:
             EmitRes r = emitExprRaw(*sv.values[0]);
             if (globals.count(name)) {
                 o << t << vname(name) << " = " << wrapVal(r) << ";\n";
+            } else if (varVisible(name)) {
+                // 同名再次 `:=` → 赋值（不再发声明），避免 g++ redeclaration。
+                std::string n = vname(name);
+                if (r.kind == EmitRes::NUM && (intVars.count(name) || floatVars.count(name)))
+                    o << t << n << " = " << r.code << ";\n";
+                else if (intVars.count(name))
+                    o << t << n << " = (" << wrapVal(r) << ").asInt();\n";
+                else if (floatVars.count(name))
+                    o << t << n << " = (" << wrapVal(r) << ").asNum();\n";
+                else
+                    o << t << n << " = " << wrapVal(r) << ";\n";
             } else if (numVars.count(name) && r.kind == EmitRes::NUM) {
                 o << t << (r.isInt ? "long long " : "double ") << vname(name)
                   << " = " << r.code << ";\n";
+                varDeclare(name);
             } else {
                 o << t << "EkoValue " << vname(name) << " = " << wrapVal(r) << ";\n";
+                varDeclare(name);
             }
             return;
         }
@@ -1550,7 +1717,7 @@ private:
         //     func one() { return 9 }
         //     n, o := one()     → nil nil    不是 9 nil
         //     d, e, f := two()  → 1 2 nil    越界给 nil
-        // 直接写 __sv0.vecp()->items[i] 会在这两种输入上崩（vecp() 是 nullptr
+        // 直接写 __sv0.vecp()->slots[i] 会在这两种输入上崩（vecp() 是 nullptr
         // 或下标越界），所以这里必须过运行时那个函数。
         if (sv.names.size() > 1 && sv.values.size() == 1) {
             EmitRes r = emitExprRaw(*sv.values[0]);
@@ -1577,6 +1744,36 @@ private:
         }
     }
 
+    // 索引赋值 `obj[K] = V` 的发射。返回一段**赋值语句**（不含结尾 ';'）。
+    //
+    // 普通情况 doc 是名字 / 成员，直接 `doc = eko_set(doc, K, V)`；换对象时
+    // doc 被重绑定到新数组，别名按 VM 语义分别可见 / 不可见。
+    //
+    // 模块全局量的成员链（`mod.g[i] = v`）要特殊处理：`mod.g` 展开成文件作用域
+    // 的 `mod__g` C++ 变量，但它不是左值名字（emitExprVal(MemberExpr) 对模块
+    // 成员返回的是**值**），所以先取到 doc，写完再回写 `mod__g = doc`。
+    std::string assignIndexTarget(const ast::IndexExpr* idx, const std::string& val) {
+        std::string idxs = emitExprVal(*idx->index);
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
+            std::string n = vname(v->name);
+            return n + " = eko_set(" + n + ", " + idxs + ", " + val + ")";
+        }
+        if (auto* mem = dynamic_cast<const ast::MemberExpr*>(idx->object.get())) {
+            if (auto* mv = dynamic_cast<const ast::VariableExpr*>(mem->object.get())) {
+                auto it = modulePrefix.find(mv->name);
+                if (it != modulePrefix.end()) {
+                    std::string doc = it->second + mem->member;
+                    return doc + " = eko_set(" + doc + ", " + idxs + ", " + val + ")";
+                }
+            }
+        }
+        // 兜底：目标不是简单名字。eko_set 仍然执行（原地写对 map 有效），
+        // 只是换对象的结果无处回写 —— 与 VM「寄存器里的临时对象换掉就丢」
+        // 的情形一致。这种情况本身在语言里很罕见（下标表达式的对象几乎总是
+        // 变量 / 成员）。
+        return "eko_set(" + emitExprVal(*idx->object) + ", " + idxs + ", " + val + ")";
+    }
+
     // 赋值表达式（返回赋值表达式字符串，调用方负责结尾 ';'）
     std::string emitAssign(const ast::AssignExpr& a) {
         EmitRes rhs = emitExprRaw(*a.value);
@@ -1584,14 +1781,63 @@ private:
             std::string n = vname(v->name);
             if (numVars.count(v->name)) {
                 if (rhs.kind == EmitRes::NUM) return n + " = " + rhs.code;
-                return n + " = " + wrapVal(rhs); // 极少数推断与实情不符 → 回退装箱
+                // 缺陷一（2026-10-03）：目标已数值特化，但 rhs 是装箱值。
+                //
+                // `x += e` / `x -= e` / `x *= e` 由 parser 降级成
+                // `x = x <op> e` 后，<op> ∈ {+,-,*} 走 BinaryExpr 的 NUM 折叠
+                // 路径，直接得到未装箱表达式，所以一直是对的。`/=`（以及 `%=`）
+                // 不同：`/`、`%` 因为除零守卫**一律**走 eko_div / eko_mod，
+                // 返回 EmitRes::VALUE。直接 `x = eko_div(...)` 生成
+                //     long long x = EkoValue
+                // g++ 报 cannot convert 'EkoValue' to 'long long int'。
+                //
+                // 修法：按目标的特化类型就地拆箱。整数目标用 asInt()（向零
+                // 截断 —— 与 eko_div 对 int/int 的语义一致），浮点目标用
+                // asNum()。**不**在这里把 `/` 折叠成 C++ 的 `/`：那会绕过
+                // eko_div_zero_guard，动态除数 0 从「受控 panic」变成整数
+                // SIGFPE / 浮点 ±Inf，与 VM 不一致。
+                //
+                // 只在 intVars / floatVars 明确时才拆箱：numVars 里还有一类
+                // 「数值但 int/float 未定」的名字，它们在 VarStmt 里是拿初始
+                // 表达式的 isInt 决定声明类型的，拆箱可能对错类型；那一类保持
+                // 原行为（与本次修复前完全一致，不引入新回归）。
+                if (intVars.count(v->name))
+                    return n + " = (" + wrapVal(rhs) + ").asInt()";
+                if (floatVars.count(v->name))
+                    return n + " = (" + wrapVal(rhs) + ").asNum()";
+                return n + " = " + wrapVal(rhs); // int/float 未定：保持原样
             }
             return n + " = " + wrapVal(rhs);
         }
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(a.target.get())) {
-            return "eko_set(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ", " + wrapVal(rhs) + ")";
+            // 目标可能是数组/dict 的成员：`m["k"] = v` / `arr[i] = v`。
+            //
+            // eko_set 对数组可能**换对象**（下标超出 capacity，对齐 VM op_set_elem），
+            // 所以返回值必须回写整个目标表达式，不能只调一次 eko_set 丢掉结果 ——
+            // 那样换出来的新对象没人引用，别名看不见这次写入，越界写被静默丢弃。
+            // assignIndexTarget 返回一段赋值语句，调用方加 ';'。
+            return assignIndexTarget(idx, wrapVal(rhs));
         }
         if (auto* mem = dynamic_cast<const ast::MemberExpr*>(a.target.get())) {
+            // 成员赋值的**三种**目标，必须分开：
+            //   · 模块全局量 `mod.g = v`：展开成文件作用域变量 `mod__g`，直接赋值；
+            //   · 顶层全局 map 的字段 `g.k = v`：g 是文件作用域的 EkoValue 全局量，
+            //     必须回写它（改字段不会改 g 这个变量本身，但保持与下标赋值同形）；
+            //   · 普通对象 / 字典：`x.f = v` 改那个 map，原地生效，不需要回写。
+            //
+            // 以前这里一律发 `eko_set(...)` 而**丢掉返回值**，于是全局 map 的字段
+            // 赋值整条不生效：test_escape_summary 的 globalStore 里
+            // `globalBag[1] = n` 走的是 IndexExpr 分支（OK），但换成 `g.k = v`
+            // 形态就静默丢写。
+            if (auto* mv = dynamic_cast<const ast::VariableExpr*>(mem->object.get())) {
+                auto it = modulePrefix.find(mv->name);
+                if (it != modulePrefix.end())
+                    return it->second + mem->member + " = " + wrapVal(rhs);
+                std::string gn = vname(mv->name);
+                if (globals.count(mv->name))
+                    return gn + " = eko_set(" + gn + ", EkoValue::string_(\""
+                           + escape(mem->member) + "\"), " + wrapVal(rhs) + ")";
+            }
             return "eko_set(" + emitExprVal(*mem->object) + ", EkoValue::string_(\"" + escape(mem->member) + "\"), " + wrapVal(rhs) + ")";
         }
         throw std::runtime_error("native backend: 仅支持对简单变量 / 索引 / 成员的赋值");
@@ -1721,6 +1967,7 @@ private:
             // 与 C++ 不同，所以不能直接生成 C++ switch。
             std::ostringstream o;
             o << t << "{\n";
+            varScopes.push_back({});
             o << I(ind + 1) << "EkoValue __d = " << emitExprVal(*sw->discriminant) << ";\n";
             bool first = true;
             for (const auto& c : sw->cases) {
@@ -1738,6 +1985,7 @@ private:
             }
             if (!first) o << I(ind + 1) << "}\n";
             o << t << "}\n";
+            varScopes.pop_back();
             return o.str();
         }
         if (auto* tr = dynamic_cast<const ast::TryStmt*>(&s)) {
@@ -1745,9 +1993,13 @@ private:
             // 所以 catch 基本不会命中；仍按原结构生成以保持形状。
             std::ostringstream o;
             o << t << "try {\n";
+            varScopes.push_back({});
             o << emitStmt(*tr->tryBlock, ind + 1);
+            varScopes.pop_back();
             o << t << "} catch (...) {\n";
+            varScopes.push_back({});
             o << emitStmt(*tr->catchBlock, ind + 1);
+            varScopes.pop_back();
             o << t << "}\n";
             return o.str();
         }
@@ -1799,7 +2051,11 @@ private:
                 o << I(ind + 3) << "EkoValue " << rg->keyVar << " = EkoValue::string_(__ents[__e].first);\n";
             if (!rg->valueVar.empty())
                 o << I(ind + 3) << "EkoValue " << rg->valueVar << " = __ents[__e].second;\n";
+            varScopes.push_back({});
+            if (!rg->keyVar.empty())   varScopes.back().insert(rg->keyVar);
+            if (!rg->valueVar.empty()) varScopes.back().insert(rg->valueVar);
             o << emitStmt(*rg->body, ind + 3);
+            varScopes.pop_back();
             o << I(ind + 2) << "}\n";
             o << I(ind + 1) << "} else {\n";
             o << I(ind + 2) << "long long __n = eko_len(__coll).asInt();\n";
@@ -1811,7 +2067,11 @@ private:
                 o << I(ind + 3) << "EkoValue " << rg->keyVar << " = EkoValue::integer(__i);\n";
             if (!rg->valueVar.empty())
                 o << I(ind + 3) << "EkoValue " << rg->valueVar << " = __v;\n";
+            varScopes.push_back({});
+            if (!rg->keyVar.empty())   varScopes.back().insert(rg->keyVar);
+            if (!rg->valueVar.empty()) varScopes.back().insert(rg->valueVar);
             o << emitStmt(*rg->body, ind + 3);
+            varScopes.pop_back();
             o << I(ind + 2) << "}\n";
             o << I(ind + 1) << "}\n";
             o << t << "}\n";
@@ -1900,21 +2160,31 @@ private:
         }
         if (auto* i = dynamic_cast<const ast::IfStmt*>(&s)) {
             std::ostringstream o;
+            // if 的 init 子句、条件、两个分支共享同一个「if 作用域」；
+            // 每个分支各自的花括号又是独立作用域，所以再各 push 一层。
+            varScopes.push_back({});
             if (i->init) o << emitStmt(*i->init, ind);   // `if x := f(); ...`
             o << t << "if (" << emitCond(*i->condition) << ") {\n";
+            varScopes.push_back({});
             o << emitStmt(*i->thenBranch, ind + 1);
+            varScopes.pop_back();
             o << t << "}\n";
             if (i->elseBranch) {
                 o << t << "else {\n";
+                varScopes.push_back({});
                 o << emitStmt(*i->elseBranch, ind + 1);
+                varScopes.pop_back();
                 o << t << "}\n";
             }
+            varScopes.pop_back();
             return o.str();
         }
         if (auto* w = dynamic_cast<const ast::WhileStmt*>(&s)) {
             std::ostringstream o;
             o << t << "while (" << emitCond(*w->condition) << ") {\n";
+            varScopes.push_back({});
             o << emitStmt(*w->body, ind + 1);
+            varScopes.pop_back();
             o << t << "}\n";
             return o.str();
         }
@@ -1929,6 +2199,7 @@ private:
             // redeclaration。eko 里 `for i := ...` 的 `i` 作用域仅限本循环，
             // 所以这里必须自己造出对应的 C++ 作用域。
             o << t << "{\n";
+            varScopes.push_back({});
             // 初始化器保持为**前置语句**（它可能是 `var j = 0` 这样的声明，
             // 不是表达式），for 的第一个槽留空。
             if (f->initializer) o << emitStmt(*f->initializer, ind + 1);
@@ -1947,9 +2218,12 @@ private:
                     o << emitExprVal(*f->increment);
             }
             o << ") {\n";
+            varScopes.push_back({});
             o << emitStmt(*f->body, ind + 1);
+            varScopes.pop_back();
             o << t << "}\n";
             o << t << "}\n";
+            varScopes.pop_back();
             return o.str();
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(&s)) {
@@ -1981,6 +2255,13 @@ private:
                 o << emitStmt(*st, ind);
             }
             return o.str();
+        }
+        // channel 发送语句 `ch <- v`（ast.hpp:708）。作为语句，丢弃 eko_chan_send
+        // 的返回值。VM 里这条是 OP_CHAN_SEND（无 dst），native 侧对应「发一次、
+        // 不要结果」。
+        if (auto* sn = dynamic_cast<const ast::SendStmt*>(&s)) {
+            return t + "eko_chan_send(" + emitExprVal(*sn->channel) + ", "
+                   + emitExprVal(*sn->value) + ");\n";
         }
         throw std::runtime_error("native backend: 不支持的语句类型");
     }
@@ -2110,6 +2391,9 @@ private:
         if (bodyHasFunc(f.body->statements)) {
             numVars.clear(); intVars.clear(); floatVars.clear();
         }
+        // 新函数体：C++ 作用域栈清空，只留一个函数级作用域。
+        varScopes.clear();
+        varScopes.push_back({});
         bool hasReturn = false;
         // defer 栈必须是函数体的**第一条语句**。
         //
@@ -2129,6 +2413,7 @@ private:
         numVars = savedNum;
         intVars = savedInt;
         floatVars = savedFloat;
+        varScopes.clear();
         o << "}\n\n";
         return o.str();
     }

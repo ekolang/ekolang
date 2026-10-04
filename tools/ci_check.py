@@ -311,8 +311,29 @@ RE_BOTH_SUM = re.compile(
     r"(?:(\d+)\s*both-ok\s*/\s*(\d+)\s*need attention"      # 旧格式
     r"|(\d+)\s*passed\s*/\s*(\d+)\s*failed)"                # 新格式
     r"(?:\s*\([^)]*\))?\s*====", re.M)
-RE_CASE_STATUS = re.compile(
-    r"^\s*(?:\[FAIL\]\s+)?(\S+\.eko)\s+vm=(\S+)\s+native=(\S+)\s*$", re.M)
+# 逐例行：`<可选缩进>`、`<可选 [FAIL] >`、用例名，后面跟 **任意条**
+# `<target>/<lane>=<STATUS>`（target ∈ {vm, native}）。
+#
+# 格式来源（逐字抄 test/run_all_expected.py）：
+#   :522  cells = " ".join("%s/%s=%s" % (t, m, result[(name,t,m)][0]) for t,m in lanes)
+#   :524/:526  print("[FAIL] %-28s %s" % (name, cells))      <- 有 [FAIL] + 缩进
+#   :619-620   print("    %-28s %s" % (n, ...))              <- 4 空格缩进，无 [FAIL]
+# lane 条数**不写死**，由 :469-474 决定：
+#   --gc=both（默认）        → vm 2 条（none + mark-sweep）；--gc=none|mark-sweep → vm 1 条
+#   --native-gc=both         → native 2 条；默认 mark-sweep → native 1 条
+# 状态串取值（:477）：OK / MISMATCH / PARSE-GAP / COMPILE-FAIL / NOGC-REJECT /
+#   ERROR(rc=N) / TIMEOUT —— 都不含空格。
+#
+# 旧格式 `name vm=OK native=OK`（单段、无 lane）也仍能解析：RE_LANE_CELL 把
+# 没有 `/` 的 token 当成「target 直接跟 =STATUS」，lane 记为 None。加注释
+# 是为了下次格式再变时能一眼看出这里曾兼容过哪两代。
+RE_CASE_LINE = re.compile(
+    r"^[ \t]*(?:\[FAIL\][ \t]+)?(\S+\.eko)[ \t]+(.+?)[ \t]*$", re.M)
+
+# 逐例行尾部的一个 lane 片段：`target/lane=STATUS`。target 必须是 vm/native
+# 之一 —— 这是把逐例行与 `── 逐例 stats ──` 表（行里也有 `coll=1` 之类
+# `k=v`）区分开的关键；stats 表的首个 token 是 `coll`，会被这里拒掉。
+RE_LANE_CELL = re.compile(r"^([^/=]+)(?:/([^/=]+))?=(.+)$")
 
 # --target vm 的两种输出格式（run_all_expected.py:219 与 :262）
 RE_VM_FAIL = re.compile(r"^\[FAIL\]\s+(\S+\.eko)\s+\((\S+),\s*exit=(\S+)\)\s*$", re.M)
@@ -343,15 +364,59 @@ def parse_run_all_vm(stdout, expected_total):
             "single_backend": True}, None
 
 
+def _parse_case_cells(cells):
+    """把逐例行尾部的 `target/lane=STATUS ...` 拆成 [(target, lane, status)]。
+
+    返回 None 表示这**不是**逐例行（例如 `── 逐例 stats ──` 表里的
+    `coll=1 alive=0 ... differential` 行）—— 判据是每个 token 的 target
+    必须是 vm/native 之一。
+    lane 为 None 表示旧格式的单段 `target=STATUS`（见 RE_LANE_CELL 注释）。
+    """
+    out = []
+    for tok in cells.split():
+        m = RE_LANE_CELL.match(tok)
+        if not m:
+            return None
+        target, lane, st = m.group(1), m.group(2), m.group(3)
+        if target not in ("vm", "native"):
+            return None
+        out.append((target, lane, st))
+    return out or None
+
+
+def _aggregate_target(lane_states):
+    """把一个 target 的多条 lane 状态聚合成一个判据（**明确定义的规则**）：
+
+      - 该 target 一条 lane 都没有 → "OK"（没有它失败的证据，不臆测）
+      - 所有 lane 都是 "OK"        → "OK"
+      - 否则                        → **按打印顺序第一条非 OK 的 lane 的状态**
+
+    即：**vm 侧只要有一条 lane 非 OK，该例的 vm 就算不 OK；native 同理。**
+    这是判据本身，不许含糊。多条非 OK 时聚合值取第一条；完整逐 lane 明细
+    另存在 status_lanes 里（供 ra_code==1 的 finding 逐条说清是哪个 lane）。
+    """
+    if not lane_states:
+        return "OK"
+    for _lane, st in lane_states:
+        if st != "OK":
+            return st
+    return "OK"
+
+
 def parse_run_all(stdout, expected_total):
     """解析 --target both 的输出。
 
     格式来源：run_all_expected.py:246（桶计数）、:256（汇总）、
-    :196 与 :252-253（逐例 vm=/native=）。
+    :522-526 与 :619-620（逐例 `<target>/<lane>=<STATUS>` **任意条**）。
 
-    **只出现非 OK 的用例**（:191-192 continue），所以两边都 OK 的用例不在
-    逐例列表里 —— 桶计数是它们的唯一来源。这一点在 classify 里靠
-    both_ok 集合补齐，不会把「没出现在列表里」误判成「失败」。
+    **只出现非 OK 的用例**（:191-192 continue）**外加 GCDIVERGENCE 用例**
+    （:520 `if not bad and name not in divergence: continue` —— divergence 即使
+    所有 lane 都 OK 也会打一行）。所以两边都 OK 且无 divergence 的用例不在逐例
+    列表里 —— 桶计数是它们的唯一来源。这一点在 classify 里靠 both_ok 集合补齐，
+    不会把「没出现在列表里」误判成「失败」；divergence 那类会以 (OK, OK) 进
+    status，再由 classify 按差分结论判成 ANOMALY。
+
+    逐例聚合规则见 _aggregate_target：vm/native 各自「任一 lane 非 OK 即不 OK」。
     """
     buckets = {k: int(v) for k, v in RE_BUCKET.findall(stdout)}
     m = RE_BOTH_SUM.search(stdout)
@@ -378,11 +443,46 @@ def parse_run_all(stdout, expected_total):
                       % (sum(buckets.values()), total))
 
     status = {}
-    for name, vm, nat in RE_CASE_STATUS.findall(stdout):
-        if name not in status:          # :196 和 :252-253 会重复同一行
-            status[name] = (vm, nat)
+    status_lanes = {}      # name -> [(target, lane, status), ...]，原始逐 lane
+    for name, cells in RE_CASE_LINE.findall(stdout):
+        parsed = _parse_case_cells(cells)
+        if parsed is None:
+            continue                   # 不是逐例行（stats 表等）
+        if name in status:
+            continue                   # :522 与 :619 会对同一例重复打印
+        by_target = {"vm": [], "native": []}
+        for target, lane, st in parsed:
+            by_target[target].append((lane, st))
+        status[name] = (_aggregate_target(by_target["vm"]),
+                        _aggregate_target(by_target["native"]))
+        status_lanes[name] = parsed
     return {"total": total, "buckets": buckets, "status": status,
+            "status_lanes": status_lanes,
             "both_ok": both_ok, "need_attention": need_attention}, None
+
+
+def run_all_failure_items(ra, gated):
+    """run_all exit=1 时，把非通过用例及各自的具体 lane 列出来。
+
+    返回 [(name, ["vm/mark-sweep=MISMATCH", ...]), ...]，按用例名排序。
+    与 parse_run_all 的输出形状绑定：优先用 status_lanes 的逐 lane 明细；
+    --quick 的 vm-only 解析（parse_run_all_vm）没有 lane 明细，退回 status
+    的聚合值 `vm=<st> native=<st>`。
+    抽成独立函数是为了能被离线对照直接调用（不必整跑 11 分钟门禁）。
+    """
+    items = []
+    for f in sorted(gated):
+        lanes = ra.get("status_lanes", {}).get(f)
+        if lanes is not None:
+            bad = ["%s/%s=%s" % (t, (l or "?"), s)
+                   for t, l, s in lanes if s != "OK"]
+            if bad:
+                items.append((f, bad))
+            continue
+        st = ra.get("status", {}).get(f)
+        if st and (st[0] != "OK" or st[1] != "OK"):
+            items.append((f, ["vm=%s native=%s" % (st[0], st[1])]))
+    return items
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -775,14 +875,20 @@ def main():
     # 有基线但不在差分范围内 = run_all 会跑、差分永远不跑。这是个真实的
     # 覆盖缝隙，且没有任何工具会主动报（见报告 P1-4）。
     gated_not_differed = [f for f in gated_all if not f.startswith("test_")]
-    diff_scope_all = [f for f in gated_all if f.startswith("test_")]
+    # 差分的范围 = **所有** test_ 前缀的 .eko，**不要求**同名 .expected ——
+    # 这正是 diff_backends.py:290-291 的枚举口径（它不需要 golden）。
+    # ⚠ 此处曾误写成 `[f for f in gated_all if f.startswith("test_")]`，等于
+    # 额外套了「必须有基线」这个 diff_backends 根本没有的条件，把 12 个
+    # 「仅差分有覆盖、无基线」的用例排除在外，预期值因此少算 12（95→83），
+    # 触发 parse_diff_progress 的「解析数 ≠ 预期数」误报 P0。
+    diff_scope_all = [f for f in all_eko if f.startswith("test_")]
     # 本轮实际参与归因的集合（--only 会缩小它）。所有「逐例」结论都只覆盖
     # gated_scope —— 集合外的用例绝不会被算成通过，也不会算成失败。
     gated = [f for f in gated_all if (not args.only or args.only in f)]
     diff_scope = [f for f in diff_scope_all if (not args.only or args.only in f)]
     say("用例发现    : test/ 下 .eko 共 %d 个" % len(all_eko))
     say("             有基线（run_all 的范围）%d 个" % len(gated_all))
-    say("             其中 test_ 前缀（差分的范围）%d 个" % len(diff_scope_all))
+    say("             差分范围（test_ 前缀，不要求基线）%d 个" % len(diff_scope_all))
     say("             本轮归因范围: %d 个%s" % (len(gated),
                                             "" if not args.only else "（--only 过滤）"))
     say("")
@@ -848,6 +954,23 @@ def main():
         ra, ra_err2 = parser(ra_out, len(gated))
         if ra_err2:
             findings.append(("P0", "run_all 输出解析失败：%s" % ra_err2))
+
+    # ── run_all exit=1（有用例失败）的通路 ─────────────────────────────
+    # 旧代码只覆盖 exit==2（上面那一段），exit==1 既不产生 finding、也不
+    # 影响退出码 —— 这是 2026-10-03 实测确认的第二个洞。
+    # 分级 P1：run_all exit=1 语义就是「有用例失败」，对应本脚本退出码 1
+    # 那一档，不是 P0「数字不可信」。不降级（不是 P2），也不越级成 P0。
+    if ra_code == 1 and ra is not None:
+        fails = run_all_failure_items(ra, gated)
+        detail = "；".join("%s[%s]" % (f, ", ".join(b)) for f, b in fails)
+        findings.append((
+            "P1",
+            "run_all_expected.py 返回 1：**有用例失败**（need_attention=%s）。"
+            "非通过用例及各自的具体 lane：%s"
+            % (ra.get("need_attention", "?"),
+               detail or "（逐例解析没解出条目 —— 桶计数与逐例行可能又不自洽）")))
+        say("  · run_all 返回 1：**有用例失败**（%d 条），已计入逐例分类与退出码"
+            % len(fails))
 
     # ── diff_backends.py（能复用就复用）──
     diff = None
