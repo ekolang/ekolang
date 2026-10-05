@@ -1770,6 +1770,92 @@ public:
         return pos;
     }
 
+    // ── M0：函数名当值（设计模式计划 §6）────────────────────────────
+    //
+    // ## 为什么要有这条
+    //
+    // eko 还没有一等函数值（G1 未落地）。于是一个**函数名出现在值位置**
+    //     func add(a, b) { return a + b }
+    //     var g = add
+    //     print(g)              // -> nil, rc=0
+    // 编译期一路放行，运行期读一个不存在的全局量得 nil，**rc 仍是 0**。
+    //
+    // 为什么这个静默 nil 特别贵：G1 之前的每一次「用函数当值」的设计模式
+    // 尝试（策略 / 观察者 / 责任链 …）都会**悄悄失败** —— 程序能跑、输出看着
+    // 合理（nil 参与比较通常还是 false），而你以为你在用函数。先把它变成
+    // 明确的编译错误，G1 的验收才有干净的基线。
+    //
+    // ## 判据：符号种类 + 不是调用点
+    //
+    // 触发条件三个同时成立：
+    //   1. 这个标识符在符号表里查到，且 `sym->kind == SymbolKind::FUNCTION`
+    //      （只看**用户声明的函数**。内建名 `len` / `has` / `sqrt` … 由
+    //      ekoIsBuiltin 在上面一步就短路掉了，压根不进符号表查找 ——
+    //      这不是漏判，是刻意把内建排除在外，理由见下方「为什么内建不算」）
+    //   2. 它的下一个 token **不是** LPAREN —— 是 `(` 就是调用，那正是
+    //      这个语言今天唯一支持的用法（`add(1, 2)`）
+    //   3. 它不是「与 nil 比较」的那个操作数 —— 见下方豁免
+    //
+    // ## 唯一的豁免：`x == nil` / `x != nil`（规格 §6 M0 验收 ②）
+    //
+    // 计划明确要求 `print(add == nil)` 仍 rc=0。这条豁免就是为它存在的：
+    // 与 nil 比较是**唯一**能问出「这个名字现在是不是 nil」的写法，M0 不把它
+    // 堵死。代价是这条路径上的静默 nil 还在（`add == nil` 仍为 true），
+    // G1 落地后它会变成 false —— 这一点在计划里被当作 G1 的验收信号使用。
+    //
+    // 这个取舍是**有代价的**：只堵住「把函数名存进变量」而不堵住
+    // 「拿函数名跟 nil 比」，两种写法给出的信号是相反的。本实现选择照抄
+    // 规格，并在这里把代价写清楚，而不是悄悄扩大或缩小范围。
+    //
+    // ## 为什么内建函数名不算（刻意排除，不是漏判）
+    //
+    // `len` / `has` 被登记成 SymbolKind::FUNCTION 的符号（analyze() 里那段），
+    // 但 analyzePrimaryExpr 在查符号表**之前**先用 ekoIsBuiltin 短路，所以本检查
+    // 看不到它们。这与「内建不走符号表查找」是同一件事，两处判据一致。
+    // 把内建也纳入需要另开一条判据（`var f = len` 今天同样是静默 nil），
+    // 那会扩大本轮的回归面 —— 不在 M0 的验收里，不做。
+    //
+    // ## 这条检查覆盖不到的地方（如实记录，不是「已堵住」）
+    //
+    //   · **语句位置**的裸函数名（`add;` 单独一行）走 analyzeAssignment，
+    //     不经过 analyzePrimaryExpr，仍静默
+    //   · `add = 5`（给函数名赋值）同上
+    //   · 类名当值（`var c = MyClass`）判据是 SymbolKind::CLASS，不在触发条件里
+    //   · `--skip-semantic` 整个跳过本文件
+    //
+    // **最大的一个洞：import 进来的模块文件根本不经过本文件。**
+    // Interpreter::loadModule（Interpreter.hpp:154）只做词法 + Compiler.compile，
+    // 从不调用 semantic_analyzer.analyze；native 侧的 loadImports
+    // （NativeBackend.hpp:570）同样只 Parser::parse。所以
+    //     // mod_m0.eko
+    //     func add(a, b) { return a + b }
+    //     var modAlias = add          // 模块里这样写不会被拦
+    //     export add, modAlias
+    // 实测（2026-10-05，`import "mod_m0"; print(mod_m0.modAlias)`）：
+    // M0 前后都是 `nil` / rc=0。这不是本轮引入的，也不是本轮能修的 ——
+    // 给模块补语义分析是独立的一批工作，不在 M0 的验收里。
+    // 写在这里是为了不让下一个人以为「M0 已经堵住了函数名当值」。
+    static bool isFunctionCalledAt(const std::vector<Token>& ts, size_t pos) {
+        return pos + 1 < ts.size() && ts[pos + 1].kind == TokenKind::LPAREN;
+    }
+
+    static bool isNilComparisonOperand(const std::vector<Token>& ts, size_t pos) {
+        auto isEqNe = [](TokenKind k) {
+            return k == TokenKind::EQ || k == TokenKind::NE;
+        };
+        // `add == nil` —— 函数名在左侧
+        if (pos + 2 < ts.size() && isEqNe(ts[pos + 1].kind) &&
+            ts[pos + 2].kind == TokenKind::NIL) {
+            return true;
+        }
+        // `nil == add` —— 函数名在右侧
+        if (pos >= 2 && isEqNe(ts[pos - 1].kind) &&
+            ts[pos - 2].kind == TokenKind::NIL) {
+            return true;
+        }
+        return false;
+    }
+
     size_t analyzePrimaryExpr(const std::vector<Token>& tokens, size_t pos, TypeKind& type) {
         if (pos >= tokens.size()) return pos;
 
@@ -1866,6 +1952,19 @@ public:
                     if (!sym) {
                         addError("变量 '" + tok.text + "' 未声明", tok.line, tok.column);
                     } else {
+                        // M0：函数名当值 -> 明确的编译错误（判据见上方注释）。
+                        //
+                        // 报在**函数名自己**的位置，与「除零报在除数上」、
+                        // 「常量不能赋值报在常量名上」同一条规矩：要改的是它。
+                        if (sym->kind == SymbolKind::FUNCTION &&
+                            !isFunctionCalledAt(tokens, pos) &&
+                            !isNilComparisonOperand(tokens, pos)) {
+                            addError("函数名 '" + tok.text +
+                                     "' 不能直接当值用：eko 还没有一等函数值。"
+                                     "这里会静默变成 nil（rc 仍是 0）。"
+                                     "要调用它请写 " + tok.text + "(...)。",
+                                     tok.line, tok.column);
+                        }
                         type = sym->type;
                     }
                 }
