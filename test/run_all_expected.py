@@ -78,7 +78,46 @@ MinGW DLL 复制到 `interpreter\` 旁，因此默认路径可用。
 `0xC0000135` 就打印「缺哪三个 DLL、从哪复制、为什么」，exit 2。这比让人
 从 103 个 `ERROR(rc=1)` 里猜要快得多。
 
-════════════════════════════════════════════════════════════════════════
+═══════════════════════════════════════════════════════════════════════
+§ 开跑之前先查二进制新不新（2026-10-05 补）
+═══════════════════════════════════════════════════════════════════════
+
+上面那个 preflight 只回答「exe 起不起来」，**不回答「这个 exe 是不是当前源码
+编出来的」**。实测（2026-10-05）这两个是不同的故障：
+
+    EKO_BIN=interpreter\ekoc.exe          -> rc=1  54 passed / 65 failed  219.3s
+    EKO_BIN=build\dispgate\ekoc-both.exe  -> rc=0  119 passed / 0 failed   293.3s
+
+默认那个 `interpreter\ekoc.exe` 比 **8 个**源文件旧（`interpreter/runtime/
+{Scheduler,Syscall,Task}.hpp`、`interpreter/vm/VMOptimized.hpp` 等），而**两版
+的 `ekoc --version` 都输出 `ekoc 0.1.0`、rc=0** —— 也就是说 preflight 在陈旧
+二进制上照样放行。绿得毫无证明力（`tools/ci_check.py:977-982` 早就写着这个坑，
+默认路径却一直踩着）。
+
+所以这里复用 `tools/check_build_freshness.py` 的 `check(exe)`（**不另写一套**：
+哪些后缀参与构建、跳过哪些目录、路径怎么显示，这些都已经被那个工具调过了）。
+判据只有一条：`status != 'fresh'` 就拒绝跑，exit 2，成因码 `ekoc-stale`。
+
+三个细节是有意的，不是随手写的：
+
+  1. **工具加载不了也拒绝（fail-closed）**，不是当成新鲜。查不到 = 无法确认这些
+     数字描述的是当前源码，那本身就是「这一轮不算数」。
+  2. **三个成因共用一个 `ekoc-stale`**：从调用方看它们是同一件事 —— 本轮数字
+     不描述当前源码。哪个成因放在机器可读的 `EKOGATE_DETAIL=` 上说。
+  3. **`EKO_BIN` 显式指定的二进制同样要查**。只查默认值等于留一个后门：换成一个
+     私有陈旧产物就绕过了门禁，而那正是最常见的绕法。
+
+**没有 `--allow-stale` 之类的开关。** 改判据 = 掩盖，陈旧的 exe 上跑出来的任何
+数字都是无效的，加个开关只会让人在「懒得重编」时用它。要跑旧代码请显式换
+`$env:EKO_BIN` 到一个你知道是陈旧的产物 —— 那是人的决定，不是门禁的默认值。
+
+导入的一个副作用（实测，Python 3.11）：`check_build_freshness.py` 在**模块级**
+调 `sys.stdout.reconfigure(encoding='utf-8', errors='replace')`。所以本文件在
+exec 之后把 stdout/stderr 的编码设置**还原** —— 这个门禁只该管新鲜度，顺手改掉
+整轮输出的编码是隐蔽的行为变化（不带 `-X utf8` 跑时尤其明显：会把本文件 §打印
+`⇒` 时的 UnicodeEncodeError 顺手「修好」，那是另一件事，不该由这次改动带进来）。
+
+═══════════════════════════════════════════════════════════════════════
 § 为什么 native 侧不跟着跑两个后端
 ════════════════════════════════════════════════════════════════════════
 
@@ -156,6 +195,40 @@ DLL_NOT_FOUND = frozenset((-1073741515, 3221225781))
 # 缺 DLL 时要哪三个文件，以及从哪拿。清单 E5 实测 interpreter\ 下 DLL 数 = 0。
 MINGW_DLLS = ("libstdc++-6.dll", "libgcc_s_seh-1.dll", "libwinpthread-1.dll")
 DLL_SOURCE_DIR = os.path.join(ROOT, "build", "baseline")
+
+# ── 构建新鲜度预检 ──────────────────────────────────────────────────────
+#
+# 「测试通过」在什么前提下才是**证明**？前提是这个 exe 由**当前**源码编出。
+# 缺了它，119 条通过证明的是 mtime 之前那份代码 —— 详见头部 §新鲜度。
+FRESHNESS_TOOL = os.path.join(ROOT, "tools", "check_build_freshness.py")
+
+# 拒绝信息里最多列几个陈旧文件。要求是「至少前 10 个」；多列几个是因为
+# 陈旧往往是一批（实测那次 8 个里 3 个是同一批崩溃修复），截到 10 会把
+# 「这是一次改动不是零星 touch」这个形状砍掉一半。
+MAX_STALE_SHOWN = 12
+
+# 重编命令。**全部来自仓里真实存在的东西**，出处写在这里便于复查：
+#   .\build.bat      build.bat:72-74 的默认 OUT 就是 interpreter\ekoc.exe；
+#                    build.bat:64 的 after-building 段、
+#                    tools/check_build_freshness.py:209、
+#                    doc/build-freshness-report.md:143 三处独立指向它。
+#   .\build.ps1      同一条 g++ 命令，另加 test\test_runner.exe（build.ps1:19-31）。
+#   私有输出        build.bat:7-8 与 :25-26 记录了这个用法（Windows 不能替换
+#                    正在运行的 exe，共享产物是竞争点）。
+# **cmake --build 故意不给**：CMakeLists.txt 的 glob 会同时收 src/main.cpp 与
+# interpreter/main.cpp，两个 main() 链接期撞车（docs/tech/
+# 10-tooling-observability.md:28 实测「cmake --build 当前链接失败」）。
+# 给一条跑不通的命令，比不给更坏。
+REBUILD_HINT = (
+    "  .\\build.bat",
+    "        默认产物就是 interpreter\\ekoc.exe（build.bat:72-74）。",
+    "  或编一份私有的，避开共享产物被别人占着（build.bat:7-8 / :25-26）：",
+    "      $env:EKO_OUT='build\\agent-x\\ekoc.exe'; .\\build.bat",
+    "      $env:EKO_BIN='build\\agent-x\\ekoc.exe'; python -X utf8 test\\run_all_expected.py",
+    "  或 .\\build.ps1（同样的 g++ 命令，另编 test\\test_runner.exe，build.ps1:19-31）。",
+    "  **不要**用 cmake --build：CMakeLists.txt 的 glob 会同时收 src/main.cpp 与",
+    "  interpreter/main.cpp，两个 main() 链接期撞车（docs/tech/10-tooling-observability.md:28）。",
+)
 
 # ── --gc-stats 的统计块 ─────────────────────────────────────────────────
 #
@@ -319,6 +392,186 @@ def preflight_native():
     return False
 
 
+def _load_freshness_tool():
+    """按绝对路径加载 tools/check_build_freshness.py，返回模块或 None。
+
+    为什么是 importlib 而不是 `sys.path.insert(0, ...)` + `import`：
+      - `tools/` 下**没有** __init__.py（实测），按包名 import 不可靠；
+      - `sys.path` 是**全局**状态，插进去会污染本进程后面所有的 import 与子进程，
+        而本脚本并不独占解释器（run_gc_matrix.py 可以同时在跑）。
+    按文件路径 spec 一次是干净的，也顺带支持「工具被改名/移走」这种真实情况
+    ——那种情况下面返回 None，于是 fail-closed。
+
+    顺带处理一个实测到的副作用：`check_build_freshness.py` 在**模块级**调
+    `sys.stdout.reconfigure(encoding="utf-8", errors="replace")`。exec 之后把
+    原设置还原 —— 新鲜度门禁只该管新鲜度，顺手改掉整轮输出的编码是隐蔽的行为
+    变化（不带 `-X utf8` 跑时会把本文件打印 `⇒` 的 UnicodeEncodeError 顺手
+    「修好」，那是另一件事，不该由这次改动带进来）。
+    """
+    import importlib.util
+
+    if not os.path.isfile(FRESHNESS_TOOL):
+        return None
+    saved = [(s, getattr(s, "encoding", None), getattr(s, "errors", None))
+             for s in (sys.stdout, sys.stderr)
+             if hasattr(s, "reconfigure")]
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "eko_check_build_freshness", FRESHNESS_TOOL)
+        if spec is None or spec.loader is None:
+            return None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except BaseException:
+        # 连 SyntaxError 都要算「不可用」：工具加载不了时没有别的办法确认新鲜度，
+        # 而「没报错」不能当成「没问题」。所以这里不区分异常类型。
+        return None
+    finally:
+        for s, enc, err in saved:
+            if enc:
+                try:
+                    s.reconfigure(encoding=enc, errors=err)
+                except (ValueError, OSError):
+                    pass
+    return mod if callable(getattr(mod, "check", None)) else None
+
+
+def _fmt_ts(ts):
+    """mtime 的可读形式。工具那边用的是同一个格式（同一口径）。"""
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts))
+    except (TypeError, ValueError, OSError):
+        return str(ts)
+
+
+def _freshness_refuse(headline, lines):
+    """打印可行动的拒绝信息。**只打信息，不写成因码**。
+
+    成因码由 main() 统一写一处（与 ekoc-unusable / toolchain-missing /
+    ekoc-replaced 同一形状），免得同一个码出现在两个地方、以后只改到一半。
+    """
+    print("", file=sys.stderr)
+    print("=" * 72, file=sys.stderr)
+    print("EKOGATE 拒绝执行：%s" % headline, file=sys.stderr)
+    for ln in lines:
+        print(ln, file=sys.stderr)
+    print("", file=sys.stderr)
+    print("=" * 72, file=sys.stderr)
+    return False
+
+
+def preflight_freshness():
+    """开跑之前确认被测的二进制不比源码旧。
+
+    返回 `(ok, detail, note)`：
+      ok=True      detail 为空串，note 是一行「这一轮的结论对当前源码有效」的凭据
+      ok=False     detail 是机器可读的成因（写进 `EKOGATE_DETAIL=`），
+                   人可读的信息已经打到 stderr 了
+
+    判据只有一条：`check_build_freshness.check(EKO)` 的 `status` 不是 `'fresh'`
+    就拒绝。**不提供任何绕过开关** —— 见头部 §新鲜度。
+
+    三个返回 False 的成因（共用 `EKOGATE_REASON=ekoc-stale`，靠 detail 区分）：
+      freshness-tool-unavailable  工具加载不了 / `check()` 抛异常 → fail-closed
+      freshness-unknown          工具给出 'unknown'（exe 不在、源码目录不在）
+      stale                       status == 'stale'，正常的那条拒绝路径
+
+    查 EKO（含 `$env:EKO_BIN` 指过来的那个），**不查默认路径**：
+    门禁说新鲜而测试跑的是另一个二进制，比陈旧更糟（`check_build_freshness.py`
+    自己的 `find_ekoc()` 注释就是这个理由），而只查默认值恰好留了
+    「换 EKO_BIN 就绕过」这个后门。
+    """
+    mod = _load_freshness_tool()
+    if mod is None:
+        _freshness_refuse(
+            "无法确认被测二进制的新鲜度（检查器不可用）",
+            ["检查器    : %s" % FRESHNESS_TOOL,
+             "状态      : 找不到 / 加载失败 / 没有 check() —— 三种都算不可用。",
+             "原因      : **查不到不等于通过。** 这个工具缺失本身就意味着",
+             "            「无法确认本轮的数字描述的是当前源码」，也就是这一轮",
+             "            不算数 —— 所以这里拒绝跑，不放行。",
+             "解法      : 把 tools\\check_build_freshness.py 放回原处；它在 git 里，",
+             "            取回: git -C <repo> checkout -- tools/check_build_freshness.py",
+             "            本文件**不会**改判据来绕过它 —— 查不了就是查不了。"])
+        return False, "freshness-tool-unavailable", ""
+    try:
+        status, payload = mod.check(EKO)
+    except BaseException as e:
+        _freshness_refuse(
+            "无法确认被测二进制的新鲜度（check() 抛异常）",
+            ["检查器    : %s" % FRESHNESS_TOOL,
+             "异常      : %s: %s" % (type(e).__name__, e),
+             "被测的    : %s" % EKO,
+             "原因      : **查不到不等于通过。** 抛异常说明判据没能给出结论，",
+             "            不是「没发现问题」。本轮数字的有效性无法确认。",
+             "解法      : 单独跑 python -X utf8 tools\\check_build_freshness.py",
+             "            看它自己要怎么报 —— 那条命令是这套判据的单一事实来源。"])
+        return False, "freshness-tool-unavailable", ""
+    if status == "fresh":
+        # 通过也要留痕：门禁「跑过并通过」和「压根没跑」在默认输出里长得一样，
+        # 那正是本文件要防的那类「无法归因」。这一行让两者可分开。
+        ns = payload.get("newest_source") if isinstance(payload, dict) else None
+        note = ("fresh：exe mtime %s 不比任何源文件旧"
+                % _fmt_ts(payload.get("exe_mtime")))
+        if ns:
+            note += "（最新的源 %s %s）" % (ns.get("path"), _fmt_ts(ns.get("mtime")))
+        return True, "", note
+    payload = payload if isinstance(payload, dict) else {}
+
+    if status != "stale":
+        _freshness_refuse(
+            "无法确认被测二进制的新鲜度（检查器返回 %r）" % (status,),
+            ["检查器    : %s" % FRESHNESS_TOOL,
+             "它说的    : %s" % payload.get("reason", "（没有 reason 字段）"),
+             "被测的    : %s" % EKO,
+             "原因      : 只有 status='fresh' 才放行。「查不了」与「陈旧」同样",
+             "            拒绝，但成因不同 —— 这一条**不是**说二进制旧了，",
+             "            是说判据没跑出结论。",
+             "解法      : python -X utf8 tools\\check_build_freshness.py "
+             "--exe \"%s\"" % EKO,
+             "            看它自己怎么报；本文件**不会**把「查不了」当成「新鲜」。"])
+        return False, "freshness-unknown", ""
+
+    stale = payload.get("stale_files") or []
+    shown = stale[:MAX_STALE_SHOWN]
+    lines = ["被测二进制  : %s" % EKO]
+    if "exe_size" in payload:
+        lines.append("             %d 字节   mtime %s"
+                     % (payload["exe_size"], _fmt_ts(payload.get("exe_mtime"))))
+        lines.append("             sha256 %s" % payload.get("exe_sha256", "?"))
+    if "source_count" in payload:
+        lines.append("参与构建的源: %d 个（interpreter/**/*.{cpp,hpp,h}）"
+                     % payload["source_count"])
+    ns = payload.get("newest_source")
+    if ns:
+        lines.append("             最新的一个是 %s  mtime %s"
+                     % (ns.get("path"), _fmt_ts(ns.get("mtime"))))
+    lines.append("比它新的源: stale_count=%s" % payload.get("stale_count"))
+    for f in shown:
+        lines.append("  %s  %s" % (_fmt_ts(f.get("mtime")), f.get("path")))
+    hidden = len(stale) - len(shown)
+    if hidden > 0:
+        lines.append("  …… 还有 %d 个（没列出来，不是没有）" % hidden)
+        lines.append("  看全量: python -X utf8 tools\\check_build_freshness.py "
+                     "--exe \"%s\" --json" % EKO)
+    lines += [
+        "",
+        "后果: 这一轮**无论多少条通过，证明的都是 %s 之前的代码**。"
+        % _fmt_ts(payload.get("exe_mtime")),
+        "      `ekoc --version` 在陈旧 exe 上照样输出 `ekoc 0.1.0`、rc=0 ——",
+        "      上面那个 preflight 过了**不等于**二进制是新的，别拿它当证据。",
+        "",
+        "重编（PowerShell，工作目录 = ekolang\\）:",
+    ]
+    lines += list(REBUILD_HINT)
+    lines += [
+        "",
+        "改完先自查: python -X utf8 tools\\check_build_freshness.py   (rc=0 才算新鲜)",
+    ]
+    _freshness_refuse("被测的 ekoc 比源码旧 —— 本轮结果不证明任何东西", lines)
+    return False, "stale", ""
+
+
 def run_one(path, artifacts, native, gc_mode):
     """跑一个用例，返回 (rc, stdout, stderr)；rc 为字符串 'TIMEOUT' 表示超时。
 
@@ -420,10 +673,11 @@ def main():
 
     # ── 每个 exit 2 都必须说清**自己**为什么 ──────────────────────────
     #
-    # 为什么加这两行（2026-10-02 实测）：`return 2` 有三个成因
-    #   :422 preflight 失败      —— ekoc 不可用        = 被测产物坏了
-    #   :424 preflight_native 失败 —— g++ 不在 PATH     = **本机环境**
-    #   :626 跑前跑后 sha256 不同  —— 有人换了 exe       = 数字描述了不存在的组合
+    # 为什么加这几行（2026-10-02 实测）：`return 2` 有四个成因
+    #   preflight 失败        —— ekoc 不可用        = 被测产物坏了
+    #   preflight_freshness   —— ekoc 比源码旧      = 本轮**什么都没证明**
+    #   preflight_native 失败 —— g++ 不在 PATH      = **本机环境**
+    #   跑前跑后 sha256 不同  —— 有人换了 exe        = 数字描述了不存在的组合
     # 而上游 ci_check.py:803 把 exit 2 **无条件**写成「找不到 ekoc」。
     # 于是一条纯环境问题被报成 P0，而 P0 的定义是「被测对象坏了」
     # （ci_check 自己 :736-737 就是这么定义的）—— 归因错会让下一个人去查
@@ -432,8 +686,21 @@ def main():
     # 之前只能靠正则匹配人类可读 stderr，那正是上面那条误归因的来源
     #（而且截断到 300 字符时，恰好把唯一那条出路 `--target vm` 砍掉了）。
     # 这里给出**机器可读**的成因码：它是事实陈述，不是判定。
+    #
+    # 新鲜度检查的**位置**是有意的，不是随手排的：
+    #   排在 preflight() 之后 —— exe 根本不在时 preflight 报 ekoc-unusable，
+    #     那才是成因。放前面的话 check() 对不存在的 exe 返回 'unknown'，
+    #     会被说成「陈旧」，那是误报成因码 —— 而误报成因码正是本段在防的事。
+    #   排在 preflight_native() 之前 —— 陈旧是**整轮**无效，缺 g++ 只是
+    #     native 一根轴无效；前者更严重，成因码不该被后者抢走。
     if not preflight():
         sys.stderr.write("EKOGATE_REASON=ekoc-unusable\n")
+        sys.stderr.flush()
+        return 2
+    fresh_ok, fresh_detail, fresh_note = preflight_freshness()
+    if not fresh_ok:
+        sys.stderr.write("EKOGATE_DETAIL=%s\n" % fresh_detail)
+        sys.stderr.write("EKOGATE_REASON=ekoc-stale\n")
         sys.stderr.flush()
         return 2
     if args.target in ("native", "both") and not preflight_native():
@@ -447,6 +714,7 @@ def main():
     sha_before = sha256_file(EKO)
     print("ekoc : %s" % EKO)
     print("sha256 跑前 = %s" % sha_before)
+    print("新鲜度  = %s" % fresh_note)
     print("cwd   = %s   (硬约束：见本文件头部 §cwd)" % ROOT)
     print("gc    = %s   target = %s   native-gc = %s"
           % (args.gc, args.target, args.native_gc))

@@ -107,6 +107,7 @@ TESTDIR = os.path.join(ROOT, "test")
 RUN_ALL = os.path.join(TESTDIR, "run_all_expected.py")
 DIFF_BK = os.path.join(TESTDIR, "diff_backends.py")
 MANIFEST_CHK = os.path.join(TESTDIR, "verify_expected_manifest.py")
+MANIFEST_JSON = os.path.join(TESTDIR, ".expected-manifest.json")
 AUDIT_MD = os.path.join(TESTDIR, ".expected-audit.md")
 CI_ART = os.path.join(ROOT, "build", "agent-ci")
 DIFF_ART = os.path.join(ROOT, "build", "agent-diff", "artifacts")
@@ -499,6 +500,20 @@ RE_DIFF_ROW = re.compile(
 RE_DIFF_SUM = re.compile(r"合计:\s*(\d+)\s*例\s*\|\s*一致:\s*(\d+)\s*\|\s*分歧:\s*(\d+)")
 RE_FP = re.compile(r"sha256:([0-9a-f]+)")
 
+# run_all_expected.py 的指纹格式**和 diff_backends 不同**，不能复用 RE_FP。
+#
+# 2026-10-05 实测（`python -X utf8 test\run_all_expected.py --target vm`，
+# EKO_BIN=build\dispgate\ekoc-both.exe，rc=0，stdout 22629 字节 / 239 行），
+# 它锚定 exe 的两行原文是：
+#     L2   'sha256 跑前 = d78913e9…f68156ff'
+#     L239 '     ekoc.exe sha256 跑后 = d78913e9…f68156ff（与跑前一致，本轮结论有效）'
+# 注意 `sha256` 后面**没有冒号**（RE_FP 要求 `sha256:`），只有空格和 `=`。
+# 后果实测：RE_FP 对这 239 行 finditer/search **零命中** ⇒ 见
+# check_run_all_fingerprint 的注释与下面的对照实验。
+#
+# 所以两个 runner 各配一条，不共用 —— 共用会让其中一边永远判错。
+RE_FP_RUNALL = re.compile(r"^sha256\s+跑前\s*=\s*([0-9a-f]{16,})", re.M)
+
 
 def parse_diff_progress(stdout, expected_n):
     """解析本进程刚跑出来的逐例进度行（diff_backends.py:322-331）。"""
@@ -517,7 +532,9 @@ def parse_diff_report(path):
 
     复用前必须核对报告里的 ekoc 指纹与当前二进制一致 —— diff_backends 自己在
     :472 就在管这件事（并发 session 用 test/swap_ekoc.ps1 换二进制）。
-    run_all_expected.py **没有**这个检查，所以本脚本必须替它补上。
+    run_all_expected.py 自己也在管（:447 跑前锚定 / :639 跑后复核），只是格式
+    不同：本函数用 RE_FP（`sha256:<hex>`），run_all 用 RE_FP_RUNALL
+    （`sha256 跑前 = <hex>`）—— 见 RE_FP_RUNALL 上方的实测对照。
     """
     text = open(path, encoding="utf-8", errors="replace").read()
     rows = {m.group(1): m.group(2) for m in RE_DIFF_ROW.finditer(text)}
@@ -761,21 +778,202 @@ def check_expected_manifest(say, disabled=False, reproduce=True):
             [("P1", "清单校验: %s" % b) for b in p1]), detail
 
 
-def check_run_all_fingerprint(run_all_stdout):
-    """run_all_expected.py 不报 ekoc 指纹（实测：搜 sha256/hashlib/fingerprint
-    零命中），而 diff_backends.py 自己前后对比（:309/335/472）。
+# ═══════════════════════════════════════════════════════════════════
+# 6c. 陈旧基线检测（mtime）—— 2026-10-05 新增，默认开、纯读
+# ═══════════════════════════════════════════════════════════════════
+#
+# 为什么需要它（这是既有防线共同留下的一个「静默的洞」）
+# ---------------------------------------------------------
+# 既有的两条基线防线**都不看 mtime**：
+#   · verify_expected_manifest.py 的清单哈希只证明「.expected 没被改过」，
+#     证明不了「.eko 被改过而 .expected 没跟着重新生成」—— 哈希不变，
+#     所以它一字不报。
+#   · `--reproduce-all` 用**当前**源码/基线复现，问的是「这份基线跑不跑得
+#     出来」。.eko 改了、基线却没重生成时，只要新 .eko 的输出恰好仍能被
+#     旧基线以外的判据接受（或 baseline exe 与源码本就同步），它照样绿。
+# 于是「改了 .eko、忘了重生成 .expected」这一类可以**无声通过**，而且会
+# 悄悄累积。实测本仓 2026-10-05：119 个同名配对里 22 个 .expected 比 .eko
+# 旧（台账 10-03 记的是 11 个 —— 两天里翻了一倍，正是它能悄悄翻倍的证据）。
+#
+# 为什么只查**已登记**的配对（硬约束，不是省事）
+# ---------------------------------------------------------
+# 那 22 个陈旧里，15 个已在 .expected-manifest.json 里登记、7 个未登记。
+# 未登记的 7 个**已经**被 verify_expected_manifest.py 判成 P0「未登记基线」
+# —— 它们不是「静默」的。真正会穿过所有既有防线的是那 15 个：哈希一致、
+# 复现 102/102、门禁一字不报。所以本检查的范围 = **已登记配对**，绝不把
+# 未登记的那 7 个算进新类（那会与「未登记=17」这个数重复计数）。
+# `all_stale` 仍然把 22 个全数列出来供报告展示，只是 findings 只取已登记的
+# 那些 —— 可见性不丢，计数口径不动。
+#
+# 阈值：1 秒（镜像 verify_expected_manifest.MTIME_TOLERANCE_S）
+# ---------------------------------------------------------
+# 同一秒内写盘的两个文件，st_mtime 可能差几十微秒（NTFS / ext4 时间戳精度），
+# 那不是「.expected 陈旧」。所以容忍 1 秒。放大会把「刚重新生成过、又顺手
+# 改了 .eko」的边缘情况排除掉（实测 0.3 分钟档就少了 nogc_scope_loop_reuse
+# 一条）；本检查取 1 秒是为了**不靠调阈值把数字调好看**，而不是为了多报。
+#
+# ⚠ 已知局限（必须配着读，否则会误用）
+# ---------------------------------------------------------
+#   · **git 不保存 mtime。全新 clone / checkout 会把所有文件 mtime 重置为
+#     检出时刻**，于是本节在全新 clone 里大概报 0 条。**它是工作树卫生检查，
+#     不是「基线正确性检查」**：能抓「改了 .eko 没重新生成 .expected」，
+#     抓不到「基线内容本身是错的」（后者是 --reproduce-all + 人审的账）。
+#   · 一次批量拷贝 / 批量 touch 会让成片文件同时变旧 → 成片假阳性。
+#     本仓实测 test_unit01..10 那 10 条就是这种批量痕迹（落后 4367.9 分钟，
+#     同一时刻），所以它们是「值得先看」而不是「一定是错的」。
+#   · 本检查**只做 stat**，不读任何 golden 内容、不写任何文件（纯读）。
 
-    这意味着**无法确认 run_all 的结果跑在哪个二进制上**。并发 session 用
-    test/swap_ekoc.ps1 换 ekoc 是常规操作，所以这是个真实的、且不可从本脚本
-    侧消除的盲区。定为 P1（结构性缺陷），不是 P0 —— 因为它是长期的框架弱点，
-    而不是本轮数据的偶发错误；--strict 会把它升级为 exit 2。
+STALE_TOLERANCE_S = 1.0
+
+
+def load_registered_expected():
+    """读 .expected-manifest.json，返回已登记 .expected 名字集合。
+
+    读不出来（缺失 / 坏 JSON / 结构不对）返回 None —— 调用方据此报「查不了」，
+    绝不把「不知道哪些已登记」当成「没有已登记的」静默放过。
     """
-    if RE_FP.search(run_all_stdout or ""):
-        return []
-    return [("P1", "**run_all_expected.py 不报 ekoc 指纹**（该脚本不做这项检查，"
-                   "而 diff_backends.py:309/335 会做）—— 无法确认 VM/native 数字"
-                   "跑在哪个二进制上。若本轮期间有人换过 ekoc，交叉归因失效。"
-                   "根治要改 run_all_expected.py，不在本工具授权范围内")]
+    if not os.path.exists(MANIFEST_JSON):
+        return None
+    try:
+        with open(MANIFEST_JSON, "r", encoding="utf-8") as f:
+            man = json.load(f)
+    except (OSError, ValueError):
+        return None
+    files = man.get("files")
+    if not isinstance(files, dict):
+        return None
+    return set(files.keys())
+
+
+def scan_stale_golden(registered):
+    """纯 stat 扫描：返回 (陈旧列表, 同名配对总数)。
+
+    陈旧列表 = [(.expected 名, 落后秒数, 是否已登记)]，按落后降序。
+    同名配对总数 = test/ 顶层既有同名 .eko 又有 .expected 的配对数（分母），
+    与「已登记数」不是一回事——已登记 102 < 同名配对 119。
+
+    与 verify_expected_manifest.py 的 scan_stale() 同一口径（非递归扫 test/
+    顶层的 .expected，只看有同名 .eko 的配对）。区别仅在于本函数**多带一个
+    「是否已登记」标记**，供调用方决定谁进 findings（硬约束：未登记的归 P0）。
+
+    只调用 os.path.getmtime / os.path.exists，绝不打开文件。
+    """
+    all_stale = []
+    eligible = 0
+    if not os.path.isdir(TESTDIR):
+        return all_stale, eligible
+    for name in sorted(os.listdir(TESTDIR)):
+        if not name.endswith(".expected"):
+            continue
+        eko = os.path.join(TESTDIR, name[:-len(".expected")] + ".eko")
+        exp = os.path.join(TESTDIR, name)
+        if not os.path.exists(eko) or not os.path.exists(exp):
+            continue
+        eligible += 1
+        lag = os.path.getmtime(eko) - os.path.getmtime(exp)
+        if lag > STALE_TOLERANCE_S:
+            all_stale.append((name, lag, name in (registered or set())))
+    all_stale.sort(key=lambda t: -t[1])
+    return all_stale, eligible
+
+
+def check_stale_golden(say):
+    """默认开的陈旧基线检查。返回 (findings, detail)。
+
+    findings 只覆盖**已登记**的陈旧配对（未登记的已由「未登记」P0 覆盖，
+    不重复计）。detail 供 --json，并带全部同名陈旧配对（含未登记）供报告展示。
+    """
+    registered = load_registered_expected()
+    if registered is None:
+        msg = ("**陈旧基线检查无法判定** —— 读不出 %s 的已登记名单，"
+               "无法区分「已登记」与「未登记」。查不了 ≠ 通过"
+               % disp_rel(MANIFEST_JSON))
+        say("陈旧基线检测:          %s" % msg)
+        return [("P1", "陈旧基线: %s" % msg)], {"unavailable": True}
+    all_stale, eligible = scan_stale_golden(registered)
+    reg_stale = [t for t in all_stale if t[2]]
+    unreg_stale = [t for t in all_stale if not t[2]]
+
+    say("陈旧基线检测:          %d 条陈旧（已登记 %d/%d、未登记 %d/%d；"
+        "同名配对共 %d 对，已登记 %d < 配对 %d）"
+        % (len(all_stale), len(reg_stale), len(registered),
+           len(unreg_stale), eligible - len(registered),
+           eligible, len(registered), eligible))
+    if reg_stale:
+        say("                       ⚠ 工作树卫生信号（git 不保存 mtime："
+            "全新 clone 会报 0；批量拷贝会成片假阳）。")
+        for name, lag, _ in reg_stale:
+            say("                         · %-38s 落后 %9.1f 分钟" % (name, lag / 60.0))
+    detail = {
+        "registered_total": len(registered),
+        "eligible_pairs": eligible,
+        "eligible_registered": len(registered),
+        "stale_registered": [[n, round(l / 60.0, 1)] for n, l, _ in reg_stale],
+        "stale_all": [[n, round(l / 60.0, 1), r] for n, l, r in all_stale],
+        "tolerance_s": STALE_TOLERANCE_S,
+    }
+    findings = [
+        ("P1",
+         "陈旧基线：%s 的 .expected 比同名 .eko 旧 %.1f 分钟 —— 改了 .eko 却"
+         "没重新生成基线时，哈希清单与复现闸都不会响。mtime 是**工作树卫生**"
+         "信号（git 不保存 mtime，全新 clone 报 0；批量拷贝会成片假阳），"
+         "硬判据见 --reproduce-all" % (name, lag / 60.0))
+        for name, lag, _ in reg_stale]
+    return findings, detail
+
+
+def check_run_all_fingerprint(run_all_stdout, expect_fp=None):
+    """run_all_expected.py **报** ekoc 指纹，但本脚本原来读不出来（2026-10-05 修好）。
+
+    ── 这里原来有一条**判断依据已过期**的 P1 ────────────────────────────
+    原文（本函数旧 docstring + :519-521 注释）断言：
+        「run_all_expected.py **没有**这个检查」/「实测：搜 sha256/hashlib/
+         fingerprint 零命中」
+    那个「实测」是错的，而且错的**方向**和直觉相反：
+      · run_all_expected.py:447/449/639/647 一直在算并打印 exe 的 sha256
+        （跑前锚定 + 跑后复核），2026-10-05 实测输出里三行都在（见 RE_FP_RUNALL
+        上方引的原文）。
+      · 本脚本当时**匹配不到**它 —— 用的 RE_FP 要求 `sha256:<hex>`，而 run_all
+        印的是 `sha256 跑前 = <hex>`（空格 + `=`，无冒号）。
+      · 关键的方向问题：`if RE_FP.search(...): return []` ⇒ **匹配到 = 不报**。
+        所以「匹配不到」的后果不是「死代码、从不触发」，而是**每一次都报**。
+        实测对照（喂真实 stdout）：RE_FP 零命中 → 返回 1 条 P1。
+        也就是说这条 P1 一直在制造噪声，而它自己给的理由是假的。
+      · ⇒ 所以**不能删**：删了就再没有任何东西能发现「run_all 不锚定 exe」
+        （那是并发线用 swap_ekoc.ps1 换二进制时的真实盲区）。要**修好判据**。
+
+    ── 修好之后它做什么（两档，都保留 fail-closed）──────────────────────
+      1. stdout 里解不出指纹 → P1：run_all 没锚定它测的 exe，无法确认数字跑在
+         哪个二进制上（这才是这条 P1 原本要抓的东西）。
+      2. 解出来了、且传了 `expect_fp`（本脚本自己算的当前 ekoc 指纹）但两者不
+         等 → P1：**数字跑在另一个二进制上**。原实现只判「有没有」，判不出
+         「是哪一个」；第 2 档把它补齐，这也是这条 P1 真正的目的。
+      `expect_fp=None` 时退化成原来的「只判有没有」，签名对旧调用点兼容。
+    """
+    m = RE_FP_RUNALL.search(run_all_stdout or "")
+    if not m:
+        return [("P1", "**从 run_all_expected.py 的输出里解不出 ekoc 指纹**（该脚本"
+                       "本该在 :447/:449 锚定、:639/:647 复核 exe 的 sha256，但输出里"
+                       "没有可识别的指纹行）—— 无法确认 VM/native 数字跑在哪个二进制"
+                       "上。若本轮期间有人换过 ekoc，交叉归因失效。判据：RE_FP_RUNALL"
+                       "（`^sha256 跑前 = <hex>`）；若 run_all 改了这条格式，本项会"
+                       "开始报警，那是**故意的**（宁可误报也不静默放行）")]
+    got = m.group(1)
+    # ⚠ 长度不同，必须按**共同前缀**比，不能直接 `got != expect_fp`：
+    #   本脚本的 fingerprint() 只返回前 12 位（:140-144），run_all 印的是完整 64 位。
+    #   直接比会永远不等 ⇒ 每次都误报「被换过」。踩过一次：实测
+    #   got='d78913e975ef66ef…'(64) vs expect_fp='26aca819feee'(12)。
+    # 取 min(len) 位比较：12 位 sha256 前缀在本仓规模下足够区分不同产物。
+    if expect_fp:
+        n = min(len(got), len(expect_fp))
+        if got[:n].lower() != expect_fp[:n].lower():
+            return [("P1", "**run_all_expected.py 报的 ekoc 指纹 %s 与当前 ekoc %s "
+                           "不一致** —— VM/native 数字跑在另一个二进制上（典型成因："
+                           "本轮期间有人换了 ekoc，或 EKO_BIN 传下去的和本脚本算的"
+                           "不是同一个文件）。交叉归因失效。根治：换回同一个二进制后"
+                           "重跑，或用 $env:EKO_BIN 显式钉死"
+                           % (got[:12], expect_fp[:12]))]
+    return []
 
 
 # ═══════════════════════════════════════════════════════════════
@@ -893,6 +1091,11 @@ def main():
                                             "" if not args.only else "（--only 过滤）"))
     say("")
 
+    # ── 6c. 陈旧基线（默认开；纯 stat，不碰任何 golden 内容）──
+    stale_findings, stale_detail = check_stale_golden(say)
+    findings.extend(stale_findings)
+    say("")
+
     say("跑数据源（native 每例含一次 g++，请耐心）...")
     # 数据源起点也记一下：目录在这轮里若被改动，「用例发现」的计数就只是
     # 某一瞬间的快照。并发 session 正在加测试文件，这不罕见。
@@ -908,17 +1111,21 @@ def main():
                                          label="run_all (%s)" % ra_target)
     native_axis_unverified = None
     if ra_code == 2:
-        # exit 2 有**三个**成因（run_all_expected.py:438/442/644），不能一律
-        # 写成「找不到 ekoc」。2026-10-02 实测：本机 g++ 不在 PATH，命中 :442，
+        # exit 2 有**四个**成因（run_all_expected.py:438/442/644 + ekoc-stale），
+        # 不能一律写成「找不到 ekoc」。2026-10-02 实测：本机 g++ 不在 PATH，命中 :442，
         # 而 ekoc.exe 一直好好的（:722 的存在性检查刚刚通过）—— 同一轮里
         # 「ekoc 存在」和「找不到 ekoc」同时出现，就是归因错的现场证据。
         #
         # 分级用门禁自己的定义（:736-737：前提不成立时整份报告都不成立
         # ⇒ P0 = 被测对象坏了 / 数字不描述它自称的东西）：
         #   ekoc-unusable / ekoc-replaced → P0：仓库产物坏了，数字全无效
+        #   ekoc-stale                   → P0：**产物能跑，但跑的不是当前源码**。
+        #                                   与上面两个同级（报告里那个新鲜度门禁
+        #                                   就是同一件事，只是晚了几百行才报）。
         #   toolchain-missing            → P2：**本机**缺工具链，native 轴
         #                                    「未验证」。VM 轴数字仍然成立。
         # 匹配不到就报 unknown=P0，绝不猜 —— 猜一个像样的原因比说不知道更坏。
+        # **未知码不降级也不放行**：它仍走下面的 unknown 分支拿 P0，fail-closed 不变。
         reason = ""
         for line in (ra_err or "").splitlines():
             if line.startswith("EKOGATE_REASON="):
@@ -935,16 +1142,40 @@ def main():
                 "(2) 只想验 VM 轴就加 --quick（实测 --target vm rc=0、106/106）"))
             say("  · run_all 返回 2：**native 轴未验证**（工具链缺失，非产品缺陷）")
             say("  · 下一步：加 PATH 或用 --quick；不要去查 ekoc，它没坏")
+        elif reason == "ekoc-stale":
+            # P0。理由必须写足，因为它最容易被当成「跑挂了、重跑一次就好」：
+            # 它不是 flaky，是**被测对象不是当前源码**。重跑同一个二进制跑的还是
+            # 同一份旧代码，同样的 119/119、同样的逐例 PASS —— 那些数字不描述当前
+            # 源码 ⇒ 整轮结论作废。与 ekoc-unusable / ekoc-replaced 同级：
+            # 三者都是「前提不成立」，不是「某一条用例没过」。
+            findings.append((
+                "P0",
+                "run_all_expected.py 返回 2（ekoc-stale）—— **被测的 ekoc 产物比当前"
+                "源码旧**。这不是「跑挂了、重跑一次就好」：重跑同一个二进制，跑的还是"
+                "同一份旧代码，出来的通过数与逐例 PASS 全部**不描述当前源码**，整轮"
+                "结论作废（与 ekoc-unusable / ekoc-replaced 同级：前提不成立时数字没有"
+                "意义）。可行动信息：(1) 本轮被测的二进制路径与 sha256 见下方 run_all "
+                "的原始输出；(2) 比 exe 新的源文件清单见本报告「源码新鲜度」一段，"
+                "它调 tools\\check_build_freshness.py 逐个列出；(3) 重建：跑 build.bat "
+                "（或 build.ps1）重编 ekoc.exe 后重跑本门禁 —— 在重建之前，本轮任何"
+                "数字都不要引用"))
+            say("  · run_all 返回 2（ekoc-stale）：**被测产物比源码旧** ⇒ 本轮全部数字"
+                "不描述当前源码，整轮结论作废")
+            say("  · 下一步：build.bat 重建 ekoc.exe 后重跑；陈旧文件清单见下方"
+                "「源码新鲜度」段与 run_all 的原始 stderr")
         elif reason in ("ekoc-unusable", "ekoc-replaced"):
             findings.append(("P0", "run_all_expected.py 返回 2（%s）—— "
                                    "**被测的 ekoc 产物不可用**，本轮 VM/native "
                                    "数字全部无效" % reason))
             say("  · run_all 返回 2（%s），本轮无效" % reason)
         else:
+            # 保持既有语义：没有成因码 / 不认识的成因码 = P0 + fail-closed，不猜。
             findings.append(("P0", "run_all_expected.py 返回 2 但**没给出成因码**"
-                                   "（EKOGATE_REASON 未见）—— 无法归因，本轮"
-                                   "数字全部无效。下面是它的原始 stderr"))
-            say("  · run_all 返回 2，成因未知")
+                                   "（EKOGATE_REASON 未见，或本脚本不认识的码 %r）"
+                                   "—— 无法归因，本轮数字全部无效。下面是它的原始 "
+                                   "stderr" % (reason or None,)))
+            say("  · run_all 返回 2，成因未知（EKOGATE_REASON=%r）"
+                % (reason or ""))
         # 原先截断到 300 字符，实测恰好把唯一那条出路 `--target vm` 砍掉了
         #（stderr 465 → 300，少 165 字符）。归因信息不该被截断。
         say((ra_err or "").strip()[:1200])
@@ -1107,6 +1338,7 @@ def main():
             "mode": "quick", "ekoc_sha256": fp, "vm_passed": vm_pass,
             "gated": gated_all, "no_golden": no_golden,
             "tiers": tiers, "tier_summary": tier_summary,
+            "stale_golden": stale_detail,
             "findings": findings, "exit": 2,
         } if args.json else None)
         return 2
@@ -1119,7 +1351,7 @@ def main():
         _emit(out_lines, args)
         return 2
 
-    findings.extend(check_run_all_fingerprint(ra_out))
+    findings.extend(check_run_all_fingerprint(ra_out, expect_fp=fp))
     if diff.get("fp_unverified"):
         findings.append(("P1", "复用的差分报告**不含 ekoc 指纹**（diff_backends.py:311 只把"
                                "它打到 stdout，不写进 :480 的报告文件），只能靠 mtime 间接"
@@ -1262,6 +1494,7 @@ def main():
         "per_case": per_case, "tally": tally,
         "findings": findings, "exit": code,
         "expected_manifest": man_detail,
+        "stale_golden": stale_detail,
         # 「未验证」要可被**计数**，而不只是可被阅读。想忽略它就必须
         # 刻意读过一个结构化字段 —— 这是对抗习惯性忽略唯一有效的机制。
         "axis_status": {
