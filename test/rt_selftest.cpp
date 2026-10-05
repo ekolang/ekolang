@@ -171,7 +171,18 @@ int main() {
         Scheduler::instance().start(&prog, [&](EkoTask& t) {
             if (t.regBase()[0].getInt() == 0) {
                 t.regBase()[0] = Value::fromInt(1);
-                // waitReadable parks the task and returns true -> we must return
+                // ⚠ 2026-10-05 **就地改正注释**（行为一个字没改, 实测核对过）。
+                // 旧注释写「waitReadable parks the task and returns true -> we must
+                // return」, 读起来像**恒为 true**。实际契约在 2026-10-04 的 arm() 票据
+                // 修复里翻转过（Scheduler.hpp:217-226）:
+                //     true  = 已登记延迟挂起 -> 调用方**必须**退出执行体
+                //     false = 票据已变(fd 已就绪) 或没有 current task -> **不挂起**,
+                //             调用方应当**重试系统调用**
+                // 下面这个 `if (...) return;` 的形状对两支都成立: false 时不 return,
+                // 直接落到下面的 accept(), 正是新契约要求的「重试」。所以**行为正确,
+                // 不需要改**; 要改的是这句注释 —— 它只描述了 true 那一支, 会让下一个
+                // 人以为返回恒为 true 而把调用点写成错形状（例如 `return waitReadable(..)`,
+                // 那会在 fd 已就绪时把任务直接丢掉, 永不重试）。
                 if (Scheduler::instance().waitReadable(lsn)) return;
             }
             sockaddr_in peer{};

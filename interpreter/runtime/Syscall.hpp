@@ -64,7 +64,8 @@ struct SocketObject : Object {
 //
 // 步骤（以 read 为例）：
 //   1) 先做一次非阻塞尝试 —— 有数据就直接 DONE，不惊动 poller；
-//   2) 没数据则 arm() 登记兴趣、park() 挂起，交给 poller 唤醒。
+//   2) 没数据则 arm() 登记兴趣，再用 parkUnlessWoken() 校验票据后挂起；
+//      若 arm()↔park() 之间 fd 已就绪（票据已变）则不挂起、重试。
 // 第 1 步很重要：热路径（数据已经在缓冲区里）完全不经过 poller，
 // 一次系统调用 + 一次内存拷贝就结束。
 inline IoResult sockRead(SocketObject* s, std::string& out) {
@@ -72,25 +73,29 @@ inline IoResult sockRead(SocketObject* s, std::string& out) {
     out.clear();
 
     char buf[4096];
-    // 1) 先试非阻塞读
-    int n = static_cast<int>(recv(asSocket(s->fd), buf, sizeof(buf), 0));
-    if (n > 0) { out.assign(buf, static_cast<size_t>(n)); return IoResult::DONE; }
-    if (n == 0) { return IoResult::DONE; }              // 对端正常关闭
-    if (!wouldBlockLast()) return IoResult::FAIL;      // 真实错误
+    for (;;) {
+        // 1) 先试非阻塞读
+        int n = static_cast<int>(recv(asSocket(s->fd), buf, sizeof(buf), 0));
+        if (n > 0) { out.assign(buf, static_cast<size_t>(n)); return IoResult::DONE; }
+        if (n == 0) { return IoResult::DONE; }              // 对端正常关闭
+        if (!wouldBlockLast()) return IoResult::FAIL;      // 真实错误
 
-    // 2) 没数据 -> 挂起等可读
-    EkoTask* t = Scheduler::currentTask();
-    if (!t) {
-        // 没有 task 上下文（例如主线程直接调），退化为阻塞读
-        int k = static_cast<int>(recv(asSocket(s->fd), buf, sizeof(buf), 0));
-        if (k > 0) { out.assign(buf, static_cast<size_t>(k)); return IoResult::DONE; }
-        return IoResult::FAIL;
+        // 2) 没数据 -> 登记兴趣；若登记与挂起之间已就绪则不挂起，回到第 1 步重试。
+        EkoTask* t = Scheduler::currentTask();
+        if (!t) {
+            // 没有 task 上下文（例如主线程直接调），退化为阻塞读
+            int k = static_cast<int>(recv(asSocket(s->fd), buf, sizeof(buf), 0));
+            if (k > 0) { out.assign(buf, static_cast<size_t>(k)); return IoResult::DONE; }
+            return IoResult::FAIL;
+        }
+        uint64_t ticket = NetPoller::instance().arm(s->fd, kReadable, t);
+        t->wait_fd = s->fd;
+        t->wait_events = kReadable;
+        if (Scheduler::instance().requestParkUnlessWoken(t, ticket)) {
+            return IoResult::PARK;
+        }
+        // 票据已变 = fd 在 arm()↔park() 之间就绪：不挂起，重试 recv。
     }
-    NetPoller::instance().arm(s->fd, kReadable, t);
-    t->wait_fd = s->fd;
-    t->wait_events = kReadable;
-    t->park();
-    return IoResult::PARK;
 }
 
 inline IoResult sockWrite(SocketObject* s, const std::string& data) {
@@ -104,7 +109,7 @@ inline IoResult sockWrite(SocketObject* s, const std::string& data) {
         if (n == 0) break;
         if (!wouldBlockLast()) return IoResult::FAIL;
 
-        // 发送缓冲区满 -> 挂起等可写
+        // 发送缓冲区满 -> 登记可写兴趣；已就绪则不挂起，继续续写。
         EkoTask* t = Scheduler::currentTask();
         if (!t) {
             int k = static_cast<int>(
@@ -113,11 +118,14 @@ inline IoResult sockWrite(SocketObject* s, const std::string& data) {
             if (k > 0) { sent += static_cast<size_t>(k); continue; }
             return IoResult::FAIL;
         }
-        NetPoller::instance().arm(s->fd, kWritable, t);
+        uint64_t ticket = NetPoller::instance().arm(s->fd, kWritable, t);
         t->wait_fd = s->fd;
         t->wait_events = kWritable;
-        t->park();
-        return IoResult::PARK;   // 恢复后需重新进入本函数续写
+        if (Scheduler::instance().requestParkUnlessWoken(t, ticket)) {
+            return IoResult::PARK;   // 恢复后需重新进入本函数续写
+        }
+        // 票据已变 = fd 在 arm()↔park() 之间已就绪：不挂起，回到 while 顶部
+        // 继续发送（sent 已保留，续写语义与原来一致）。
     }
     return IoResult::DONE;
 }
@@ -126,29 +134,33 @@ inline IoResult sockAccept(SocketObject* s, SocketObject** out_conn) {
     if (!s || s->closed || s->fd == kInvalidFd) return IoResult::FAIL;
     sockaddr_storage peer{};
     socklen_t plen = sizeof(peer);
-    RawFd c = static_cast<RawFd>(
-        accept(asSocket(s->fd), reinterpret_cast<sockaddr*>(&peer), &plen));
-    if (c != kInvalidFd) {
-        setNonBlocking(c);
-        *out_conn = SocketObject::create(c, false);
-        return IoResult::DONE;
-    }
-    if (!wouldBlockLast()) return IoResult::FAIL;
-
-    EkoTask* t = Scheduler::currentTask();
-    if (!t) {
-        RawFd c2 = static_cast<RawFd>(
+    for (;;) {
+        RawFd c = static_cast<RawFd>(
             accept(asSocket(s->fd), reinterpret_cast<sockaddr*>(&peer), &plen));
-        if (c2 == kInvalidFd) return IoResult::FAIL;
-        setNonBlocking(c2);
-        *out_conn = SocketObject::create(c2, false);
-        return IoResult::DONE;
+        if (c != kInvalidFd) {
+            setNonBlocking(c);
+            *out_conn = SocketObject::create(c, false);
+            return IoResult::DONE;
+        }
+        if (!wouldBlockLast()) return IoResult::FAIL;
+
+        EkoTask* t = Scheduler::currentTask();
+        if (!t) {
+            RawFd c2 = static_cast<RawFd>(
+                accept(asSocket(s->fd), reinterpret_cast<sockaddr*>(&peer), &plen));
+            if (c2 == kInvalidFd) return IoResult::FAIL;
+            setNonBlocking(c2);
+            *out_conn = SocketObject::create(c2, false);
+            return IoResult::DONE;
+        }
+        uint64_t ticket = NetPoller::instance().arm(s->fd, kReadable, t);
+        t->wait_fd = s->fd;
+        t->wait_events = kReadable;
+        if (Scheduler::instance().requestParkUnlessWoken(t, ticket)) {
+            return IoResult::PARK;
+        }
+        // 票据已变 = fd 在 arm()↔park() 之间已就绪：不挂起，重试 accept。
     }
-    NetPoller::instance().arm(s->fd, kReadable, t);
-    t->wait_fd = s->fd;
-    t->wait_events = kReadable;
-    t->park();
-    return IoResult::PARK;
 }
 
 inline void sockClose(SocketObject* s) {

@@ -169,12 +169,27 @@ public:
         return task;
     }
 
-    // 把任务放回运行队列（幂等：已 DONE 的忽略）
+    // 把任务放回运行队列（幂等：已 DONE 的忽略）。
+    //
+    // 【RUNNING 守卫 —— 2026-10-04 arm() 票据修复的一半】
+    // fd 就绪回调可能在一个任务「已 arm、尚未 park」的窗口内到达。此刻该任务
+    // 的 state 仍是 RUNNING（正跑在某个 worker 上），若照旧置 RUNNABLE 并入队，
+    // 第二个 worker 会立刻取出、与第一个 worker **并发执行同一个 EkoTask** ——
+    // pc 因此成为共享可变量，park 回退 `pc -= N` 变成跨线程竞争写，最终 dispatch
+    // 读进分发表空洞、jmp NULL、`@0x0`。见 doc/ek-crash-origin-0x07-20261004.md。
+    //
+    // 正确做法：RUNNING 说明任务还没真正挂起，**绝对不能入队**；只自增票据把
+    // 「已就绪」记下来，由该任务在 runTask 返回后用 finalizePark() 自行发现。
     void makeRunnable(EkoTask* t) {
         if (!t) return;
         std::lock_guard<std::mutex> lk(mu_);
         if (t->state == TaskState::DONE) return;
         if (t->state == TaskState::RUNNABLE) return;   // 已在队列里
+        if (t->state == TaskState::RUNNING) {
+            // 任务仍在执行：只加票据，不入队（否则会被并发跑）。
+            ++t->wake_ticket;
+            return;
+        }
         t->state = TaskState::RUNNABLE;
         runq_.push_back(t);
         cv_.notify_one();
@@ -183,33 +198,82 @@ public:
     // ---- 阻塞原语（由 VM 的阻塞 opcode 调用）----
     //
     // wait_read/wait_write 的标准时序，避免丢唤醒：
-    // 挂起当前任务直到 fd 可读。返回值恒为 true —— 语义是「调用方必须
-    // 立即退出解释循环并交还 OS 线程」。
     //
-    // 时序（防丢唤醒）：
-    //   1) arm() 向 poller 登记兴趣，拿到唤醒票据
-    //   2) 若 fd 在登记与挂起之间已经就绪，poller 会自增票据
-    //   3) park() 挂起，解释循环 return
-    // poller 之后 poll 到就绪，把任务改回 RUNNABLE 并重新入队。
+    //   1) arm() 向 poller 登记兴趣，拿到唤醒票据；
+    //   2) requestParkUnlessWoken() 读票据并登记延迟挂起：
+    //        - 票据已变（fd 在登记与挂起之间就绪）→ **不挂起**，返回 false；
+    //          调用方重试系统调用（opcode 不回退 pc）。
+    //        - 票据未变 → 登记 pending，返回 true，调用方立即退出解释循环；
+    //          真正的 BLOCKED 推迟到 runTask 返回后的 finalizePark()。
+    //
+    // 为什么挂起必须「延迟」而不是当场置 BLOCKED：opcode 在本函数返回之后才做
+    // `cur->pc -= N` 的 PC 回退；若当场 BLOCKED，poller 的 makeRunnable 会立刻
+    // 入队，另一个 worker 就会拿「尚未回退的 pc」并发跑同一任务，本线程的回退
+    // 随后落在对方推进过的 pc 上（0x07 崩溃的残留窗口）。延迟到 finalizePark()
+    // 时回退已完成，配合 makeRunnable 的 RUNNING 守卫，彻底没有并发同跑窗口。
+    //
+    // 返回值语义：true = 已登记挂起（调用方必须退出解释循环）；false = 未挂起
+    //             （fd 已就绪，调用方应重试）。不再是「恒为 true」。
     bool waitReadable(RawFd fd, int timeout_ms = -1) {
         EkoTask* t = currentTask();
         if (!t) return false;
-        NetPoller::instance().arm(fd, kReadable, t);
+        uint64_t ticket = NetPoller::instance().arm(fd, kReadable, t);
         if (timeout_ms >= 0) armTimeout(timeout_ms);
         t->wait_fd = fd;
         t->wait_events = kReadable;
-        t->park();
+        if (!requestParkUnlessWoken(t, ticket)) return false;   // fd 已就绪
         return true;   // true = 已挂起，调用方必须退出解释循环
     }
 
     bool waitWritable(RawFd fd, int timeout_ms = -1) {
         EkoTask* t = currentTask();
         if (!t) return false;
-        NetPoller::instance().arm(fd, kWritable, t);
+        uint64_t ticket = NetPoller::instance().arm(fd, kWritable, t);
         if (timeout_ms >= 0) armTimeout(timeout_ms);
         t->wait_fd = fd;
         t->wait_events = kWritable;
-        t->park();
+        if (!requestParkUnlessWoken(t, ticket)) return false;   // fd 已就绪
+        return true;
+    }
+
+    // arm() 之后的「校验票据 + 登记延迟挂起」。
+    //
+    // NetPoller::arm() 的契约（NetPoller.hpp:176-178）：返回唤醒票据；调用方在
+    // 真正 park() 之前必须检查票据是否已变化 —— 变了说明 fd 已就绪，不能挂起。
+    //
+    // 与「检查通过就直接置 BLOCKED」的区别：这里只把票据登记进 pending_park_，
+    // **不立刻改 state**。原因是调用方（opcode）在 wait 返回之后才做
+    // `cur->pc -= N` 的 PC 回退；若此时任务已是 BLOCKED，poller 的 makeRunnable
+    // 会把它入队，另一个 worker 就会拿着「尚未回退的 pc」并发跑它，随后本线程的
+    // `pc -= N` 落在对方推进过的 pc 上 —— 这正是 0x07 崩溃残留的那一档窗口。
+    // 延迟到 runTask 返回后由 finalizePark() 收尾，保证回退先于「可被唤醒」。
+    //
+    // 返回 true  = 已登记延迟挂起（finalizePark 决定真 BLOCKED 还是放回队列）；
+    // 返回 false = 票据已变（fd 已就绪），未挂起，调用方应重试系统调用。
+    bool requestParkUnlessWoken(EkoTask* t, uint64_t ticket) {
+        std::lock_guard<std::mutex> lk(mu_);
+        if (t->wake_ticket != ticket) return false;
+        pending_park_[t] = ticket;
+        return true;
+    }
+
+    // runTask 返回后收尾一次延迟挂起（此时 opcode 的 PC 回退已经完成）。
+    // 返回 true 表示本任务以「挂起」退出，调用方不要再把它按正常结束置 DONE。
+    bool finalizePark(EkoTask* t) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = pending_park_.find(t);
+        if (it == pending_park_.end()) return false;
+        uint64_t ticket = it->second;
+        pending_park_.erase(it);
+        if (t->timed_out || t->wake_ticket != ticket) {
+            // 窗口内已被唤醒（或被超时唤醒）：不 BLOCKED，直接放回队列续跑。
+            t->timed_out = false;
+            t->state = TaskState::RUNNABLE;
+            runq_.push_back(t);
+            cv_.notify_one();
+            return true;
+        }
+        t->state = TaskState::BLOCKED;
         return true;
     }
 
@@ -324,6 +388,13 @@ private:
             }
             tls_current = nullptr;
 
+            // 若这次 return 是一次「延迟挂起」，在 opcode 的 PC 回退完成之后收尾：
+            //   - 窗口内被唤醒/超时 → 放回运行队列（等同「不挂起，继续执行」）；
+            //   - 否则置 BLOCKED，等待 poller 唤醒。
+            // 放在这里（而不是 wait 里当场 BLOCKED）是为了让 pc 回退先于「可被唤醒」，
+            // 消除「另一个 worker 拿未回退的 pc 并发跑同一任务」的残留窗口。
+            finalizePark(t);
+
             if (t->state == TaskState::RUNNING) {
                 // runTask 正常返回 = 执行结束
                 t->state = TaskState::DONE;
@@ -377,13 +448,27 @@ private:
                 }
             }
             for (EkoTask* t : expired) {
-                if (t->state == TaskState::BLOCKED) {
-                    // 超时唤醒：撤销 fd 登记，让上层 read 返回超时
-                    if (t->wait_fd != -1) NetPoller::instance().cancel(t->wait_fd);
-                    t->timed_out = true;
-                    t->wait_fd = -1;
-                    makeRunnable(t);
+                RawFd fd = -1;
+                bool wake = false;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    if (t->state == TaskState::BLOCKED) {
+                        // 已在真正 BLOCKED：撤销 fd 登记，标记超时后入队。
+                        fd = t->wait_fd;
+                        t->timed_out = true;
+                        t->wait_fd = -1;
+                        wake = true;
+                    } else if (pending_park_.find(t) != pending_park_.end()) {
+                        // 正处在「已 arm、runTask 尚未返回」的延迟挂起窗口：
+                        // 只打超时标记，由 finalizePark 放回队列（此时不能改
+                        // RUNNING 任务的 state，否则会与它的 pc 回退竞争）。
+                        fd = t->wait_fd;
+                        t->timed_out = true;
+                        t->wait_fd = -1;
+                    }
                 }
+                if (fd != -1) NetPoller::instance().cancel(fd);
+                if (wake) makeRunnable(t);
             }
         }
     }
@@ -395,6 +480,10 @@ private:
     std::vector<TimerEntry> timers_;
     std::vector<EkoTask*> all_tasks_;
     std::unordered_map<EkoTask*, std::shared_ptr<EkoTask>> owners_;
+    // 延迟挂起登记：waitReadable/waitWritable 校验票据通过后记在这里，
+    // 由 workerLoop 在 runTask 返回（opcode 的 PC 回退已完成）后经
+    // finalizePark() 决定真正 BLOCKED 还是放回队列。值是该次等待的票据。
+    std::unordered_map<EkoTask*, uint64_t> pending_park_;
     std::thread timer_thread_;
     const Program* prog_ = nullptr;
     RunFn run_fn_;

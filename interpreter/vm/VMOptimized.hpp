@@ -37,6 +37,7 @@
 #include <thread>
 #include <mutex>
 #include <atomic>
+#include <cstdlib>   // std::getenv / std::strtol（仅测试用注入点用；默认关闭）
 
 // ════════════════════════════════════════════════════════════════════════
 // 执行状态重定向到「当前协程」
@@ -712,20 +713,82 @@ public:
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wpedantic"
         try {
+        // ════════════════════════════════════════════════════════════════
+        // 🔴 仅用于「阳性对照」的测试注入点 —— 默认**不编译进来**。
+        //   编译时定义 EKO_TEST_INJECT_DISPATCH_OP 才会生效；未定义时
+        //   下面整段被预处理器删除，交付二进制的代码路径与行为逐字节不变，
+        //   且不进入任何 .expected / 清单 / 门禁判据。
+        //   生效后读环境变量 EKO_FORCE_DISPATCH_OP=<n>：每次 dispatch 前把
+        //   op 强制改成 <n>（用来制造「必然错位到洞值」）。交付前是否保留由
+        //   用户裁定；保留也只是默认关闭的测试开关。
+        // ════════════════════════════════════════════════════════════════
+#ifdef EKO_TEST_INJECT_DISPATCH_OP
+        static int s_force_dispatch_op = -2;   // -2=未读, -1=关闭, >=0=强制值
+        if (s_force_dispatch_op == -2) {
+            const char* e = std::getenv("EKO_FORCE_DISPATCH_OP");
+            s_force_dispatch_op = e ? static_cast<int>(std::strtol(e, nullptr, 0)) : -1;
+        }
+#define EKO_DISPATCH_INJECT(op) \
+    do { if (s_force_dispatch_op >= 0) op = static_cast<uint8_t>(s_force_dispatch_op); } while(0)
+#else
+#define EKO_DISPATCH_INJECT(op) ((void)0)
+#endif
+
 #define DISPATCH() do { \
     uint8_t op = *ip++; \
+    EKO_DISPATCH_INJECT(op); \
     goto *dispatch_table[op]; \
 } while(0)
 
-        // 9.3 稳健的分发表：用 switch 把「opcode 数值 -> 标签」映射出来，
-        //     避免手工按 0x00/0x10/0x20 分段填充导致错位（原实现易因 opcode
-        //     增删而整体错位）。表长按 Opcode 枚举最大项 +1。
-        static void* dispatch_table[static_cast<int>(Opcode::OP_COUNT)];
+        // ── 9.3 稳健的分发表 + 兜底 ──────────────────────────────────────
+        // 原实现：表长 = OP_COUNT(206)，只 set 99 个真 opcode，其余 107 个是
+        //   NULL 洞。一旦 pc 错位落到洞值 ⇒ dispatch_table[洞]==NULL ⇒
+        //   jmp *NULL ⇒ 0xC0000005 @ 0x0（根因链见台账 §18.3）。
+        // 兜底（本改动）：
+        //   1) 表长取 256（= uint8_t 值域），把 op ∈ [206,255] 的越界读也纳入；
+        //   2) 先把整张表填 &&op_bad_opcode，再用 set 覆盖 99 个真 opcode ⇒
+        //      洞值与越界值全部指向诊断标签，不再是 NULL；
+        //   3) 诊断走本类既有 error_message 机制（hasError()/getErrorMessage()）。
+        // 热路径 `goto *dispatch_table[op]` 不加任何检查 ⇒ 零额外成本；兜底只
+        //   在一次性的填表阶段付出代价。
+        // 下面两个开关**仅为把「洞填诊断」与「去 table_ready race」分别归因**
+        //   （默认都是 1 = 正式行为）。EKO_DISPATCH_GUARD=0 退回旧行为
+        //   （洞=NULL 且表长 206），用于修复前/后的同输入对照。
+#ifndef EKO_DISPATCH_GUARD
+#define EKO_DISPATCH_GUARD 1
+#endif
+#ifndef EKO_DISPATCH_ATOMIC_INIT
+#define EKO_DISPATCH_ATOMIC_INIT 1
+#endif
+#if EKO_DISPATCH_GUARD
+        static constexpr int DISPATCH_TABLE_SIZE = 256;   // = uint8_t 值域，覆盖越界
+#else
+        static constexpr int DISPATCH_TABLE_SIZE = static_cast<int>(Opcode::OP_COUNT);
+#endif
+        static void* dispatch_table[DISPATCH_TABLE_SIZE];
+
+#if EKO_DISPATCH_ATOMIC_INIT
+        // 原实现 `static bool table_ready` 是普通 bool：poller/worker 可能在填表
+        // 完成前看到 true（部分写入）⇒ data race/UB。改成原子状态机：
+        //   0=未初始化 1=正在填 2=就绪。只有一个线程填表，其余自旋等待；填完
+        //   用 release 发布、读者用 acquire 观察 ⇒ 消掉 UB。
+        static std::atomic<int> table_state{0};
+        if (table_state.load(std::memory_order_acquire) != 2) {
+            int expected = 0;
+            if (table_state.compare_exchange_strong(expected, 1,
+                                                    std::memory_order_acq_rel)) {
+#else
         static bool table_ready = false;
         if (!table_ready) {
-            auto set = [&](Opcode op, void* label) {
-                dispatch_table[static_cast<int>(op)] = label;
-            };
+#endif
+#if EKO_DISPATCH_GUARD
+                // 先把整张表填成兜底标签，再逐个覆盖真 opcode（洞/OOB→诊断路径）。
+                for (int i = 0; i < DISPATCH_TABLE_SIZE; ++i)
+                    dispatch_table[i] = &&op_bad_opcode;
+#endif
+                auto set = [&](Opcode op, void* label) {
+                    dispatch_table[static_cast<int>(op)] = label;
+                };
             set(Opcode::OP_NOP,            &&op_nop);
             set(Opcode::OP_LOAD_CONST,     &&op_load_const);
             set(Opcode::OP_LOAD_GLOBAL,    &&op_load_global);
@@ -828,7 +891,16 @@ public:
             // libm 数学内建（名字在常量池里，opcode 本身不认识具体函数）
             set(Opcode::OP_NATIVE1,        &&op_native1);
             set(Opcode::OP_NATIVE2,        &&op_native2);
+#if EKO_DISPATCH_ATOMIC_INIT
+            table_state.store(2, std::memory_order_release);
+        } else {
+            // 另一个线程正在填表；等它发布完成（填表只发生一次）。
+            while (table_state.load(std::memory_order_acquire) != 2)
+                std::this_thread::yield();
+        }
+#else
             table_ready = true;
+#endif
         }
 
         DISPATCH();
@@ -2991,6 +3063,40 @@ public:
     op_halt:
         running = false;
         return 0;
+
+    // ── 分发表兜底：命中洞值 / 越界（不再 jmp *NULL）──────────────────
+    // 到达此处的判据：dispatch_table[op] 指向本标签，即 op 不属于任何已注册
+    // opcode（洞值），或 op ≥ OP_COUNT=206（越界）。合法字节码中每条指令的
+    // 首字节必是已注册 opcode，操作数字节则可以是任意值；因此命中本标签的
+    // 字节只可能是 pc 错位后落入的**操作数**。走既有的 error_message 机制。
+#if EKO_DISPATCH_GUARD
+    op_bad_opcode: {
+        uint8_t bad = (ip > bytecode) ? ip[-1] : 0;
+#ifdef EKO_TEST_INJECT_DISPATCH_OP
+        // 测试注入：报错里也如实反映被强制成的 op，而不是原始字节。
+        if (s_force_dispatch_op >= 0) bad = static_cast<uint8_t>(s_force_dispatch_op);
+#endif
+        const long off = (ip > bytecode)
+                         ? static_cast<long>((ip - 1) - bytecode) : -1;
+        const int badv = static_cast<int>(bad);
+        const int opcount = static_cast<int>(Opcode::OP_COUNT);
+        std::ostringstream os;
+        os << "RE_DISPATCH: 非法 opcode 0x" << std::hex << std::uppercase << badv
+           << std::dec << "(" << badv << ")"
+           << (badv >= opcount ? " >= OP_COUNT(206)，越界"
+                               : "，不是已注册 opcode（洞值）")
+           << "；offset=" << off
+           << " ip=" << static_cast<const void*>(ip)
+           << " bytecode=[0," << static_cast<unsigned long long>(bytecode_size) << ")"
+           << " byte_at_pc_minus_1=0x" << std::hex << std::uppercase << badv
+           << std::dec
+           << "；合法指令首字节必为已注册 opcode，故该字节只能是 pc 错位后"
+              "落入的操作数，不是指令首字节";
+        error_message = os.str();
+        running = false;
+        return 1;
+    }
+#endif
 
 #undef DISPATCH
         } catch (const OutOfMemoryError& e) {

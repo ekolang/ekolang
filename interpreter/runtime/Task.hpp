@@ -31,6 +31,7 @@
 #include <vector>
 #include <string>
 #include <cstdint>
+#include <atomic>
 
 namespace eko {
 
@@ -142,7 +143,14 @@ struct EkoTask {
 
     // 唤醒票据。注册 fd 之后、真正进入 BLOCKED 之前，fd 可能已经就绪；
     // NetPoller 会自增该任务票据，任务据此判断「有没有被抢先唤醒过」。
-    uint64_t wake_ticket = 0;
+    //
+    // atomic：该计数器被两个线程、在**两把不同的锁**下访问 ——
+    //   NetPoller.hpp（poller 线程，持 NetPoller::mu_）自增，
+    //   Scheduler.hpp（worker 线程，持 Scheduler::mu_）读/自增。
+    // 普通的 uint64_t 在这里按标准是 data race（UB）。x86-64 上 64 位对齐
+    // 读写不会撕裂、且单调递增，所以实际是良性的；改成 atomic 只为消 UB，
+    // 不改变行为（wake 的最终送达由 makeRunnable 在 Scheduler::mu_ 下完成）。
+    std::atomic<uint64_t> wake_ticket{0};
 
     // 阻塞在 channel 上（收发）。用指针是因为 ChannelObject 由 GC 拥有。
     ChannelObject* wait_chan = nullptr;
