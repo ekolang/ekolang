@@ -7,6 +7,7 @@
         { "word": "switch", "category": "branch", "capability": "conditional", "skipDepth": 0 },
         { "word": "case", "category": "branch", "capability": "skip", "skipDepth": 1 },
         { "word": "default", "category": "branch", "capability": "skip", "skipDepth": 1 },
+        { "word": "match", "category": "branch", "capability": "conditional", "skipDepth": 0 },
         { "word": "break", "category": "control", "capability": "skip", "skipDepth": 1 },
         { "word": "continue", "category": "control", "capability": "jump", "skipDepth": 1 },
         { "word": "return", "category": "control", "capability": "return", "skipDepth": 0 },
@@ -46,7 +47,9 @@
         { "word": "||", "category": "logical", "capability": "logical", "skipDepth": 0 },
         { "word": "!", "category": "logical", "capability": "logical", "skipDepth": 0 },
         { "word": "->", "category": "lambda", "capability": "arrow", "skipDepth": 0 },
-        { "word": "?", "category": "ternary", "capability": "conditional", "skipDepth": 0 }
+        { "word": "?", "category": "ternary", "capability": "conditional", "skipDepth": 0 },
+        { "word": "|>", "category": "pipe", "capability": "pipe", "skipDepth": 0 },
+        { "word": "=>", "category": "match", "capability": "branch", "skipDepth": 0 }
     ],
     "delimiters": [
         { "word": "(", "category": "grouping", "capability": "group", "skipDepth": 0 },

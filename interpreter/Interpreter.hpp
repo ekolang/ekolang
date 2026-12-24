@@ -99,7 +99,8 @@ private:
         std::vector<Value> moduleConstants;                            // 模块的常量池（需追加到主 VM）
         // 模块的方法分派表。下标是**模块本地**的，合并时要加函数表偏移
         // （见 run() 里合并 pending.functions 那段）。
-        std::unordered_map<std::string, uint8_t> methods;
+        // 位宽 uint16_t（VERSION 7）：与编译器给的 methodIndex_ 一致。
+        std::unordered_map<std::string, uint16_t> methods;
     };
     std::vector<std::pair<std::string, PendingModuleFns>> pendingModules_;
 
@@ -222,6 +223,7 @@ private:
             e.entry = f.entry;
             e.arity = f.arity;
             e.nlocals = f.nlocals;
+            e.name = f.name;      // M1：名字只用于诊断打印（printValue）
             fns.push_back(e);
         }
         modVM.setFunctions(fns);
@@ -241,7 +243,10 @@ private:
                 if (obj->type == ObjectType::STRING) {
                     auto* so = static_cast<StringObject*>(obj);
                     Value newC;
-                    newC.type = ValueType::OBJECT;
+                    newC.type = ValueType::STRING;
+                    // 模块导出的字符串常量：暂用非 GC 版本创建。
+                    // 这些常量会在 run() 中通过 vm->addConstant() 加载到主 VM，
+                    // VMOptimized::addConstant 会自动调用 adoptOnce 注册到 GC。
                     newC.as_object = StringObject::create(so->c_str());
                     pending.moduleConstants.push_back(newC);
                 } else {
@@ -256,6 +261,7 @@ private:
             e.entry = f.entry;
             e.arity = f.arity;
             e.nlocals = f.nlocals;
+            e.name = f.name;      // M1：同上
             pending.functions.push_back(e);
         }
 
@@ -438,17 +444,24 @@ private:
 
     // 8.2 将 VM 运行期错误（含受控 OOM）转入 last_result
     void captureVMError() {
-        VMBase* base = vm;
-        (void)base;
+        bool bad = false;
         if (auto* v = dynamic_cast<VM*>(vm)) {
             if (v->hasError()) {
                 last_result.success = false;
                 last_result.error_message = v->getErrorMessage();
+                bad = true;
             }
         } else if (auto* vo = dynamic_cast<VMOptimized*>(vm)) {
             if (vo->hasError()) {
                 last_result.success = false;
                 last_result.error_message = vo->getErrorMessage();
+                bad = true;
+            }
+        }
+        if (bad) {
+            if (const LineRun* r = vm->runForPc(vm->errorPc())) {
+                last_result.error_line = static_cast<int>(r->line);
+                last_result.error_column = static_cast<int>(r->column);
             }
         }
     }
@@ -635,6 +648,7 @@ public:
                 for (const auto& constant : cached.constants) {
                     vm->addConstant(constant);
                 }
+                vm->setLineRuns(cached.line_runs);
                 vm->load(cached.bytecode);
                 {
                     std::vector<VMBase::FunctionEntry> fns;
@@ -643,6 +657,7 @@ public:
                         e.entry = f.entry;
                         e.arity = f.arity;
                         e.nlocals = f.nlocals;
+                        e.name = f.name;   // M1：缓存里本来就存了名字
                         fns.push_back(e);
                     }
                     vm->setFunctions(fns);
@@ -732,11 +747,12 @@ public:
             e.entry = f.entry;
             e.arity = f.arity;
             e.nlocals = f.nlocals;
+            e.name = f.name;      // M1：名字只用于诊断打印（printValue）
             mergedFunctions.push_back(e);
         }
         // 方法分派表。主程序的下标和 mergedFunctions 同序，直接用编译器的表；
         // 模块的表在下面合并时要加偏移（模块函数是追加在主程序之后的）。
-        std::unordered_map<std::string, uint8_t> mergedMethods =
+        std::unordered_map<std::string, uint16_t> mergedMethods =
             compiler.getMethodIndex();
 
         // 追加每个模块的常量和字节码，修正常量索引和函数偏移
@@ -747,31 +763,177 @@ public:
                 mergedConstants.push_back(c);
             }
             // 追加模块字节码前，先修正其中的常量索引引用
+            //
+            // ⚠ 这个 walker 只认下面这十几条 opcode，其余一律 `default: i++` ——
+            //   也就是说它会**逐字节**走过操作数，可能把某个操作数字节当成
+            //   opcode。实测（2026-10-17，打印本循环命中的位置验证）：模块里
+            //   真有一条 OP_CLOSURE（i=4505），但同时在 i=1831 命中了一个假阳性
+            //   （读出的 uvCount=115 根本不是真实槽数）。这是既有限制，不是
+            //   VERSION 7 引入的；下面的 OP_CLOSURE 分支同样会被假阳性命中。
+            //
+            //   为什么至今没炸：模块字节码是**追加**在主程序字节码之后的，而
+            //   主程序跑到 OP_HALT 就停，永远走不到那段。所以这里的重写只影响
+            //   一段永不执行的字节 —— 除非有人日后让模块字节码可执行，那时
+            //   这个 walker 必须换成一张完整的操作数长度表（同 Compiler::
+            //   disassemble 里那张 opsz）。
             size_t codeOffset = mergedBytecode.size();
             for (size_t i = 0; i < pending.moduleBytecode.size(); ) {
                 uint8_t op = pending.moduleBytecode[i];
                 switch (op) {
-                    case OP_LOAD_CONST:   // op reg constIdx
-                    case OP_LOAD_GLOBAL:  // op reg nameIdx
-                    case OP_STORE_GLOBAL: // op reg nameIdx
-                        if (i + 2 < pending.moduleBytecode.size()) {
-                            pending.moduleBytecode[i + 2] += static_cast<uint8_t>(constOffset);
-                        }
-                        i += 3;
-                        break;
-                    case OP_GET_FIELD:    // op dst obj nameIdx
-                    case OP_SET_FIELD:    // op obj nameIdx val
+                    case OP_LOAD_CONST:   // op reg constIdx(2)
+                    case OP_LOAD_GLOBAL:  // op reg nameIdx(2)
+                    case OP_STORE_GLOBAL: // op reg nameIdx(2)
+                        // nameIdx at i+2, i+3 (2 bytes little-endian)
                         if (i + 3 < pending.moduleBytecode.size()) {
-                            pending.moduleBytecode[i + 3] += static_cast<uint8_t>(constOffset);
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 2]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 3]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 2] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 3] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
                         }
                         i += 4;
                         break;
-                    case OP_CLOSURE: {    // op cloReg fnIdx uvCount [uvRegs...]
-                        if (i + 3 < pending.moduleBytecode.size()) {
-                            pending.moduleBytecode[i + 2] += static_cast<uint8_t>(mergedFunctions.size());
+                    case OP_GET_FIELD:    // op dst obj nameIdx(2)
+                    case OP_STRUCT_GET:   // op dst obj nameIdx(2)
+                        // nameIdx at i+3, i+4
+                        if (i + 4 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 3]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 4]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 3] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 4] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
                         }
-                        uint8_t uvCount = pending.moduleBytecode[i + 3];
-                        i += 4 + uvCount;
+                        i += 5;
+                        break;
+                    case OP_SET_FIELD:    // op obj nameIdx(2) val
+                    case OP_STRUCT_SET:   // op obj nameIdx(2) val
+                        // nameIdx at i+2, i+3
+                        if (i + 3 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 2]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 3]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 2] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 3] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                        }
+                        i += 5;
+                        break;
+                    case OP_MAKE_TYPE:    // op dst typeNameIdx(2)
+                        // nameIdx at i+2, i+3
+                        if (i + 3 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 2]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 3]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 2] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 3] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                        }
+                        i += 4;
+                        break;
+                    case OP_METHOD_CALL:  // op dst recvReg nameIdx(2) argc
+                        // nameIdx at i+3, i+4
+                        if (i + 4 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 3]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 4]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 3] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 4] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                        }
+                        i += 5;
+                        break;
+                    case OP_NATIVE1:      // op dst arg0 nameIdx(2)
+                        // nameIdx at i+3, i+4
+                        if (i + 4 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 3]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 4]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 3] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 4] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                        }
+                        i += 5;
+                        break;
+                    case OP_NATIVE2: {    // op dst arg0 arg1 nameIdx(2)
+                        // nameIdx at i+4, i+5
+                        if (i + 5 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 4]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 5]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 4] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 5] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                        }
+                        i += 6;
+                        break;
+                    }
+                    case OP_NATIVE3: {    // op dst arg0 arg1 arg2 nameIdx(2)
+                        // nameIdx at i+5, i+6（标准库内建：正则 / JSON）
+                        // 漏掉这个 case 的话，模块里 regex_replace(...) 的
+                        // nameIdx 不会被加上常量池基址 —— 运行期按裸下标
+                        // 取到别的常量，名字对不上，静默落进「未知内建」。
+                        if (i + 6 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 5]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 6]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 5] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 6] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                        }
+                        i += 7;
+                        break;
+                    }
+                    case OP_NATIVE0: {   // op dst nameIdx(2)
+                        // nameIdx at i+2, i+3（0 参标准库内建：now）。
+                        // 漏掉的话模块里 now() 的 nameIdx 不会加上常量池
+                        // 基址，运行期按裸下标取到别的常量 —— 症状与上面的
+                        // OP_NATIVE3 段注释完全一致（静默落进「未知内建”）。
+                        if (i + 3 < pending.moduleBytecode.size()) {
+                            uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[i + 2]) |
+                                            (static_cast<uint16_t>(pending.moduleBytecode[i + 3]) << 8);
+                            cidx += static_cast<uint16_t>(constOffset);
+                            pending.moduleBytecode[i + 2] = static_cast<uint8_t>(cidx & 0xFF);
+                            pending.moduleBytecode[i + 3] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                        }
+                        i += 4;
+                        break;
+                    }
+                    case OP_STRUCT_NEW: { // op dst fieldCount [nameIdx(2)*fieldCount]
+                        if (i + 2 < pending.moduleBytecode.size()) {
+                            uint8_t fieldCount = pending.moduleBytecode[i + 2];
+                            for (uint8_t k = 0; k < fieldCount; ++k) {
+                                size_t fi = i + 3 + 2 * k;
+                                if (fi + 1 < pending.moduleBytecode.size()) {
+                                    uint16_t cidx = static_cast<uint16_t>(pending.moduleBytecode[fi]) |
+                                                    (static_cast<uint16_t>(pending.moduleBytecode[fi + 1]) << 8);
+                                    cidx += static_cast<uint16_t>(constOffset);
+                                    pending.moduleBytecode[fi] = static_cast<uint8_t>(cidx & 0xFF);
+                                    pending.moduleBytecode[fi + 1] = static_cast<uint8_t>((cidx >> 8) & 0xFF);
+                                }
+                            }
+                            i += 3 + 2 * fieldCount;
+                        } else {
+                            i++;
+                        }
+                        break;
+                    }
+                    case OP_CLOSURE: {    // op cloReg fnIdx(2) uvCount [uvRegs...]
+                        // VERSION 7：函数下标是**双字节小端**（原来 1 字节，
+                        // 在 i+2）。这里必须读两字节、加上函数表基址、再写回
+                        // 两字节 —— 只改低字节的话，第 256 个之后的模块函数
+                        // 会拿到一个「基址 mod 256」的下标，闭包跳进别的函数体。
+                        // 连带：uvCount 从 i+3 挪到 i+4，uv 列表从 i+4 起。
+                        //
+                        // uvCount 的读也必须在**同一个守卫里**：守卫外的无条件
+                        // 读会在指令被截断时越界（原来那个 i+3 < size 的守卫
+                        // 与随后的读之间差一位，一直是越界；拓宽后差得更多）。
+                        if (i + 4 >= pending.moduleBytecode.size()) {
+                            i = pending.moduleBytecode.size();
+                            break;
+                        }
+                        uint16_t fnIdx =
+                            static_cast<uint16_t>(pending.moduleBytecode[i + 2]) |
+                            (static_cast<uint16_t>(pending.moduleBytecode[i + 3]) << 8);
+                        fnIdx = static_cast<uint16_t>(fnIdx +
+                            static_cast<uint16_t>(mergedFunctions.size()));
+                        pending.moduleBytecode[i + 2] = static_cast<uint8_t>(fnIdx & 0xFF);
+                        pending.moduleBytecode[i + 3] = static_cast<uint8_t>((fnIdx >> 8) & 0xFF);
+                        uint8_t uvCount = pending.moduleBytecode[i + 4];
+                        i += 5 + uvCount;
                         break;
                     }
                     default:
@@ -782,7 +944,11 @@ public:
             // 追加模块字节码
             mergedBytecode.insert(mergedBytecode.end(), pending.moduleBytecode.begin(), pending.moduleBytecode.end());
             // 追加模块函数条目（修正 entry 偏移）
-            uint8_t moduleFnBase = static_cast<uint8_t>(mergedFunctions.size());
+            // moduleFnBase 是 uint16_t（VERSION 7）：它要同时喂给下面
+            // mergedMethods 的重基和（同一轮里）OP_CLOSURE 的 fnIdx 重基，
+            // 两者都必须与字节码里函数下标的宽度一致。原来这里是 uint8_t ——
+            // 主程序 + 前面的模块超过 256 个函数后，基址本身就被截断了。
+            uint16_t moduleFnBase = static_cast<uint16_t>(mergedFunctions.size());
             for (auto& fn : pending.functions) {
                 VMBase::FunctionEntry e;
                 e.entry = static_cast<uint16_t>(fn.entry + codeOffset);
@@ -793,7 +959,7 @@ public:
             // 模块方法的下标要加上 base 才指向合并后函数表里的位置。
             // 不加就是「跨模块调方法静默调到别人的函数上」—— 那种 bug 极难查。
             for (const auto& [mkey, midx] : pending.methods) {
-                mergedMethods[mkey] = static_cast<uint8_t>(midx + moduleFnBase);
+                mergedMethods[mkey] = static_cast<uint16_t>(midx + moduleFnBase);
             }
             // 更新 moduleExports_ 中函数类型导出的索引
             for (auto& [expName, localIdx] : pending.exportFnIndices) {
@@ -805,6 +971,14 @@ public:
         // 将合并后的字节码、常量、函数表一次性加载到 VM
         for (const auto& c : mergedConstants) {
             vm->addConstant(c);
+        }
+        {
+            // 只记录主程序的行号；模块字节码是追加在后面的，补一条 0 作为
+            // 边界，避免模块里的错误被算到主程序最后一行上。
+            auto runs = compiler.getLineRuns();
+            if (mergedBytecode.size() > compiler.getBytecode().size())
+                runs.push_back({static_cast<uint32_t>(compiler.getBytecode().size()), 0});
+            vm->setLineRuns(std::move(runs));
         }
         vm->load(mergedBytecode);
         vm->setFunctions(mergedFunctions);
@@ -883,6 +1057,7 @@ public:
         for (const auto& constant : bc.constants) {
             vm->addConstant(constant);
         }
+        vm->setLineRuns(bc.line_runs);
         vm->load(bc.bytecode);
         return true;
     }
@@ -1036,10 +1211,13 @@ public:
             return last_result;
         }
         for (const auto& c : bc.constants) vm->addConstant(c);
+        vm->setLineRuns(bc.line_runs);
         vm->load(bc.bytecode);
         std::vector<VMBase::FunctionEntry> fns;
         for (const auto& f : bc.functions) {
-            VMBase::FunctionEntry e; e.entry = f.entry; e.arity = f.arity; e.nlocals = f.nlocals;
+            VMBase::FunctionEntry e;
+            e.entry = f.entry; e.arity = f.arity; e.nlocals = f.nlocals;
+            e.name = f.name;   // M1：与上面两条路径一致
             fns.push_back(e);
         }
         vm->setFunctions(fns);

@@ -211,8 +211,11 @@ public:
         : block_size_(blockSize < MIN_BLOCK_SIZE ? MIN_BLOCK_SIZE : blockSize)
         , max_heap_(0) {}
 
-    // 整块还给系统。**不做逐对象析构** —— 见下方「析构契约」。
+    // 整块还给系统。释放前先调 collect() 钩子，给实现一个执行逐对象
+    // 析构的机会（见 IAllocator::collect() 的说明）。当前 ArenaAllocator
+    // 不 override collect()，走空实现 —— 块里全是平凡可析构的 Object 子类。
     ~ArenaAllocator() override {
+        collect();  // 析构钩子：默认空实现，子类可 override
         Block* b = head_;
         while (b) {
             Block* next = b->next;
@@ -448,10 +451,10 @@ private:
 // 但这是**一个前提，不是保证**：将来若某个 Object 子类加了 std::string /
 // std::vector 成员，arena 就会静默泄漏它们的堆内存，而且不会有任何报错。
 //
-// 之所以在 arena 层解决不了：块里装的是 placement-new 出来的对象，分配器
-// 不持有它们的析构函数指针，而 IAllocator 接口里也没有「登记析构器」的位置。
-// 收口办法有两个：(a) §6.3 的 `defer`/析构钩子机制；(b) M2 引入需要析构的
-// 类型时，给 IGC 加一个登记回调。详见报告 §7。
+// 收口办法：IAllocator 接口已加 `virtual void collect() {}` 析构钩子，
+// ArenaAllocator 析构时在 ::operator delete 之前调用它。当前 ArenaAllocator
+// 不 override 这个方法（走空实现），但子类或将来接入的 GC 实现可以 override
+// collect() 来执行逐对象析构（如遍历 MapObject buckets 释放 Entry）。
 //
 // 自检放在 NoneGC.hpp 而不是这里：Object.hpp 是第 4 层的东西，本文件按
 // IAllocator.hpp 的分层禁令不能 include 它。

@@ -147,17 +147,14 @@ public:
         set_cache.reset();
     }
 
-    // 统计 get/set 缓存的状态分布，用于判断是否发生了「类型抖动」。
-    void stats(int& mono, int& poly, int& mega) const {
-        mono = poly = mega = 0;
-        auto count = [&](CacheState s) {
-            if (s == CacheState::MONOMORPHIC) ++mono;
-            else if (s == CacheState::POLYMORPHIC) ++poly;
-            else if (s == CacheState::MEGAMORPHIC) ++mega;
-        };
-        count(get_cache.state);
-        count(set_cache.state);
-    }
+    // 这里曾有 stats(mono, poly, mega)（05 号缺陷报告 #17「接口未使用」）：
+    // 它只覆盖本类的 get/set 两份缓存，而运行时的 IC 分散在各 VM 的**私有**
+    // 成员里（VM.hpp / VMOptimized.hpp 的 field_cache / global_caches /
+    // call_cache），接进 --gc-stats 必须给两个 VM 各加公共访问器 —— 接线成本
+    // 大于收益（默认走 VMOptimized，只接一个 VM 还会漏掉主路径）。且状态机
+    // 目前永远到不了 MEGAMORPHIC，统计没有区分度。已连同单测里唯一的调用点
+    // （unit_test_main.cpp 的 PropertyCache 组）一并删除。
+    // 如需性能分析再实现，届时应聚合 global_caches 与 call_cache，不止本类。
 };
 
 #endif // EKO_INLINE_CACHE_HPP

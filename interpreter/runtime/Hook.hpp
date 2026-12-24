@@ -73,13 +73,24 @@ inline std::string valueToEkoString(const Value& v) {
             }
             return std::to_string(f);
         }
+        case ValueType::STRING: {
+            Object* o = static_cast<Object*>(v.getObject());
+            if (o && o->type == ObjectType::STRING) {
+                return static_cast<StringObject*>(o)->str();
+            }
+            return "<string>";
+        }
         case ValueType::OBJECT: {
+            // 向后兼容：处理可能存在的旧 OBJECT 类型
             Object* o = static_cast<Object*>(v.getObject());
             if (o && o->type == ObjectType::STRING) {
                 return static_cast<StringObject*>(o)->str();
             }
             return "<object>";
         }
+        default:
+            // 其他引用类型（ARRAY, MAP, FUNCTION 等）
+            return "<object>";
     }
     return "";
 }

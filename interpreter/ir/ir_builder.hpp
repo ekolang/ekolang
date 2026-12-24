@@ -28,15 +28,49 @@ public:
     void build(const ast::Program& prog) {
         for (const auto& stmt : prog.statements)
             emitStmt(stmt.get());
-        m.instructions.push_back(mk(IROpcode::HALT));
+        curInsns().push_back(mk(IROpcode::HALT));
     }
 
 private:
     IRModule& m;
     int nextReg = 0;
+    // T06 寄存器回收：RAII guard 在 emitStmt 边界保存/恢复 nextReg。
+    // 每条语句的临时寄存器独立分配、用后即回收，不再全局单调递增。
+    struct RegGuard {
+        int& nextReg;
+        int saved;
+        RegGuard(int& r) : nextReg(r), saved(r) {}
+        ~RegGuard() { nextReg = saved; }
+    };
     std::unordered_map<std::string, IRType> globalType; // 全局名 -> 已知类型（类型传播）
+    std::unordered_map<int, IRType> regType; // 寄存器 -> 类型缓存（O(1) 查询）
 
-    int allocReg() { return nextReg++; }
+    // ---- T09：函数上下文（独立指令流 + 局部变量）----
+    int currentFuncIdx = -1; // 当前函数在 m.functions 中的下标；-1 = 模块级
+    std::unordered_map<std::string, int> localVars; // 局部变量名 -> 槽位
+    std::unordered_map<std::string, IRType> localType; // 局部变量名 -> 类型
+    int nextLocal = 0; // 下一个局部槽位
+    // 进入 / 退出函数时保存 / 恢复模块级状态（支持嵌套函数）
+    int savedFuncIdx = 0;
+    std::unordered_map<std::string, int> savedLocalVars;
+    std::unordered_map<std::string, IRType> savedLocalType;
+    int savedNextLocal = 0;
+
+    // 当前指令流：函数内 -> 函数指令流；模块级 -> m.instructions
+    std::vector<IRInstruction>& curInsns() {
+        return currentFuncIdx >= 0 ? m.functions[currentFuncIdx].instructions : m.instructions;
+    }
+    std::vector<IRConstant>& curConsts() {
+        return currentFuncIdx >= 0 ? m.functions[currentFuncIdx].constants : m.constants;
+    }
+    std::vector<std::string>& curLabels() {
+        return currentFuncIdx >= 0 ? m.functions[currentFuncIdx].labels : m.labels;
+    }
+
+    int allocReg() {
+        regType[nextReg] = IRType::UNKNOWN;
+        return nextReg++;
+    }
 
     IRInstruction mk(IROpcode op, int line = 0, int col = 0) {
         IRInstruction ins;
@@ -47,8 +81,8 @@ private:
     }
 
     int addConstant(const IRConstant& c) {
-        m.constants.push_back(c);
-        return (int)m.constants.size() - 1;
+        curConsts().push_back(c);
+        return (int)curConsts().size() - 1;
     }
 
     int addGlobal(const std::string& name) {
@@ -59,8 +93,8 @@ private:
     }
 
     int newLabel() {
-        m.labels.push_back("L" + std::to_string(m.labels.size()));
-        return (int)m.labels.size() - 1;
+        curLabels().push_back("L" + std::to_string(curLabels().size()));
+        return (int)curLabels().size() - 1;
     }
 
     // ---- 4.3 类型标注辅助 ----
@@ -107,6 +141,7 @@ private:
         IRInstruction ins = mk(IROpcode::LOAD_CONST, n->line, n->column);
         ins.dest = rd;
         ins.type = c.type;
+        regType[rd] = c.type;
         switch (n->type) {
             case ast::LiteralExpr::Type::INT:
                 c.number = std::stod(n->value); break;
@@ -120,18 +155,34 @@ private:
         }
         int ci = addConstant(c);
         ins.aux = ci;
-        m.instructions.push_back(ins);
+        curInsns().push_back(ins);
         return rd;
     }
 
     int emitVar(const ast::VariableExpr* n) {
+        // T09：函数内优先查找局部变量 -> LOAD_LOCAL
+        if (currentFuncIdx >= 0) {
+            auto it = localVars.find(n->name);
+            if (it != localVars.end()) {
+                int rd = allocReg();
+                IRInstruction ins = mk(IROpcode::LOAD_LOCAL, n->line, n->column);
+                ins.dest = rd; ins.a = it->second; ins.name = n->name;
+                auto tit = localType.find(n->name);
+                if (tit != localType.end()) ins.type = tit->second;
+                regType[rd] = ins.type;
+                curInsns().push_back(ins);
+                return rd;
+            }
+        }
+        // 模块级 / 非局部变量 -> LOAD_GLOBAL
         int gi = addGlobal(n->name);
         int rd = allocReg();
         IRInstruction ins = mk(IROpcode::LOAD_GLOBAL, n->line, n->column);
         ins.dest = rd; ins.aux = gi; ins.name = n->name;
         auto it = globalType.find(n->name);
         if (it != globalType.end()) ins.type = it->second;
-        m.instructions.push_back(ins);
+        regType[rd] = ins.type;
+        curInsns().push_back(ins);
         return rd;
     }
 
@@ -154,6 +205,15 @@ private:
     }
 
     int emitBinary(const ast::BinaryExpr* n) {
+        // ---- 常量折叠：两个操作数都是字面量时，编译期计算 ----
+        if (auto* la = dynamic_cast<const ast::LiteralExpr*>(n->left.get())) {
+            if (auto* rb = dynamic_cast<const ast::LiteralExpr*>(n->right.get())) {
+                if (auto folded = ast::LiteralExpr::fold(*la, n->op, *rb)) {
+                    return emitLiteral(folded.get());
+                }
+            }
+        }
+
         int ra = emitExpr(n->left.get());
         int rb = emitExpr(n->right.get());
         IROpcode op = binOp(n->op);
@@ -165,15 +225,15 @@ private:
                       op == IROpcode::MOD || op == IROpcode::CONCAT);
         ins.type = arith ? mergeType(
                 constType(ra), constType(rb)) : IRType::BOOL;
-        m.instructions.push_back(ins);
+        regType[rd] = ins.type;
+        curInsns().push_back(ins);
         return rd;
     }
 
     // 依据已有指令推断某寄存器当前类型（用于合并）
     IRType constType(int reg) {
-        for (auto it = m.instructions.rbegin(); it != m.instructions.rend(); ++it) {
-            if (it->dest == reg) return it->type;
-        }
+        auto it = regType.find(reg);
+        if (it != regType.end()) return it->second;
         return IRType::UNKNOWN;
     }
 
@@ -184,7 +244,8 @@ private:
         IRInstruction ins = mk(op, n->line, n->column);
         ins.dest = rd; ins.a = ra;
         ins.type = (op == IROpcode::NOT) ? IRType::BOOL : constType(ra);
-        m.instructions.push_back(ins);
+        regType[rd] = ins.type;
+        curInsns().push_back(ins);
         return rd;
     }
 
@@ -192,22 +253,34 @@ private:
         int rhs = emitExpr(n->value.get());
         const ast::Expr* lhs = n->target.get();
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(lhs)) {
+            // T09：函数内局部变量 -> STORE_LOCAL
+            if (currentFuncIdx >= 0) {
+                auto it = localVars.find(v->name);
+                if (it != localVars.end()) {
+                    IRInstruction ins = mk(IROpcode::STORE_LOCAL, lhs->line, lhs->column);
+                    ins.b = rhs; ins.a = it->second; ins.name = v->name;
+                    localType[v->name] = constType(rhs);
+                    curInsns().push_back(ins);
+                    return rhs;
+                }
+            }
+            // 模块级 / 非局部变量 -> STORE_GLOBAL
             int gi = addGlobal(v->name);
             IRInstruction ins = mk(IROpcode::STORE_GLOBAL, lhs->line, lhs->column);
             ins.a = rhs; ins.aux = gi; ins.name = v->name;
             globalType[v->name] = constType(rhs);
-            m.instructions.push_back(ins);
+            curInsns().push_back(ins);
         } else if (auto* mem = dynamic_cast<const ast::MemberExpr*>(lhs)) {
             int obj = emitExpr(mem->object.get());
             IRInstruction ins = mk(IROpcode::SET_FIELD, lhs->line, lhs->column);
             ins.a = obj; ins.b = rhs; ins.name = mem->member;
-            m.instructions.push_back(ins);
+            curInsns().push_back(ins);
         } else if (auto* idx = dynamic_cast<const ast::IndexExpr*>(lhs)) {
             int arr = emitExpr(idx->object.get());
             int i = emitExpr(idx->index.get());
             IRInstruction ins = mk(IROpcode::SET_ELEM, lhs->line, lhs->column);
             ins.a = arr; ins.b = i; ins.c = rhs;
-            m.instructions.push_back(ins);
+            curInsns().push_back(ins);
         }
         return rhs;
     }
@@ -220,11 +293,11 @@ private:
         for (int a : args) {
             IRInstruction p = mk(IROpcode::PUSH, n->callee->line, 0);
             p.a = a;
-            m.instructions.push_back(p);
+            curInsns().push_back(p);
         }
         IRInstruction ins = mk(IROpcode::CALL, n->callee->line, 0);
         ins.dest = rd; ins.a = callee; ins.aux = (int)args.size();
-        m.instructions.push_back(ins);
+        curInsns().push_back(ins);
         return rd;
     }
 
@@ -233,7 +306,7 @@ private:
         int rd = allocReg();
         IRInstruction ins = mk(IROpcode::GET_FIELD, n->line, n->column);
         ins.dest = rd; ins.a = obj; ins.name = n->member;
-        m.instructions.push_back(ins);
+        curInsns().push_back(ins);
         return rd;
     }
 
@@ -243,7 +316,7 @@ private:
         int rd = allocReg();
         IRInstruction ins = mk(IROpcode::GET_ELEM, n->line, n->column);
         ins.dest = rd; ins.a = arr; ins.b = idx;
-        m.instructions.push_back(ins);
+        curInsns().push_back(ins);
         return rd;
     }
 
@@ -251,12 +324,12 @@ private:
         int rd = allocReg();
         IRInstruction ins = mk(IROpcode::NEW_ARRAY, n->line, n->column);
         ins.dest = rd; ins.aux = (int)n->elements.size();
-        m.instructions.push_back(ins);
+        curInsns().push_back(ins);
         for (size_t i = 0; i < n->elements.size(); i++) {
             int e = emitExpr(n->elements[i].get());
             IRInstruction set = mk(IROpcode::SET_ELEM, n->line, n->column);
             set.a = rd; set.b = allocConstInt((int)i); set.c = e;
-            m.instructions.push_back(set);
+            curInsns().push_back(set);
         }
         return rd;
     }
@@ -266,7 +339,7 @@ private:
         int rd = allocReg();
         IRInstruction ins = mk(IROpcode::NEW_OBJECT, n->line, n->column);
         ins.dest = rd;
-        m.instructions.push_back(ins);
+        curInsns().push_back(ins);
         // 每个 key:string -> value 对：先 emit value，再 SET_FIELD (rd, val, key)
         for (const auto& kv : n->entries) {
             // 键为字符串字面量（parser 已在 663 行限定键须为字符串）
@@ -276,7 +349,7 @@ private:
             int val = emitExpr(kv.second.get());
             IRInstruction set = mk(IROpcode::SET_FIELD, n->line, n->column);
             set.a = rd; set.b = val; set.name = key;
-            m.instructions.push_back(set);
+            curInsns().push_back(set);
         }
         return rd;
     }
@@ -288,13 +361,20 @@ private:
         int rd = allocReg();
         IRInstruction ins = mk(IROpcode::LOAD_CONST);
         ins.dest = rd; ins.aux = ci; ins.type = IRType::INT;
-        m.instructions.push_back(ins);
+        regType[rd] = IRType::INT;
+        curInsns().push_back(ins);
         return rd;
     }
 
     // ---- 语句 lowering ----
     void emitStmt(const ast::Stmt* n) {
         if (!n) return;
+        // T06 寄存器回收：RAII guard 在语句边界保存/恢复 nextReg。
+        // 每条语句的临时寄存器独立分配、用后即回收，不再全局单调递增。
+        // 安全性：emitExpr 返回的寄存器只在当前语句内作为操作数使用，
+        // 语句结束后不再被引用；嵌套语句（if/while/for/block）各自有独立
+        // 的 emitStmt 层级，guard 逐层恢复互不干扰。
+        RegGuard regGuard(nextReg);
         if (auto* p = dynamic_cast<const ast::ExprStmt*>(n)) {
             if (p->expression) emitExpr(p->expression.get());
             return;
@@ -306,11 +386,22 @@ private:
         if (auto* p = dynamic_cast<const ast::VarStmt*>(n)) {
             if (p->initializer) {
                 int rhs = emitExpr(p->initializer.get());
-                int gi = addGlobal(p->name);
-                IRInstruction ins = mk(IROpcode::STORE_GLOBAL, p->line, p->column);
-                ins.a = rhs; ins.aux = gi; ins.name = p->name;
-                globalType[p->name] = constType(rhs);
-                m.instructions.push_back(ins);
+                // T09：函数内变量声明 -> 分配局部槽位 + STORE_LOCAL
+                if (currentFuncIdx >= 0) {
+                    int slot = nextLocal++;
+                    localVars[p->name] = slot;
+                    localType[p->name] = constType(rhs);
+                    IRInstruction ins = mk(IROpcode::STORE_LOCAL, p->line, p->column);
+                    ins.b = rhs; ins.a = slot; ins.name = p->name;
+                    curInsns().push_back(ins);
+                } else {
+                    // 模块级 -> STORE_GLOBAL
+                    int gi = addGlobal(p->name);
+                    IRInstruction ins = mk(IROpcode::STORE_GLOBAL, p->line, p->column);
+                    ins.a = rhs; ins.aux = gi; ins.name = p->name;
+                    globalType[p->name] = constType(rhs);
+                    curInsns().push_back(ins);
+                }
             }
             return;
         }
@@ -321,7 +412,7 @@ private:
             int r = p->value ? emitExpr(p->value.get()) : -1;
             IRInstruction ins = mk(IROpcode::RETURN, p->line, p->column);
             ins.a = r;
-            m.instructions.push_back(ins);
+            curInsns().push_back(ins);
             return;
         }
         if (auto* p = dynamic_cast<const ast::ConsoleStmt*>(n)) {
@@ -330,21 +421,46 @@ private:
                     int r = emitExpr(a.get());
                     IRInstruction ins = mk(IROpcode::PRINT, p->line, p->column);
                     ins.a = r;
-                    m.instructions.push_back(ins);
+                    curInsns().push_back(ins);
                 }
             } else if (p->command == "input" || p->command == "read") {
                 int rd = allocReg();
                 IRInstruction ins = mk(IROpcode::INPUT, p->line, p->column);
                 ins.dest = rd;
-                m.instructions.push_back(ins);
+                curInsns().push_back(ins);
             }
             return;
         }
         if (auto* p = dynamic_cast<const ast::FuncStmt*>(n)) {
-            // 函数定义：登记全局名 + 直接顺序 emit 函数体（扁平化，无闭包）
-            int gi = addGlobal(p->name);
-            (void)gi;
+            // T09：函数定义 -> 创建 IRFunction，emit 函数体到独立指令流
+            // 保存模块级状态（支持嵌套函数）
+            savedFuncIdx = currentFuncIdx;
+            savedLocalVars = std::move(localVars);
+            savedLocalType = std::move(localType);
+            savedNextLocal = nextLocal;
+            localVars.clear();
+            localType.clear();
+            nextLocal = 0;
+
+            // 形参注册为局部变量槽位 0..n-1
+            for (const auto& param : p->params)
+                localVars[param] = nextLocal++;
+
+            // 创建 IRFunction 并切换到函数指令流
+            IRFunction func;
+            func.name = p->name;
+            func.params = p->params;
+            m.functions.push_back(std::move(func));
+            currentFuncIdx = (int)m.functions.size() - 1;
+
+            // emit 函数体到函数独立指令流
             if (p->body) emitStmt(p->body.get());
+
+            // 恢复模块级状态
+            currentFuncIdx = savedFuncIdx;
+            localVars = std::move(savedLocalVars);
+            localType = std::move(savedLocalType);
+            nextLocal = savedNextLocal;
             return;
         }
         if (auto* p = dynamic_cast<const ast::ClassStmt*>(n)) {
@@ -360,29 +476,68 @@ private:
             return;
         }
         if (auto* p = dynamic_cast<const ast::TryStmt*>(n)) {
+            // 异常控制流 lowering：
+            //   TRY_BEGIN(catchLabel)  注册异常处理器（aux = catch 入口标签）
+            //   <try 块>
+            //   TRY_END                注销处理器
+            //   JUMP endLabel          正常完成 → 跳过 catch
+            //   catchLabel: (NOP)      异常跳转目标（catch 块入口）
+            //   <catch 块>
+            //   endLabel:   (NOP)
+            int catchLabel = newLabel();
+            int endLabel = newLabel();
+            IRInstruction tb = mk(IROpcode::TRY_BEGIN);
+            tb.aux = catchLabel;
+            tb.auxKind = IRAuxKind::LABEL_IDX;
+            curInsns().push_back(tb);
             if (p->tryBlock) emitStmt(p->tryBlock.get());
+            IRInstruction te = mk(IROpcode::TRY_END);
+            curInsns().push_back(te);
+            IRInstruction j = mk(IROpcode::JUMP);
+            j.aux = endLabel;
+            curInsns().push_back(j);
+            bindLabel(catchLabel);
             if (p->catchBlock) emitStmt(p->catchBlock.get());
+            bindLabel(endLabel);
             return;
         }
         if (auto* p = dynamic_cast<const ast::SwitchStmt*>(n)) {
             int disc = emitExpr(p->discriminant.get());
-            for (const auto& cs : p->cases) {
-                if (cs.value) {
-                    int v = emitExpr(cs.value.get());
-                    int endLabel = newLabel();
+            int endLabel = newLabel();
+            int caseCount = (int)p->cases.size();
+            std::vector<int> cmpLabels(caseCount, -1);
+            std::vector<int> bodyLabels(caseCount, -1);
+            for (int i = 0; i < caseCount; i++) {
+                if (p->cases[i].value) cmpLabels[i] = newLabel();
+                bodyLabels[i] = newLabel();
+            }
+            for (int i = 0; i < caseCount; i++) {
+                if (p->cases[i].value) {
+                    bindLabel(cmpLabels[i]);
+                    int v = emitExpr(p->cases[i].value.get());
                     int rd = allocReg();
                     IRInstruction eq = mk(IROpcode::EQ, p->line, 0);
                     eq.dest = rd; eq.a = disc; eq.b = v; eq.type = IRType::BOOL;
-                    m.instructions.push_back(eq);
+                    regType[rd] = IRType::BOOL;
+                    curInsns().push_back(eq);
+                    int nextLabel = endLabel;
+                    for (int j = i + 1; j < caseCount; j++) {
+                        if (p->cases[j].value) { nextLabel = cmpLabels[j]; break; }
+                        else { nextLabel = bodyLabels[j]; break; }
+                    }
                     IRInstruction jf = mk(IROpcode::JUMP_IF_FALSE, p->line, 0);
-                    jf.a = rd; jf.aux = endLabel;
-                    m.instructions.push_back(jf);
-                    if (cs.body) emitStmt(cs.body.get());
-                    bindLabel(endLabel);
-                } else {
-                    if (cs.body) emitStmt(cs.body.get()); // default
+                    jf.a = rd; jf.aux = nextLabel;
+                    curInsns().push_back(jf);
                 }
             }
+            for (int i = 0; i < caseCount; i++) {
+                bindLabel(bodyLabels[i]);
+                if (p->cases[i].body) emitStmt(p->cases[i].body.get());
+                IRInstruction jmp = mk(IROpcode::JUMP, p->line, 0);
+                jmp.aux = endLabel;
+                curInsns().push_back(jmp);
+            }
+            bindLabel(endLabel);
             return;
         }
         if (auto* p = dynamic_cast<const ast::ImportStmt*>(n)) {
@@ -399,11 +554,11 @@ private:
         int endLabel = newLabel();
         IRInstruction jf = mk(IROpcode::JUMP_IF_FALSE, n->condition->line, 0);
         jf.a = cond; jf.aux = elseLabel;
-        m.instructions.push_back(jf);
+        curInsns().push_back(jf);
         if (n->thenBranch) emitStmt(n->thenBranch.get());
         IRInstruction j = mk(IROpcode::JUMP);
         j.aux = endLabel;
-        m.instructions.push_back(j);
+        curInsns().push_back(j);
         bindLabel(elseLabel);
         if (n->elseBranch) emitStmt(n->elseBranch.get());
         bindLabel(endLabel);
@@ -416,11 +571,11 @@ private:
         int cond = emitExpr(n->condition.get());
         IRInstruction jf = mk(IROpcode::JUMP_IF_FALSE, n->condition->line, 0);
         jf.a = cond; jf.aux = endLabel;
-        m.instructions.push_back(jf);
+        curInsns().push_back(jf);
         if (n->body) emitStmt(n->body.get());
         IRInstruction back = mk(IROpcode::LOOP);
         back.aux = headLabel;
-        m.instructions.push_back(back);
+        curInsns().push_back(back);
         bindLabel(endLabel);
     }
 
@@ -433,13 +588,13 @@ private:
             int cond = emitExpr(n->condition.get());
             IRInstruction jf = mk(IROpcode::JUMP_IF_FALSE);
             jf.a = cond; jf.aux = endLabel;
-            m.instructions.push_back(jf);
+            curInsns().push_back(jf);
         }
         if (n->body) emitStmt(n->body.get());
         if (n->increment) emitExpr(n->increment.get());
         IRInstruction back = mk(IROpcode::LOOP);
         back.aux = headLabel;
-        m.instructions.push_back(back);
+        curInsns().push_back(back);
         bindLabel(endLabel);
     }
 
@@ -447,7 +602,7 @@ private:
     void bindLabel(int labelIdx) {
         IRInstruction anchor = mk(IROpcode::NOP);
         anchor.aux = labelIdx;
-        m.instructions.push_back(anchor);
+        curInsns().push_back(anchor);
     }
 };
 

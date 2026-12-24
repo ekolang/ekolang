@@ -4,10 +4,9 @@
 // 打印等内建函数。生成的 C++ 代码只包含本头，运行时不依赖 eko VM。
 #include <string>
 #include <string_view>
-#include <iostream>
 #include <cmath>
-#include <sstream>
 #include <vector>
+#include <list>
 #include <cstdint>
 #include <utility>
 #include <chrono>
@@ -18,6 +17,51 @@
 #include <thread>
 #include <atomic>
 #include <stdexcept>
+#include <unordered_map>
+// 标准库内建（正则 / JSON）用：见下方 eko_stdlib_native 段的说明。
+#include <regex>
+#include <algorithm>
+#include <cstdio>
+#include <cerrno>
+#include <cstdlib>
+// H5 字符串库 / H10 / M11 / M10 用（见 stdlib native 段之后那一批）。
+#include <random>       // eko_rand 的 mt19937 引擎
+#include <unordered_set>  // eko_deep_copy 的环检测路径集合
+#include <ctime>        // eko_now 的 Unix 秒
+
+// ── 无异常 / 无线程构建（由 NativeBackend 按程序是否用到 try / go 决定）──
+//
+// 生成的 main 里那句 try/catch 本身就强制链接 libstdc++ + libgcc，而
+// `std::recursive_mutex` / `EkoScheduler` 又把 libwinpthread 拉进来；实测
+// 这几样让进程启动多 ~1.4ms。对 `fib(30)` 这种总时长 ~7ms 的程序，启动税
+// 比计算本身还大，直接导致「比纯 C 慢」。
+//
+// 程序里**没有** eko 的 `try` 语句时，运行期的致命错误不需要被 catch：
+// 直接打 stderr 再 exit(1)，与 catch 分支打印 what() 逐字节一致。
+// 程序里**没有** `go` 时，print 锁与调度器整个不引用。
+// 当前语句的源位置。由 NativeBackend 在「可能抛错」的语句前写入，
+// 运行期错误打印时用它把 `[0:0]` 变成真实位置。
+inline int& eko_cur_line() {
+    static int v = 0;
+    return v;
+}
+inline int& eko_cur_col() {
+    static int v = 0;
+    return v;
+}
+
+#if defined(EKO_NO_EXCEPTIONS)
+[[noreturn]] inline void eko_fatal(const std::string& msg) {
+    std::fflush(stdout);
+    std::fprintf(stderr, "错误 [%d:%d]: ", eko_cur_line(), eko_cur_col());
+    std::fputs(msg.data(), stderr);
+    std::fputc('\n', stderr);
+    std::exit(1);
+}
+#define EKO_THROW_RUNTIME(msg) ::eko_fatal(msg)
+#else
+#define EKO_THROW_RUNTIME(msg) throw ::std::runtime_error(msg)
+#endif
 
 // 容器类型（数组 / 字典）；native 侧以堆对象持有，对齐 VM 的 LIST/DICTIONARY。
 struct EkoVec;
@@ -44,6 +88,14 @@ struct EkoStr {
     std::atomic<long long> rc;
     std::string            s;
 };
+
+// M1 / G1：EkoFunc 的前向声明。
+//
+// EkoValue 里有 `static EkoValue func_(EkoFunc*)` 与 `isFunc()`，而 EkoFunc 本身
+// 定义在文件**靠后**的位置（它要装 std::function，还要引用 EkoValue）。
+// 前向声明让前面的成员函数能用指针类型，定义仍留在原处 —— 只声明不定义，
+// 避免同一 TU 里重定义（Object.hpp:36 记的就是这个坑）。
+struct EkoFunc;
 
 struct EkoValue {
     // 16 字节 tagged value：一个 8 字节 payload union + 一个**独立**的 tag 字段
@@ -99,7 +151,12 @@ struct EkoValue {
     // 而且本项目 VM 侧的 Value 早就是同一个写法。与其在这里另立一套规矩，
     // 不如和参照实现保持一致 —— 真正要防的是「不看 tag 就读成员」，所以下面
     // 每个转换函数都把 tag 判全，不给误读留位置。
-    enum class T : uint8_t { NIL = 0, INT, NUM, BOOL, STR, VEC, MAP, CHAN };
+    //
+    // T::FUNC 是 M1 / G1 新增的：装一个堆上的 EkoFunc*（一等函数值）。
+    // 排在**最后**，是为了不改动已有 tag 的数值 —— eko_runtime.h 的注释
+    // 反复强调「EkoValue 的 16 字节布局不要动」，tag 值本身也算这个布局
+    // 的一部分（跨 TU 传递时两边必须一致）。追加在尾部是最安全的形状。
+    enum class T : uint8_t { NIL = 0, INT, NUM, BOOL, STR, VEC, MAP, CHAN, FUNC };
 
     union {
         long long      i;      // T::INT；T::BOOL 复用（0/1）
@@ -136,34 +193,49 @@ struct EkoValue {
     // 同一容器里的另一个元素（`items[i] = items[j]`），先释放会误删。
     EkoValue() : i(0), tag(T::NIL) {}
 
-    EkoValue(const EkoValue& o) : i(o.i), tag(o.tag) { retain(heapStr()); }
+    // 所有权：STR（堆串）/ VEC / MAP / FUNC 都带引用计数，拷贝 retain、
+    // 析构 release，最后一个引用消失时 delete。见下方 retainPayload/releasePayload。
+    //
+    // 为什么必须给容器也加计数：以前 EkoVec/EkoMap/EkoFunc 是**刻意不回收**的，
+    // `a = append(a, i)` 每轮 new 一个数组再全量拷贝，20k 次就把峰值推到 4.1GB
+    // 并 bad_alloc（实测 2026-11-23）。容器不回收不只泄漏：它让「按容量原地写」
+    // 无法判断唯一所有权，于是连 append 都只能每次复制。
+    EkoValue(const EkoValue& o) : i(o.i), tag(o.tag) { retainPayload(tag, p, raw[0]); }
     EkoValue(EkoValue&& o) noexcept : i(o.i), tag(o.tag) {
         o.i = 0; o.tag = T::NIL;                      // 源置空，移动后由源负责的减计数跳过
     }
 
     EkoValue& operator=(const EkoValue& o) {
         if (this != &o) {
-            EkoStr* old = heapStr();
+            // 先把旧 payload 的三要素存下来：i = o.i 会覆盖 union。
+            const T oldTag = tag;
+            void* const oldP = p;
+            const unsigned char oldFirst = raw[0];
             i = o.i; tag = o.tag;
-            retain(heapStr());
-            release(old);
+            retainPayload(tag, p, raw[0]);
+            releasePayload(oldTag, oldP, oldFirst);
         }
         return *this;
     }
     EkoValue& operator=(EkoValue&& o) noexcept {
         if (this != &o) {
-            EkoStr* old = heapStr();
+            const T oldTag = tag;
+            void* const oldP = p;
+            const unsigned char oldFirst = raw[0];
             i = o.i; tag = o.tag;
             o.i = 0; o.tag = T::NIL;
-            release(old);
+            releasePayload(oldTag, oldP, oldFirst);
         }
         return *this;
     }
 
-    // 注意：只管字符串。p 在 VEC / MAP 时指的是 EkoVec / EkoMap，那是**刻意
-    // 不回收**的（容器没有所有权语义，泄漏是本运行时一贯的约定）。所以这个
-    // 析构函数不会让容器行为发生变化。
-    ~EkoValue() { release(heapStr()); }
+    ~EkoValue() { releasePayload(tag, p, raw[0]); }
+
+    // retainPayload / releasePayload 要 new/delete EkoVec 等完整类型，而它们
+    // 定义在 EkoValue 之后（EkoValue 必须先定义才能被容器持有）。先声明、
+    // 在三个类型都定义完之后再给内联定义。
+    static void retainPayload(T t, void* p, unsigned char first);
+    static void releasePayload(T t, void* p, unsigned char first);
 
     // 只在「是字符串且不在内联缓冲里」时给出堆串，其余（含 VEC/MAP）给 nullptr。
     EkoStr* heapStr() const {
@@ -194,6 +266,10 @@ struct EkoValue {
     static EkoValue vec(EkoVec* v) { EkoValue x; x.p = v; x.tag = T::VEC; return x; }
     static EkoValue map(EkoMap* m) { EkoValue x; x.p = m; x.tag = T::MAP; return x; }
     static EkoValue chan(EkoChan* c) { EkoValue x; x.p = c; x.tag = T::CHAN; return x; }
+    // M1 / G1：一等函数值。p 指向 EkoFunc（定义在 EkoValue 之后）。
+    static EkoValue func_(EkoFunc* f) { EkoValue x; x.p = f; x.tag = T::FUNC; return x; }
+
+    bool isFunc() const { return tag == T::FUNC; }
 
     // 字符串。≤7 字节内联在 raw[1..] 里，一次分配都不做，也不需要计数；
     // 更长则 new 一个引用计数为 1 的 EkoStr。
@@ -286,6 +362,11 @@ struct EkoValue {
             case T::VEC:
             case T::MAP:
             case T::CHAN: return true;
+            // M1 / G1：函数值恒为真。VM 侧对应的值是 Object（Value::isTrue
+            // 对 OBJECT 返回 as_object != nullptr），所以这一条是**对齐**
+            // 而不是新造的规则。判据同样重要：`if (f) { ... }` 里的 f 必须
+            // 进得去，否则「函数为空」与「函数为真」没法区分。
+            case T::FUNC: return true;
         }
         return false;
     }
@@ -314,6 +395,7 @@ static_assert(sizeof(EkoValue) == 16, "EkoValue 必须保持 16 字节（8 字�
 //   · length 是逻辑长度，与 capacity 分离
 // 于是「换对象」仍然由调用方（eko_set）显式做，语义与 VM 完全相同。
 struct EkoVec {
+    std::atomic<long long> rc{1};  // 引用计数；见 EkoValue::retainPayload
     std::vector<EkoValue> slots;   // 已分配的槽位（size() == capacity）
     size_t length = 0;             // 逻辑长度，len() 用它，**不是** slots.size()
 
@@ -339,12 +421,51 @@ struct EkoVec {
 // 语言层可观测语义（FIFO / capacity / close 后 drain / 取空给 nil）与 VM 一致；
 // 差异只在「谁能挂起、挂多久」，对不含 go 的单线程程序完全不可观测 ——
 // 而 VM 在单线程下用 blockingRecv / 直接 send，效果相同。
+// ── select 的全局等待原语（native）───────────────────────────────────────
+//
+// select 要同时等 N 个 channel，逐个 channel 的 cv 等不了。这里用一条
+// 全局 epoch：任何 channel 的状态变化（send / close / 接收者就位）都让它 +1
+// 并 notify。select 在**尝试分支之前**读 epoch，失败后等「epoch 变了」——
+// 这样「尝试失败」与「开始等待」之间发生的唤醒不会被丢掉。
+inline std::mutex& eko_select_mutex() {
+    static std::mutex m;
+    return m;
+}
+inline std::condition_variable& eko_select_cv() {
+    static std::condition_variable cv;
+    return cv;
+}
+inline uint64_t& eko_select_epoch_ref() {
+    static uint64_t e = 0;
+    return e;
+}
+inline void eko_select_notify() {
+    {
+        std::lock_guard<std::mutex> lk(eko_select_mutex());
+        ++eko_select_epoch_ref();
+    }
+    eko_select_cv().notify_all();
+}
+inline uint64_t eko_select_epoch() {
+    std::lock_guard<std::mutex> lk(eko_select_mutex());
+    return eko_select_epoch_ref();
+}
+inline void eko_select_wait(uint64_t seen) {
+    std::unique_lock<std::mutex> lk(eko_select_mutex());
+    eko_select_cv().wait(lk, [&]{ return eko_select_epoch_ref() != seen; });
+}
+
+// 主线程标记：已废弃（无缓冲 channel 现在对主线程也做真 rendezvous）。
+// 保留一行说明，避免后来人再把它加回 send 的等待谓词里。
 struct EkoChan {
     std::vector<EkoValue> buffer;
     size_t capacity;
     bool closed;
     std::mutex m;
     std::condition_variable cv;
+    // 正在阻塞等待接收的线程数。无缓冲 channel 的「非阻塞发送」要靠它判断
+    // 现在发出去会不会有人接（否则永远返回「发得出去」，等于丢数据）。
+    std::atomic<int> waitingRecv{0};
 
     explicit EkoChan(size_t cap) : capacity(cap), closed(false) {}
 
@@ -356,17 +477,44 @@ struct EkoChan {
         if (capacity > 0 && buffer.size() >= capacity) return false;
         buffer.push_back(v);
         cv.notify_all();
+        eko_select_notify();
         return true;
     }
 
     // 发送，必要时阻塞直到有空位、或 channel 关闭（关闭即放弃这次发送，
     // 对齐 VM op_chan_send 里 `if (chan->isClosed()) DISPATCH();`）。
+    //
+    // 容量 0 不再阻塞：VM 的 send() 对无缓冲 channel 直接把值放进缓冲区
+    // （旧实现如此），native 原来等 `capacity > 0 && …` 恒假 → `ch <- v`
+    // 在无缓冲 channel 上**永远挂住**，两端行为完全相反。这里对齐 VM。
     void send(const EkoValue& v) {
         std::unique_lock<std::mutex> lk(m);
-        cv.wait(lk, [&]{ return closed || (capacity > 0 && buffer.size() < capacity); });
+        // 容量 0 = 真 rendezvous：必须等「有接收者在等」才算发出去。
+        // （主线程也是：先发后收会阻塞 —— 与 Go 一致。）
+        cv.wait(lk, [&]{ return closed ||
+            (capacity == 0 ? waitingRecv.load() > 0 : buffer.size() < capacity); });
         if (closed) return;
         buffer.push_back(v);
         cv.notify_all();
+        eko_select_notify();
+    }
+
+    // 阻塞接收 + ok：`v, ok := <-ch`。有值返回 true；关闭且取空返回 false。
+    bool recvOk(EkoValue& out) {
+        ++waitingRecv;
+        eko_select_notify();
+        cv.notify_all();          // 唤醒可能在等「有人接」的无缓冲发送方
+        std::unique_lock<std::mutex> lk(m);
+        cv.wait(lk, [&]{ return !buffer.empty() || closed; });
+        --waitingRecv;
+        if (!buffer.empty()) {
+            out = buffer.front();
+            buffer.erase(buffer.begin());
+            eko_select_notify();
+            return true;
+        }
+        out = EkoValue::nil_();
+        return false;
     }
 
     // 快速接收：有数据就取；否则返回 false（含已关闭且取空）。
@@ -375,6 +523,7 @@ struct EkoChan {
         if (!buffer.empty()) {
             out = buffer.front();
             buffer.erase(buffer.begin());
+            eko_select_notify();
             return true;
         }
         return false;
@@ -382,11 +531,16 @@ struct EkoChan {
 
     // 阻塞接收：等到有数据 / 关闭。关闭且已取空 → 返回 false，调用方给 nil。
     bool recv(EkoValue& out) {
+        ++waitingRecv;
+        eko_select_notify();
+        cv.notify_all();
         std::unique_lock<std::mutex> lk(m);
         cv.wait(lk, [&]{ return closed || !buffer.empty(); });
+        --waitingRecv;
         if (!buffer.empty()) {
             out = buffer.front();
             buffer.erase(buffer.begin());
+            eko_select_notify();
             return true;
         }
         return false;
@@ -396,6 +550,7 @@ struct EkoChan {
         std::lock_guard<std::mutex> lk(m);
         closed = true;
         cv.notify_all();
+        eko_select_notify();
     }
 };
 
@@ -417,6 +572,75 @@ inline EkoValue eko_chan_recv(const EkoValue& c) {
     EkoValue out;
     if (c.chanp()->recv(out)) return out;
     return EkoValue::nil_();
+}
+
+// `v, ok := <-ch`：阻塞接收。返回 true = 有值；false = 已关闭且取空。
+inline bool eko_chan_recv_ok(const EkoValue& c, EkoValue& out) {
+    if (!c.isChan()) { out = EkoValue::nil_(); return false; }
+    return c.chanp()->recvOk(out);
+}
+
+// select 的非阻塞接收：有值就取；已关闭且空 → 就绪、给 nil。
+inline bool eko_chan_try_recv(const EkoValue& c, EkoValue& out) {
+    if (!c.isChan()) return false;
+    EkoChan* ch = c.chanp();
+    if (!ch) return false;
+    if (ch->tryRecv(out)) return true;
+    {
+        std::lock_guard<std::mutex> lk(ch->m);
+        if (ch->closed) { out = EkoValue::nil_(); return true; }
+    }
+    return false;
+}
+
+// select 内的 `case v, ok := <-ch`：就绪（含 closed 取空）返回 true，
+// 并通过 ok 区分「收到值」与「已关闭」。
+inline bool eko_chan_try_recv_ok(const EkoValue& c, EkoValue& out, EkoValue& ok) {
+    if (!c.isChan()) { out = EkoValue::nil_(); ok = EkoValue::boolean_(false); return false; }
+    EkoChan* ch = c.chanp();
+    if (!ch) { out = EkoValue::nil_(); ok = EkoValue::boolean_(false); return false; }
+    if (ch->tryRecv(out)) { ok = EkoValue::boolean_(true); return true; }
+    {
+        std::lock_guard<std::mutex> lk(ch->m);
+        if (ch->closed) {
+            out = EkoValue::nil_();
+            ok = EkoValue::boolean_(false);
+            return true;
+        }
+    }
+    return false;
+}
+
+// select 在等待期间登记/注销「有接收者在等」（只对无缓冲 channel 有意义）。
+// 没有它：无缓冲 channel 上的发送方永远看不到 select 的接收者 → 互相等死。
+inline void eko_chan_sel_begin(const EkoValue& c) {
+    if (!c.isChan()) return;
+    EkoChan* ch = c.chanp();
+    if (!ch || ch->capacity != 0) return;
+    ++ch->waitingRecv;
+    ch->cv.notify_all();
+    eko_select_notify();
+}
+inline void eko_chan_sel_end(const EkoValue& c) {
+    if (!c.isChan()) return;
+    EkoChan* ch = c.chanp();
+    if (!ch || ch->capacity != 0) return;
+    --ch->waitingRecv;
+}
+
+// select 的非阻塞发送：缓冲有空位就发；无缓冲时要求有接收者在等。
+inline bool eko_chan_try_send(const EkoValue& c, const EkoValue& v) {
+    if (!c.isChan()) return false;
+    EkoChan* ch = c.chanp();
+    if (!ch) return false;
+    {
+        std::lock_guard<std::mutex> lk(ch->m);
+        // Go：向已关闭的 channel 发送 = panic（这里抛运行期错误，可被 try/catch 接住）
+        if (ch->closed)
+            EKO_THROW_RUNTIME("运行期错误: 向已关闭的 channel 发送");
+    }
+    if (ch->capacity == 0 && ch->waitingRecv.load() <= 0) return false;
+    return ch->trySend(v);
 }
 
 // close(ch)。只认 channel；socket 的 close 由 eko_close 单独处理。
@@ -473,15 +697,36 @@ inline bool eko_is_hidden_key(const char* k) { return k && k[0] == '_' && k[1] =
 
 struct EkoMap {
     static const size_t BUCKETS = 16;
+    std::atomic<long long> rc{1};  // 引用计数；见 EkoValue::retainPayload
     // 桶内是链表，**头插法** —— 与 VM 的 set() 里 `newEntry->next = buckets[idx];
     // buckets[idx] = newEntry;` 完全一致。后果是同桶内多个键的遍历顺序是
     // 插入序的**逆序**。这不是可以随手「优化」成尾插的地方：18 个键跨 16 个
     // 桶必然冲突，顺序会直接体现在 print 和 range 的输出上。
     // 验证：键 a0..a9,b0..b7 各自落桶 {a0:15, a1:0, ..., b0:14, b1:15, b2:0, ...}，
     // 头插序为 b2 a1 b3 a2 ... a0，与 VM 实测输出逐个相同。
-    std::vector<std::vector<std::pair<std::string, EkoValue>>> buckets;
+    //
+    // 用 std::list 而不是 vector：旁路索引（见下）存的是节点里 value 的地址，
+    // list 节点地址在插入/删除其它键之后仍然稳定，vector 会因扩容全部失效。
+    using Bucket = std::list<std::pair<std::string, EkoValue>>;
+    std::vector<Bucket> buckets;
+
+    // ── 旁路查找索引（懒建，同 VM 的 MapObject::index_ptr）─────────────
+    //
+    // 桶数固定 16 是语言可观察的遍历顺序，不能改；20k 键时链长平均 1250，
+    // 查找退化成 O(n)（实测 20 万次查找 0.19s，1k 键时 0.03s）。所以另配一张
+    // 哈希表只做查找，遍历仍然只由 buckets 决定 —— 输出零变化。
+    //
+    // 阈值与 VM 侧一致（32）：小 map（字段访问、类实例、模块导出表）不建索引，
+    // 不为它们多一次分配。
+    static const size_t INDEX_THRESHOLD = 32;
+    std::unordered_map<std::string, EkoValue*> indexMap;
+    bool indexBuilt = false;
+    size_t totalCount = 0;   // 条目总数（含 `__` 内建键）
+    size_t hiddenCount_ = 0; // `__` 开头的内建键数
 
     EkoMap() : buckets(BUCKETS) {}
+    EkoMap(const EkoMap&) = delete;            // 深拷贝走 deepCopyEko，不复制对象
+    EkoMap& operator=(const EkoMap&) = delete;
 
     // 与 VM 的 MapObject::get/set 同一套哈希：hash*31 + c，uint32 溢出回绕。
     static uint32_t hashKey(const std::string& k) {
@@ -490,7 +735,20 @@ struct EkoMap {
         return h;
     }
 
+    void buildIndex() {
+        if (indexBuilt) return;
+        indexMap.reserve(totalCount * 2 + 8);
+        for (auto& b : buckets)
+            for (auto& kv : b) indexMap.emplace(kv.first, &kv.second);
+        indexBuilt = true;
+    }
+
     EkoValue* find(const std::string& k) {
+        if (!indexBuilt && totalCount >= INDEX_THRESHOLD) buildIndex();
+        if (indexBuilt) {
+            auto it = indexMap.find(k);
+            return it == indexMap.end() ? nullptr : it->second;
+        }
         for (auto& kv : buckets[hashKey(k) % BUCKETS])
             if (kv.first == k) return &kv.second;
         return nullptr;
@@ -499,26 +757,43 @@ struct EkoMap {
     // 注意是 insert(begin) 而非 push_back：VM 侧新条目挂在桶头，
     // 同桶内因此按插入序的逆序遍历。见上面关于头插法的说明。
     void set(const std::string& k, const EkoValue& v) {
+        // 与 find 同一条懒建规则：一旦条目数到阈值就先建索引，否则这里会
+        // 退化回「扫整条桶链找有没有这个键」，20k 次插入又是 O(n²)。
+        if (!indexBuilt && totalCount >= INDEX_THRESHOLD) buildIndex();
+        if (indexBuilt) {
+            auto it = indexMap.find(k);
+            if (it != indexMap.end()) { *it->second = v; return; }
+            auto& b = buckets[hashKey(k) % BUCKETS];
+            b.push_front({k, v});
+            totalCount += 1;
+            if (eko_is_hidden_key(k.c_str())) hiddenCount_ += 1;
+            indexMap.emplace(k, &b.front().second);
+            return;
+        }
         auto& b = buckets[hashKey(k) % BUCKETS];
         for (auto& kv : b) {
             if (kv.first == k) { kv.second = v; return; }
         }
-        b.insert(b.begin(), {k, v});
+        b.push_front({k, v});
+        totalCount += 1;
+        if (eko_is_hidden_key(k.c_str())) hiddenCount_ += 1;
     }
 
-    size_t count() const {
-        size_t n = 0;
-        for (const auto& b : buckets) n += b.size();
-        return n;
-    }
+    size_t count() const { return totalCount; }
 
     // 真删除：把键值对从桶里摘掉，返回是否删掉了。
     // 必须是 erase 而不是「set(k, nil)」—— 后者条目还在，
     // count()/has()/print 都会继续算它，验证不了删除是否成功。
     bool erase(const std::string& k) {
         auto& b = buckets[hashKey(k) % BUCKETS];
-        for (size_t i = 0; i < b.size(); ++i) {
-            if (b[i].first == k) { b.erase(b.begin() + i); return true; }
+        for (auto it = b.begin(); it != b.end(); ++it) {
+            if (it->first == k) {
+                if (indexBuilt) indexMap.erase(k);
+                if (eko_is_hidden_key(k.c_str())) hiddenCount_ -= 1;
+                totalCount -= 1;
+                b.erase(it);
+                return true;
+            }
         }
         return false;
     }
@@ -537,74 +812,365 @@ struct EkoMap {
     }
 
     // 用户可见的条目数：len 用这个，不是 count()。
-    size_t visibleCount() const {
-        size_t n = 0;
-        for (const auto& b : buckets)
-            for (const auto& kv : b)
-                if (!eko_is_hidden_key(kv.first.c_str())) ++n;
-        return n;
+    //
+    // 以前是每次扫全部桶链（O(n)）—— 实测 20 万次 len(map) 在 1000 键上
+    // native 0.107s vs VM 0.031s，就是这一条。改成 set/erase 顺手维护的
+    // 计数器，O(1)，语义不变（两个计数在同一处增减）。
+    size_t visibleCount() const { return totalCount - hiddenCount_; }
+};
+
+// ── M1 / G1：一等函数值 ────────────────────────────────────────────────
+//
+// VM 侧的对应物是 ClosureObject（core/Object.hpp:512）：一个 fnIdx + 一组
+// 捕获单元。两边的**能力**必须对等，否则 S5（两后端逐行一致）过不了：
+//
+//   · 具名函数 `add`        → 函数值（原生侧只是个 thunk，转调 add）
+//   · 函数字面量 `func(a){}` → 函数值
+//   · `v["k"](x)` / `v[n](x)` → 取到函数值再调
+//   · `s["run"]()`          → **绑定方法**：方法 + 已绑好的接收者
+//
+// 「绑定方法」在 VM 侧是 ClosureObject::bound/receiver 两个字段；原生侧对应
+// boundRecv + fn 两段。`s["run"]` 之所以必须给出一个能调的东西而不是 nil，
+// 是因为 class 实例在运行期就是一个带 `__type` 的 map，方法只存在于
+// eko_method_registry() 里 —— 不显式造出绑定方法，`s["run"]` 恒为 nil。
+//
+// **为什么用 std::function 而不是函数指针**：形参个数是运行期才知道的
+// （`v["add"](1, 2)` 这种调用的实参个数编译期不可知），统一走
+// `std::vector<EkoValue>` 才能一套代码覆盖 0..N 元。生成的 C++ 侧为每个
+// 具名函数配一个把 vector 拆成具名参数的 adapter，见 eko_func_named。
+//
+// 前向声明：本块插在 eko_print_impl 之前，而下面三个辅助函数定义在文件更靠后
+// 的位置（eko_to_string / eko_panicking / 方法注册表）。只声明签名，定义留给
+// 原处 —— 不重复定义，否则同一 TU 里重定义（Object.hpp:36 记的就是这个坑）。
+inline std::string eko_to_string(const EkoValue& v);
+inline bool& eko_panicking();
+inline std::vector<std::pair<std::string, std::function<EkoValue(
+    const EkoValue&, const std::vector<EkoValue>&)>>>& eko_method_registry();
+inline std::string eko_dispatch_tag(const EkoValue& v);
+
+struct EkoFunc {
+    std::atomic<long long> rc{1};  // 引用计数；见 EkoValue::retainPayload
+    // 普通函数（具名函数 / lambda）的实现：形参由生成的 adapter 从 args 里
+    // 按下标取，self 不在其中。
+    std::function<EkoValue(const std::vector<EkoValue>&)> fn;
+
+    // 绑定方法的实现：注册表里的**原样**签名（self 独立成参）。
+    //
+    // 为什么单独一个 std::function 而不是把 self 塞进 args 的第 0 位：
+    //   · 形状更准 —— `s["run"](a, b)` 的「实参」就是 (a, b)，self 不是调用者
+    //     传进去的。塞进 args 会让 eko_call_value 的实参个数检查、错误信息里的
+    //     「传了 N 个参数」全部偏移 1。
+    //   · 与 VM 对齐 —— VM 侧 receiver 是被 `insert` 到 call_stack 的
+    //     **实参之下**（locals[0]），不是实参的一部分。
+    // 代价是每个绑定方法多一个 std::function 槽位；只在 s["m"] 这种形状上
+    // 才会用到，`fn` 在绑定方法上是空的，不产生额外调用层。
+    std::function<EkoValue(const EkoValue&, const std::vector<EkoValue>&)> fnSelf;
+
+    // 绑定方法的接收者。未绑定时是 nil。
+    //
+    // 为什么绑在**函数值**上而不是调用点上：`s["run"]()` 这个形状里，
+    // `s["run"]` 与 `()` 在语法上是两棵子树，接收者只能跟着值走。
+    // （另一个形状 `s.run()` 是成员调用，编译器直接知道接收者，不走这里。）
+    EkoValue boundRecv;
+    bool hasBound = false;
+    std::string name;
+
+    EkoValue call(const std::vector<EkoValue>& args) const {
+        if (hasBound && fnSelf) return fnSelf(boundRecv, args);
+        return fn(args);
     }
 };
 
-// 与 VM::printValue 对齐的打印（整数值去尾零；浮点走默认 6 位有效数字）
-inline void eko_print_impl(std::ostream& out, const EkoValue& v) {
-    switch (v.type()) {
-        case EkoValue::T::NIL:  out << "nil"; break;
-        case EkoValue::T::BOOL: out << (v.i ? "true" : "false"); break;
-        case EkoValue::T::INT:
-            out << v.i;
+// 具名函数 → 函数值。`name` 只用于打印与错误信息。
+inline EkoValue eko_func_named(const char* name, int arity,
+                               std::function<EkoValue(const std::vector<EkoValue>&)> f) {
+    EkoFunc* fp = new EkoFunc();
+    fp->name = std::string(name);
+    fp->fn = std::move(f);
+    (void)arity;   // 保留：调用点的实参个数检查在 eko_call_value 里做
+    return EkoValue::func_(fp);
+}
+
+// 造一个**绑定方法**：接收者 + 方法实现（注册表原样的两参签名）。
+inline EkoValue eko_bound_method(
+        const EkoValue& recv, const char* name,
+        std::function<EkoValue(const EkoValue&, const std::vector<EkoValue>&)> f) {
+    EkoFunc* fp = new EkoFunc();
+    fp->name = std::string(name);
+    fp->fnSelf = std::move(f);
+    fp->boundRecv = recv;
+    fp->hasBound = true;
+    return EkoValue::func_(fp);
+}
+
+// ── EkoValue 的通用所有权入口（所有堆类型都在这里汇合）──
+//
+// 位置必须在 EkoVec / EkoMap / EkoFunc 定义之后：EkoValue 的拷贝/析构是内联
+// 的，但它们只**调用**下面两个函数，类型完整性问题留给这里。
+//
+// CHAN 故意不计数：channel 由调度器/线程共同持有，生命周期与协程绑定，
+// 不在值语义的所有权体系里（现状也不回收，与本次改动前一致）。
+inline void EkoValue::retainPayload(T t, void* p, unsigned char first) {
+    switch (t) {
+        case T::STR:
+            if (!(first & 1u)) retain(static_cast<EkoStr*>(p));
             break;
-        case EkoValue::T::NUM: {
-            double f = v.d;
-            if (f == std::floor(f) && std::abs(f) < 1e15)
-                out << static_cast<long long>(f);
-            else
-                out << f;
+        case T::VEC:
+            static_cast<EkoVec*>(p)->rc.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case T::MAP:
+            static_cast<EkoMap*>(p)->rc.fetch_add(1, std::memory_order_relaxed);
+            break;
+        case T::FUNC:
+            static_cast<EkoFunc*>(p)->rc.fetch_add(1, std::memory_order_relaxed);
+            break;
+        default:
+            break;
+    }
+}
+
+// ── 迭代释放（不要改成递归 delete）─────────────────────────────────────────
+//
+// 容器计数减到 0 时**不能**直接 `delete`：EkoVec 的析构会析构每个槽位里的
+// EkoValue，后者又减计数、又 delete 下一层……深度等于嵌套层数。
+// 实测（2026-12-16，ci_check 在 native 车道抓到）：`test/gc_oom.eko` 建
+// 10 万层嵌套数组，程序退出时递归析构直接 0xC00000FD（Windows 栈溢出），
+// 门禁从 138/138 掉成 136/138。改成计数之前没有这个问题，因为那时容器
+// 根本不回收（全部泄漏）。
+//
+// 做法是老的「延迟释放」套路：归零的容器进线程本地队列，由最外层的
+// releasePayload 统一抽干。抽干时**先把子值也入队、把容器清空**，再 delete
+// 容器本身 —— 于是 delete 看到的容器是空的，递归深度恒为 1。
+inline std::vector<std::pair<EkoValue::T, void*>>& eko_free_queue() {
+    // 故意**不析构**（`new` 出来的，永不 delete）：全局 `EkoValue` 的析构发生在
+    // 静态析构阶段，可能晚于 thread_local 对象的析构；那时再往已摧毁的 vector 里
+    // 放东西就是 use-after-free。生成代码里顶层 `var m = {...}` 就是全局
+    // EkoValue，这条路径真会被走到。
+    static thread_local auto* q = new std::vector<std::pair<EkoValue::T, void*>>();
+    return *q;
+}
+
+inline bool& eko_draining() {
+    static thread_local bool draining = false;
+    return draining;
+}
+
+// 只减计数：容器/函数归零时入队（不 delete），返回「是否入队了」。
+inline bool eko_release_nodrain(EkoValue::T t, void* p, unsigned char first) {
+    switch (t) {
+        case EkoValue::T::STR:
+            if (!(first & 1u)) EkoValue::release(static_cast<EkoStr*>(p));
+            return false;
+        case EkoValue::T::VEC: {
+            auto* v = static_cast<EkoVec*>(p);
+            if (v->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                eko_free_queue().emplace_back(t, p);
+                return true;
+            }
+            return false;
+        }
+        case EkoValue::T::MAP: {
+            auto* m = static_cast<EkoMap*>(p);
+            if (m->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                eko_free_queue().emplace_back(t, p);
+                return true;
+            }
+            return false;
+        }
+        case EkoValue::T::FUNC: {
+            auto* f = static_cast<EkoFunc*>(p);
+            if (f->rc.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+                eko_free_queue().emplace_back(t, p);
+                return true;
+            }
+            return false;
+        }
+        default:
+            return false;
+    }
+}
+
+// 把 v 手里的 payload 夺走（v 置 NIL，析构时不会再减一次）并只减计数。
+// 「先置空再减」不能反：减计数可能让上层容器归零，而它可能正持有 v。
+inline void eko_steal_release(EkoValue& v) {
+    const EkoValue::T t = v.tag;
+    void* const p = v.p;
+    const unsigned char first = v.raw[0];
+    v.i = 0;
+    v.tag = EkoValue::T::NIL;
+    if (t == EkoValue::T::NIL) return;
+    eko_release_nodrain(t, p, first);
+}
+
+inline void eko_drain_frees() {
+    if (eko_draining()) return;          // 已经在抽：交给外层循环
+    eko_draining() = true;
+    auto& q = eko_free_queue();
+    while (!q.empty()) {
+        const auto item = q.back();
+        q.pop_back();
+        switch (item.first) {
+            case EkoValue::T::VEC: {
+                auto* v = static_cast<EkoVec*>(item.second);
+                for (auto& s : v->slots) eko_steal_release(s);
+                v->slots.clear();        // 槽位已全 NIL：这里不再触发任何 release
+                delete v;
+                break;
+            }
+            case EkoValue::T::MAP: {
+                auto* m = static_cast<EkoMap*>(item.second);
+                for (auto& b : m->buckets)
+                    for (auto& kv : b) eko_steal_release(kv.second);
+                for (auto& b : m->buckets) b.clear();
+                m->buckets.clear();
+                m->indexMap.clear();
+                delete m;
+                break;
+            }
+            case EkoValue::T::FUNC: {
+                auto* f = static_cast<EkoFunc*>(item.second);
+                eko_steal_release(f->boundRecv);
+                // 闭包捕获的 EkoValue 在 std::function 里：清空时它们的析构会
+                // 入队，由本循环继续处理（draining 已置真，不会嵌套抽干）。
+                f->fn = nullptr;
+                f->fnSelf = nullptr;
+                delete f;
+                break;
+            }
+            default:
+                break;
+        }
+    }
+    eko_draining() = false;
+}
+
+inline void EkoValue::releasePayload(T t, void* p, unsigned char first) {
+    // 数值 / BOOL / NIL / CHAN 不持有任何所有权：直接返回，不碰 TLS 队列
+    // （热路径上这行就是全部开销）。
+    if (t != T::STR && t != T::VEC && t != T::MAP && t != T::FUNC) return;
+    if (eko_release_nodrain(t, p, first)) eko_drain_frees();
+}
+
+// 从 map 上按名字取方法；不是方法则返回 nil。
+// 与 eko_method_call 的查表判据**逐字相同**（tag::name + 线性扫注册表），
+// 差别只在「找不到时返回 nil 而不是抛错」—— 找不到的报错留给调用点，
+// 否则 `s["__type"]`（读保留键）也会被当成方法名去查而炸掉。
+inline EkoValue eko_method_value(const EkoValue& recv, const std::string& name) {
+    if (name.empty()) return EkoValue::nil_();
+    const std::string tag = eko_dispatch_tag(recv);
+    const std::string key = tag + "::" + name;
+    for (const auto& kv : eko_method_registry()) {
+        if (kv.first == key) {
+            // 打印名用 `Tag.name`，与 VM 侧逐字同形：VM 的方法函数名在
+            // Compiler.hpp:713 就是 className + "." + methodName（`S.run`），
+            // printValue 打的是 function_table 里那个名字。这里只给方法名
+            // 的话两边会打成 `<bound S.run>` / `<bound run>`，S5 不过。
+            return eko_bound_method(recv, (tag + "." + name).c_str(), kv.second);
+        }
+    }
+    return EkoValue::nil_();
+}
+
+// 调用一个函数值。非函数值**明确报错**，绝不静默返回 nil。
+// 错误文案与 VM 的 op_call_closure 那一份对齐到「同一个形状」：说清
+// 「调用的不是函数」+「实际取到的是什么」+「怎么改」。
+inline EkoValue eko_call_value(const EkoValue& f, const std::vector<EkoValue>& args) {
+    if (!f.isFunc()) {
+        eko_panicking() = true;
+        EKO_THROW_RUNTIME(
+            "运行期错误: 试图调用一个不是函数的值（这里是 " + eko_to_string(f) +
+            "）。函数只能直接以 `f(...)` 调用，或经变量/索引调用一个**确实装进了"
+            "函数**的位置：`ops[\"add\"](1, 2)` 要求 ops 里真的存了函数值。"
+            "若这个位置读到的是 nil，多半是那个键没写或名字拼错了。");
+    }
+    return static_cast<EkoFunc*>(f.p)->call(args);
+}
+
+// 与 VM::printValue 对齐的打印（整数值去尾零；浮点走默认 6 位有效数字）
+//
+// 这里**不碰 iostream**：`std::ostream << int` 第一次会构造 locale facet，
+// 实测让进程启动多 1.9ms（fib 这种短程序因此输给 C）。改成往 std::string
+// 追加 + snprintf，格式与 `std::ostream` 默认行为一致（%lld / %g）。
+inline void eko_print_impl(std::string& out, const EkoValue& v) {
+    switch (v.type()) {
+        case EkoValue::T::NIL:  out += "nil"; break;
+        case EkoValue::T::BOOL: out += (v.i ? "true" : "false"); break;
+        case EkoValue::T::INT: {
+            char buf[32];
+            int n = std::snprintf(buf, sizeof buf, "%lld", v.i);
+            out.append(buf, n > 0 ? static_cast<size_t>(n) : 0);
             break;
         }
-        case EkoValue::T::STR:  out << v.asStr(); break;
+        case EkoValue::T::NUM: {
+            double f = v.d;
+            char buf[64];
+            int n;
+            if (f == std::floor(f) && std::abs(f) < 1e15)
+                n = std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(f));
+            else
+                n = std::snprintf(buf, sizeof buf, "%g", f);
+            out.append(buf, n > 0 ? static_cast<size_t>(n) : 0);
+            break;
+        }
+        case EkoValue::T::STR:  out += v.asStr(); break;
         // 对齐 VMOptimized::printValue（VMOptimized.hpp:181）：数组打成
         // [1, 2, 3]，字典打成 {a: 1, b: 2}。
         //
         // 注意别去对齐 interpreter/vm/VM.hpp:248 那个 printValue —— 它把
         // 字典也打成 <object>，与实际生效的 VMOptimized 不一致。VM 侧自身
         // 有两份实现且行为不同，要改语义得两份一起改。
-        //
-        // 原来的 `case OBJECT:` 里那个 `<object>` 兜底分支没有了：数组和
-        // 字典现在是各自的标签，且 EkoValue::vec/map 只接受 new 出来的非空
-        // 指针，不存在「标签是 OBJECT 但两个指针都为 null」这种值。
         case EkoValue::T::VEC: {
-            out << "[";
+            out += '[';
             // 打印按**逻辑长度** length 走，不是槽位数 capacity —— 槽位里下标
-            // >= length 的部分是默认 nil（VM 侧同样是 `elements[i]` 只到 length）。
+            // >= length 的部分是默认 nil。
             const EkoVec* vec = v.vecp();
             for (size_t i = 0; i < vec->length; ++i) {
-                if (i) out << ", ";
+                if (i) out += ", ";
                 eko_print_impl(out, vec->slots[i]);
             }
-            out << "]";
+            out += ']';
             break;
         }
         case EkoValue::T::MAP: {
-            out << "{";
+            out += '{';
             bool first = true;
             v.mapp()->forEachInVMOrder([&](const std::string& k, const EkoValue& val) {
-                if (!first) out << ", ";
-                out << k << ": ";
+                if (!first) out += ", ";
+                out += k;
+                out += ": ";
                 eko_print_impl(out, val);
                 first = false;
             });
-            out << "}";
+            out += '}';
             break;
         }
-        case EkoValue::T::CHAN:  out << "<chan>"; break;
+        case EkoValue::T::CHAN:  out += "<chan>"; break;
+        // M1 / G1：函数值打印出名字，与 VM 侧 printValue 的 `<func NAME>` /
+        // `<bound NAME>` 逐字同形。
+        case EkoValue::T::FUNC: {
+            const EkoFunc* f = static_cast<const EkoFunc*>(v.p);
+            const std::string nm = (f && !f->name.empty()) ? f->name : std::string("function");
+            out += (f && f->hasBound ? "<bound " : "<func ");
+            out += nm;
+            out += '>';
+            break;
+        }
     }
 }
 
+// 多实参 print 的非末位实参：写「值 + 一个空格」，不换行。
+// 调用方（NativeBackend 的多实参发射）已持有 eko_print_guard，这里不再加锁。
+inline void eko_print_to(const EkoValue& v) {
+    std::string s;
+    eko_print_impl(s, v);
+    std::fwrite(s.data(), 1, s.size(), stdout);
+    std::fputc(' ', stdout);
+}
+
 inline std::string eko_to_string(const EkoValue& v) {
-    std::ostringstream os;
-    eko_print_impl(os, v);
-    return os.str();
+    std::string s;
+    eko_print_impl(s, v);
+    return s;
 }
 
 // ── 打印的整行原子性 ──────────────────────────────────────────────
@@ -619,25 +1185,75 @@ inline std::string eko_to_string(const EkoValue& v) {
 //     锁，普通 mutex 到这里就自锁死了。
 //   * 递归锁的代价是每次加解锁两次原子操作，比 VM 侧的单次加解锁慢一点，
 //     但只有 print 走这条路；纯计算代码不碰。
+// 进程里是否起过协程（`go`）。只有起过才需要 print 锁与调度器 —— 单线程
+// 程序完全跳过，省掉 std::recursive_mutex / EkoScheduler 的首次初始化
+// （实测 MinGW 上这两样各 ~1.2ms，短程序启动因此输给 C）。
+inline bool& eko_has_go() {
+    static bool v = false;
+    return v;
+}
+
+#if defined(EKO_NO_THREADS)
+// 程序里没有 `go`：进程只有主线程，print 不需要行锁。
+// 整个 class 不引用 mutex，连 libwinpthread 都不会被链接进来。
+class eko_print_guard {
+public:
+    eko_print_guard() = default;
+    eko_print_guard(const eko_print_guard&) = delete;
+    eko_print_guard& operator=(const eko_print_guard&) = delete;
+};
+#else
 inline std::recursive_mutex& eko_print_mutex() {
     static std::recursive_mutex m;
     return m;
 }
 
-// 多实参 print 的行级守卫。作用域覆盖整条语句即可（到分号为止）。
+// 多实参 print 的行级守卫。单线程时完全不碰 mutex；起过 go 才加锁。
+// 锁是递归的：多实参 print 先持有外层 guard，末位的 eko_println 再重入。
 class eko_print_guard {
 public:
-    eko_print_guard() : lock_(eko_print_mutex()) {}
+    eko_print_guard() {
+        if (eko_has_go()) { eko_print_mutex().lock(); locked_ = true; }
+    }
+    ~eko_print_guard() { if (locked_) eko_print_mutex().unlock(); }
     eko_print_guard(const eko_print_guard&) = delete;
     eko_print_guard& operator=(const eko_print_guard&) = delete;
 private:
-    std::lock_guard<std::recursive_mutex> lock_;
+    bool locked_ = false;
 };
+#endif
 
 inline void eko_println(const EkoValue& v) {
-    std::lock_guard<std::recursive_mutex> lk(eko_print_mutex());
-    eko_print_impl(std::cout, v);
-    std::cout << std::endl;
+    eko_print_guard g;
+    std::string s;
+    eko_print_impl(s, v);
+    s.push_back('\n');
+    std::fwrite(s.data(), 1, s.size(), stdout);
+    std::fflush(stdout);   // 与原来 std::endl 的逐行刷新一致
+}
+
+// 数值实参的 print 快路径：**不构造 std::string**，于是连 libstdc++ 都不用
+// 链接（`std::string` 的任何调用都会把 libstdc++-6.dll 拉进导入表，实测
+// +1.4ms 启动）。格式与 eko_print_impl 的 INT/NUM 分支逐字节相同。
+inline void eko_println_int(long long v) {
+    eko_print_guard g;
+    char buf[32];
+    int n = std::snprintf(buf, sizeof buf, "%lld", v);
+    buf[n++] = '\n';
+    std::fwrite(buf, 1, static_cast<size_t>(n), stdout);
+    std::fflush(stdout);
+}
+inline void eko_println_num(double v) {
+    eko_print_guard g;
+    char buf[64];
+    int n;
+    if (v == std::floor(v) && std::abs(v) < 1e15)
+        n = std::snprintf(buf, sizeof buf, "%lld", static_cast<long long>(v));
+    else
+        n = std::snprintf(buf, sizeof buf, "%g", v);
+    buf[n++] = '\n';
+    std::fwrite(buf, 1, static_cast<size_t>(n), stdout);
+    std::fflush(stdout);
 }
 
 // ── defer ─────────────────────────────────────────────────────────────────
@@ -693,8 +1309,10 @@ private:
 };
 
 inline void eko_println_str(const std::string& s) {
-    std::lock_guard<std::recursive_mutex> lk(eko_print_mutex());
-    std::cout << s << std::endl;
+    eko_print_guard g;
+    std::fwrite(s.data(), 1, s.size(), stdout);
+    std::fputc('\n', stdout);
+    std::fflush(stdout);
 }
 
 // ── 算术（对齐 VM 的 OP_*_INT：int op int -> int，/ 向零截断；夹带 float 才提升）──
@@ -703,6 +1321,29 @@ inline EkoValue eko_add(const EkoValue& a, const EkoValue& b) {
         return EkoValue::string_(eko_to_string(a) + eko_to_string(b));
     if (a.isInt() && b.isInt()) return EkoValue::integer(a.i + b.i);
     return EkoValue::number(a.asNum() + b.asNum());
+}
+
+// `s = s + e` 专用：唯一所有权的堆串原地追加（std::string 的容量几何增长），
+// 否则退化成 eko_add。
+//
+// 与 eko_append_reuse 同一条规则：只由 emitAssign 在「目标变量 == 左操作数」
+// 时发射。rc == 1 说明没有别名能观察这次内容追加，而调用点随后会把 s 重新
+// 赋成同一对象，所以语义与「造新串再赋值」逐字节相同。
+//
+// 自拼接（`s = s + s`）必须排除：两个实参是同一个 EkoStr，append 时源与目标
+// 重叠是 UB。
+inline EkoValue eko_add_reuse(const EkoValue& a, const EkoValue& b) {
+    if (a.isStr() && b.isStr()) {
+        EkoStr* hs = a.heapStr();
+        if (hs && hs->rc.load(std::memory_order_relaxed) == 1
+               && b.heapStr() != hs) {
+            EkoValue out = a;                  // retain：调用方 + out
+            const std::string_view bs = b.asStr();
+            hs->s.append(bs.data(), bs.size());
+            return out;
+        }
+    }
+    return eko_add(a, b);
 }
 inline EkoValue eko_sub(const EkoValue& a, const EkoValue& b) {
     if (a.isInt() && b.isInt()) return EkoValue::integer(a.i - b.i);
@@ -737,7 +1378,32 @@ public:
     // 置展开标记，让栈展开途中析构的 eko_defer_stack 不执行 defer
     // —— 与 VM 的 op_panic「不跑 defer」对齐。详见 eko_panicking()。
     eko_panicking() = true;
-    throw EkoPanic(std::string("错误 [0:0]: panic: ") + eko_to_string(v));
+    // 原始消息（不带 `错误 [0:0]: ` 前缀）：try/catch 的 e 要拿到它，
+    // 与 VM 的 error_message 逐字节一致；main 兜底打印时再补前缀。
+    std::string raw = std::string("panic: ") + eko_to_string(v);
+#if defined(EKO_NO_EXCEPTIONS)
+    ::eko_fatal(raw);
+#else
+    throw EkoPanic(std::move(raw));
+#endif
+}
+
+// assert(cond, msg)：条件为假时 panic，为真时返回 nil。
+//
+// 与 VM 侧 Compiler.hpp 的 assert 分支对齐：
+//   VM 侧编译成 OP_JUMP_IF_FALSE + OP_PANIC，native 侧直接判断。
+// 行号在编译期获取（VM 没有行号信息），嵌入 panic 消息。
+inline EkoValue eko_assert(const EkoValue& cond, const EkoValue& msg, long long line) {
+    if (!cond.isTrue()) {
+        std::string m = "assert failed at line " + std::to_string(line) + ": ";
+        if (msg.isStr()) {
+            m += std::string(msg.asStr());
+        } else {
+            m += eko_to_string(msg);
+        }
+        eko_panic(EkoValue::string_(m));
+    }
+    return EkoValue::nil_();
 }
 
 // ── P0-2：除零守卫 ──────────────────────────────────────────────────────
@@ -770,10 +1436,15 @@ inline EkoValue eko_div(const EkoValue& a, const EkoValue& b) {
     return EkoValue::number(d != 0.0 ? a.asNum() / d : 0.0);
 }
 inline EkoValue eko_mod(const EkoValue& a, const EkoValue& b) {
-    // 对齐 VM 的 op_mod_int：**先各自向零截断成整数再取模**，结果恒为整数。
-    // 不用 std::fmod：fmod(7.5, 2) = 1.5，而 VM 给 1（int(7.5)=7, 7%2=1）。
-    // 同 eko_div：守卫在前，`d != 0` 三元留给非数值除数，不要删。
+    // 任一侧是 float 时按 C/Go 的 fmod 语义（7.5 % 2 = 1.5）；两个整数
+    // 才先各自向零截断再取余。除零守卫对两种类型都先 panic（与 VM 同口径）。
     eko_div_zero_guard(b);
+    // isNum() 且 !isInt() 就是浮点（tag == NUM）。非数值操作数（字符串等）
+    // 不走浮点路径：那会让 `1 % "abc"` 从 0 变成 NaN，是无关的行为改动。
+    const bool aFloat = a.isNum() && !a.isInt();
+    const bool bFloat = b.isNum() && !b.isInt();
+    if (aFloat || bFloat)
+        return EkoValue::number(std::fmod(a.asNum(), b.asNum()));
     long long d = b.asInt();
     return d != 0 ? EkoValue::integer(a.asInt() % d) : EkoValue::integer(0);
 }
@@ -825,6 +1496,42 @@ inline EkoValue eko_append(const EkoValue& arr, const EkoValue& elem) {
     return EkoValue::vec(nv);
 }
 
+// `x = append(x, e)` 专用：唯一所有权时按容量原地追加，否则退化成 eko_append。
+//
+// 只由 NativeBackend 在**确认目标变量就是 append 的第一个实参**时发射（见
+// emitAssign 的 append 分支）。普通 `append(a, e)` 仍走上面的复制语义，
+// 所以「调用 append 但丢掉返回值」不会意外改到 a。
+//
+// rc == 1 是安全条件：每个持有者都是一个 EkoValue，拷贝即 retain。唯一持有
+// 意味着没有别名能看到这次原地写；而且调用点是 `x = ...`，返回后 x 会被重新
+// 赋值成同一个对象（返回前先 retain，避免赋值时把唯一的引用释放掉）。
+inline EkoValue eko_append_reuse(const EkoValue& arr, const EkoValue& elem) {
+    if (arr.isVec()) {
+        EkoVec* v = arr.vecp();
+        // 自引用（`x = append(x, x)`）：elem 与 arr 是同一个对象。原地写会让
+        // x[k] 指向**改过的自己**，而复制语义下它指向旧对象 —— 这是可观察的
+        // 差异（`x[len(x)-1] == x`）。必须退回复制。
+        const bool selfRef = elem.isVec() && elem.vecp() == v;
+        if (!selfRef && v->rc.load(std::memory_order_relaxed) == 1
+                && v->length < v->slots.size()) {
+            EkoValue out = arr;              // retain：调用方 + out 各一份
+            const size_t newLen = v->length + 1;
+            // cap() 的口径必须跟 VM 完全一致：VM 的 op_append 每次都造一个
+            // slotsFor(len+1) 的新数组，所以 append 之后 cap 是**跟着长度走**
+            // 的。原地复用如果让 cap 停在旧值，`x = append(x, e)` 之后两端
+            // 打出的 cap 会不同（137 例里 cap 用例恰好没覆盖「写回自己」这个
+            // 形状，所以这种偏差不会被现有门禁抓到）。resize 只补差额
+            // （每次 2 个槽位），底层 vector 的容量按几何增长摊还，仍然是 O(1)。
+            const size_t want = EkoVec::slotsFor(newLen);
+            if (v->slots.size() < want) v->slots.resize(want);
+            v->slots[v->length] = elem;
+            v->length = newLen;
+            return out;
+        }
+    }
+    return eko_append(arr, elem);
+}
+
 // ── 比较（数值可跨 INT/NUM 混比，对齐 VM 的 valuesEqual）──
 inline EkoValue eko_eq(const EkoValue& a, const EkoValue& b) {
     // 数值混比：2 == 2.0 为 true。VM 那边 op_eq 用 valuesEqual 就是这个语义；
@@ -846,6 +1553,12 @@ inline EkoValue eko_eq(const EkoValue& a, const EkoValue& b) {
         case EkoValue::T::VEC:  return EkoValue::boolean_(a.p == b.p);
         case EkoValue::T::MAP:  return EkoValue::boolean_(a.p == b.p);
         case EkoValue::T::CHAN: return EkoValue::boolean_(a.p == b.p);
+        // M1 / G1：函数值按**指针**比，与容器同一条规则（VM 的
+        // valuesEqual 对非字符串 OBJECT 一律比指针）。后果要说清楚：
+        // `var f = add; print(f == add)` 为 **false** —— 两个值是两次
+        // 造出来的两个 EkoFunc。这是本语言「同函数不同值」的既有形状，
+        // 不是新造的特例；要问「是不是同一个」得自己存一个字段比。
+        case EkoValue::T::FUNC: return EkoValue::boolean_(a.p == b.p);
         // INT/NUM 走不到这里：上面的 isNum 分支已经兜住了。
         case EkoValue::T::INT:
         case EkoValue::T::NUM:  break;
@@ -863,16 +1576,25 @@ inline EkoValue eko_not(const EkoValue& a) { return EkoValue::boolean_(!a.isTrue
 inline bool eko_truthy(const EkoValue& a) { return a.isTrue(); }
 
 // ── 输入（最小实现：读一行）──
-inline EkoValue eko_input() {
+//
+// 用 stdio 而不是 std::getline：后者同样会拉进 iostream 的 locale 初始化，
+// input 程序启动也跟着变慢。行为对齐 getline：去掉行尾 \n，EOF 给空串。
+inline std::string eko_read_line() {
     std::string line;
-    std::getline(std::cin, line);
-    return EkoValue::string_(line);
+    char buf[4096];
+    while (std::fgets(buf, static_cast<int>(sizeof buf), stdin)) {
+        line += buf;
+        if (!line.empty() && line.back() == '\n') { line.pop_back(); break; }
+    }
+    return line;
+}
+inline EkoValue eko_input() {
+    return EkoValue::string_(eko_read_line());
 }
 inline EkoValue eko_input(const std::string& prompt) {
-    std::cout << prompt;
-    std::string line;
-    std::getline(std::cin, line);
-    return EkoValue::string_(line);
+    std::fwrite(prompt.data(), 1, prompt.size(), stdout);
+    std::fflush(stdout);
+    return EkoValue::string_(eko_read_line());
 }
 
 // ── 容器原语（对齐 VM 的 LIST/DICTIONARY 行为）──
@@ -893,7 +1615,13 @@ inline EkoValue eko_index(const EkoValue& c, const EkoValue& k) {
     if (c.isMap()) {
         std::string key = eko_to_string(k);
         if (const EkoValue* p = c.mapp()->find(key)) return *p;
-        return EkoValue::nil_();
+        // M1 / G1：未命中时退到「按方法名取绑定方法」。判据与
+        // eko_method_value 一致（tag::name + 注册表线性扫），失败给 nil
+        // 而不是抛错 —— 抛错的话 `s["__type"]` 这类读保留键也会被炸掉。
+        //
+        // VM 侧对应 op_get_elem 里那一份（同样在 find 未命中后兜底）。
+        // 两边必须同形，否则 `s["run"]()` 一个后端 9、另一个报「不是函数」。
+        return eko_method_value(c, key);
     }
     if (c.isStr() && k.isNum()) {
         const std::string_view s = c.asStr();
@@ -995,6 +1723,15 @@ inline void eko_map_foreach(const EkoValue& m, F f) {
 inline EkoValue eko_get(const EkoValue& m, const std::string& key) {
     if (m.isMap()) {
         if (const EkoValue* p = m.mapp()->find(key)) return *p;
+        // M1 / G1：与 eko_index 的 MAP 分支同一条兜底 —— 字段读不到时
+        // 问一次方法表，给出**绑定方法**而不是 nil。
+        // VM 侧对应 op_get_field 里那一份（同样在 getProperty 未命中后兜底）。
+        //
+        // 为什么 `s.run` 与 `s["run"]` 要对得上：`Run()` 那条骨架
+        // （设计模式计划 §5.1 模板方法）写的是 `self["Setup"]()`，而它的
+        // 变体写 `self.Setup()`。两条都该工作，否则同一段逻辑换个访问
+        // 形状就断，而断的方式是「静默返回 nil」——最坏的一种断法。
+        return eko_method_value(m, key);
     }
     return EkoValue::nil_();
 }
@@ -1050,6 +1787,20 @@ inline EkoValue eko_len(const EkoValue& v) {
     return EkoValue::integer(0);
 }
 
+// cap 的语义（与 VM 的 op_cap / Compiler 的 cap 内建逐条一致，两边必须同步改）：
+//   vec -> 已分配槽位数 = slots.size()（几何 slotsFor：n*2+4，预留余量可
+//          观测 —— 这是 06 号报告 L1 的修复；以前 native 把 cap 映射成
+//          eko_len，扩容后看不到预留容量）
+//   str -> 字符串没有独立的容量概念，维持 len 的行为
+//   其他（map / 非容器）-> 0，与 eko_len 的降级一致
+//   注：chan 不在范围里 —— native 的 len(chan) 也返回 0（doc/audit-channel.md），
+//   单边解冻 cap 会跟 len 出现两套口径。
+inline EkoValue eko_cap(const EkoValue& v) {
+    if (v.isVec()) return EkoValue::integer((long long)v.vecp()->capacity());
+    if (v.isStr()) return EkoValue::integer((long long)v.asStr().size());
+    return EkoValue::integer(0);
+}
+
 // `has` 就是 map 的成员判断。**对数组/字符串一律返回 false。**
 //
 // 曾经在这里给 vec 加了一条「下标在范围内就算命中」的分支，理由大概是
@@ -1073,6 +1824,758 @@ inline EkoValue eko_has(const EkoValue& v, const EkoValue& key) {
 inline EkoValue eko_map_delete(const EkoValue& v, const EkoValue& key) {
     if (v.isMap()) return EkoValue::boolean_(v.mapp()->erase(eko_to_string(key)));
     return EkoValue::boolean_(false);
+}
+
+// ── 标准库内建：正则 / JSON（06 号报告 L14 / L15）───────────────────────
+//
+// 与 VM 侧 vm/VMOptimized.hpp 的 namespace eko_stdlib_vm 是**同一份语义的
+// 两份实现**，逐条对齐（差分测试按 stdout 逐行比）：
+//   · 实参非字符串 → 按 eko_to_string 转（与 VM 的 valueToString 同口径）；
+//   · regex_match 整串匹配 / regex_search 任意位置 / regex_find 第一个
+//     匹配子串（无匹配给 ""）/ regex_replace 全局替换，替换串支持
+//     $1..$9 / $& 分组引用（std::regex format_default）；
+//   · json_parse 吃严格 JSON（手写递归下降，不认注释 / 单引号 / 尾逗号 /
+//     前导零），非法输入**报错**而不是给 nil；
+//   · json_stringify 的对象键按字节序排序、跳过 __ 内建键、整值浮点补 .0。
+//
+// 零第三方依赖：正则 = C++ <regex>（ECMAScript 语法），JSON = 本节手写。
+//
+// 错误统一 EKO_THROW_RUNTIME("错误 [0:0]: " + 原因)：生成的 main()
+// 里 catch (std::exception) 打 what() 后 return 1，与 VM 侧
+// 「error_message + main.cpp 打 错误 [0:0]: <msg> + rc=1」逐字节同形。
+// 不走 eko_panic —— 它的 what() 会多一个 "panic: " 前缀。
+namespace eko_stdlib_native {
+
+// 浮点 → JSON number 字面量，最短往返表示（0.1 → "0.1"）。算法与 VM 侧
+// jsonNumber 逐行相同：两边跑同一段算法，文本必须逐字节一致。
+inline std::string jsonNumber(double d) {
+    if (!std::isfinite(d)) return "null";
+    char buf[64];
+    for (int prec = 1; prec <= 17; ++prec) {
+        int n = std::snprintf(buf, sizeof buf, "%.*g", prec, d);
+        std::string t(buf, n > 0 ? static_cast<size_t>(n) : 0);
+        char* end = nullptr;
+        double back = std::strtod(t.c_str(), &end);
+        if (end && *end == '\0' && back == d) return t;
+    }
+    int n = std::snprintf(buf, sizeof buf, "%.*g", 17, d);
+    return std::string(buf, n > 0 ? static_cast<size_t>(n) : 0);
+}
+
+// 字符串 → JSON 字符串字面量（含首尾引号）。非 ASCII 原样透传（UTF-8 进 UTF-8 出）。
+inline void jsonQuote(std::string_view s, std::string& out) {
+    out.push_back('"');
+    for (unsigned char c : s) {
+        switch (c) {
+            case '"':  out += "\\\""; break;
+            case '\\': out += "\\\\"; break;
+            case '\b': out += "\\b"; break;
+            case '\f': out += "\\f"; break;
+            case '\n': out += "\\n"; break;
+            case '\r': out += "\\r"; break;
+            case '\t': out += "\\t"; break;
+            default:
+                if (c < 0x20) {
+                    char buf[8];
+                    std::snprintf(buf, sizeof(buf), "\\u%04x", c);
+                    out += buf;
+                } else {
+                    out.push_back(static_cast<char>(c));
+                }
+        }
+    }
+    out.push_back('"');
+}
+
+// 严格 JSON 的递归下降解析器，直接产出 EkoValue。失败 throw（带偏移与原因）。
+struct JsonParser {
+    const std::string& src;
+    size_t pos = 0;
+    static constexpr int kMaxDepth = 128;   // 防 C++ 栈溢出，与 VM 侧同值
+
+    explicit JsonParser(const std::string& s) : src(s) {}
+
+    [[noreturn]] void fail(const std::string& why) {
+        EKO_THROW_RUNTIME(
+            "json_parse: 非法 JSON（偏移 " + std::to_string(pos) +
+            "）：" + why);
+    }
+    bool eof() const { return pos >= src.size(); }
+    char peek() const { return src[pos]; }
+    void skipWs() {
+        while (pos < src.size()) {
+            char c = src[pos];
+            if (c == ' ' || c == '\t' || c == '\n' || c == '\r') ++pos;
+            else break;
+        }
+    }
+
+    static void appendUtf8(std::string& out, unsigned cp) {
+        if (cp < 0x80) {
+            out.push_back(static_cast<char>(cp));
+        } else if (cp < 0x800) {
+            out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else if (cp < 0x10000) {
+            out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        } else {
+            out.push_back(static_cast<char>(0xF0 | (cp >> 18)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 12) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
+            out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+        }
+    }
+
+    // 读恰好 4 位十六进制。不记错误（代理对探测失败要能回退）。
+    bool hex4(unsigned& v) {
+        v = 0;
+        for (int k = 0; k < 4; ++k) {
+            if (pos >= src.size()) return false;
+            char c = src[pos++];
+            v <<= 4;
+            if (c >= '0' && c <= '9') v |= static_cast<unsigned>(c - '0');
+            else if (c >= 'a' && c <= 'f') v |= static_cast<unsigned>(c - 'a' + 10);
+            else if (c >= 'A' && c <= 'F') v |= static_cast<unsigned>(c - 'A' + 10);
+            else return false;
+        }
+        return true;
+    }
+
+    // pos 指向 '"'。消费到闭合引号为止。
+    std::string parseString() {
+        ++pos;
+        std::string out;
+        while (true) {
+            if (pos >= src.size()) fail("字符串没有收尾的引号");
+            unsigned char c = static_cast<unsigned char>(src[pos]);
+            if (c == '"') { ++pos; return out; }
+            if (c < 0x20) fail("字符串里有未转义的控制字符");
+            if (c != '\\') { out.push_back(static_cast<char>(c)); ++pos; continue; }
+            ++pos;
+            if (pos >= src.size()) fail("字符串在转义符处截断");
+            char e = src[pos++];
+            switch (e) {
+                case '"':  out.push_back('"');  break;
+                case '\\': out.push_back('\\'); break;
+                case '/':  out.push_back('/');  break;
+                case 'b':  out.push_back('\b'); break;
+                case 'f':  out.push_back('\f'); break;
+                case 'n':  out.push_back('\n'); break;
+                case 'r':  out.push_back('\r'); break;
+                case 't':  out.push_back('\t'); break;
+                case 'u': {
+                    unsigned hi = 0;
+                    if (!hex4(hi)) fail("\\u 后面需要 4 位十六进制");
+                    unsigned cp = hi;
+                    if (hi >= 0xD800 && hi <= 0xDBFF) {
+                        size_t save = pos;
+                        if (pos + 1 < src.size() && src[pos] == '\\' && src[pos + 1] == 'u') {
+                            pos += 2;
+                            unsigned lo = 0;
+                            if (hex4(lo) && lo >= 0xDC00 && lo <= 0xDFFF) {
+                                cp = 0x10000u + ((hi - 0xD800u) << 10) + (lo - 0xDC00u);
+                            } else {
+                                pos = save;      // 不是有效低代理项，退回去
+                                cp = 0xFFFD;     // 孤立代理项 → 替换字符
+                            }
+                        } else {
+                            cp = 0xFFFD;
+                        }
+                    } else if (hi >= 0xDC00 && hi <= 0xDFFF) {
+                        cp = 0xFFFD;
+                    }
+                    appendUtf8(out, cp);
+                    break;
+                }
+                default:
+                    fail("不认识的转义符 \\" + std::string(1, e));
+            }
+        }
+    }
+
+    // pos 指向数字首字符。严格 JSON 数字语法；无小数点/指数的按 int 收
+    // （超 int64 降级成浮点，不报错）。
+    EkoValue parseNumber() {
+        size_t start = pos;
+        if (peek() == '-') ++pos;
+        if (eof() || peek() < '0' || peek() > '9') fail("数字格式非法");
+        if (peek() == '0') {
+            ++pos;
+            if (!eof() && peek() >= '0' && peek() <= '9') fail("数字有多余的前导零");
+        } else {
+            while (!eof() && peek() >= '0' && peek() <= '9') ++pos;
+        }
+        bool isFloat = false;
+        if (!eof() && peek() == '.') {
+            isFloat = true;
+            ++pos;
+            if (eof() || peek() < '0' || peek() > '9') fail("小数点后面需要数字");
+            while (!eof() && peek() >= '0' && peek() <= '9') ++pos;
+        }
+        if (!eof() && (peek() == 'e' || peek() == 'E')) {
+            isFloat = true;
+            ++pos;
+            if (!eof() && (peek() == '+' || peek() == '-')) ++pos;
+            if (eof() || peek() < '0' || peek() > '9') fail("指数部分需要数字");
+            while (!eof() && peek() >= '0' && peek() <= '9') ++pos;
+        }
+        std::string tok = src.substr(start, pos - start);
+        if (!isFloat) {
+            errno = 0;
+            char* end = nullptr;
+            long long iv = std::strtoll(tok.c_str(), &end, 10);
+            if (errno != ERANGE && end && *end == '\0') return EkoValue::integer(iv);
+            errno = 0;   // 溢出：落到下面按浮点收
+        }
+        char* end = nullptr;
+        double dv = std::strtod(tok.c_str(), &end);
+        if (!end || *end != '\0') fail("数字格式非法");
+        return EkoValue::number(dv);
+    }
+
+    EkoValue parseValue(int depth) {
+        if (depth > kMaxDepth) fail("嵌套层级超过 128 层（防栈溢出）");
+        skipWs();
+        if (eof()) fail("输入意外结束");
+        char c = peek();
+        if (c == '{') return parseObject(depth);
+        if (c == '[') return parseArray(depth);
+        if (c == '"') return EkoValue::string_(parseString());
+        if (src.compare(pos, 4, "true") == 0)  { pos += 4; return EkoValue::boolean_(true); }
+        if (src.compare(pos, 5, "false") == 0) { pos += 5; return EkoValue::boolean_(false); }
+        if (src.compare(pos, 4, "null") == 0)  { pos += 4; return EkoValue::nil_(); }
+        if (c == '-' || (c >= '0' && c <= '9')) return parseNumber();
+        fail("此处不合法：值必须是对象 / 数组 / 字符串 / 数字 / true / false / null");
+    }
+
+    EkoValue parseArray(int depth) {
+        ++pos;   // '['
+        std::vector<EkoValue> elems;
+        skipWs();
+        if (!eof() && peek() == ']') { ++pos; }
+        else {
+            while (true) {
+                elems.push_back(parseValue(depth + 1));
+                skipWs();
+                if (eof()) fail("数组没有收尾的 ]");
+                if (peek() == ',') { ++pos; continue; }   // 尾逗号会在下一轮被拒
+                if (peek() == ']') { ++pos; break; }
+                fail("数组元素之间需要 , 或 ]");
+            }
+        }
+        // 一次成型：length = n，capacity = slotsFor(n)（与 eko_vec_make 同几何）
+        EkoVec* v = new EkoVec();
+        v->slots.resize(EkoVec::slotsFor(elems.size()));
+        for (size_t i = 0; i < elems.size(); ++i) v->slots[i] = elems[i];
+        v->length = elems.size();
+        return EkoValue::vec(v);
+    }
+
+    EkoValue parseObject(int depth) {
+        ++pos;   // '{'
+        EkoValue m = EkoValue::map(new EkoMap());
+        skipWs();
+        if (!eof() && peek() == '}') { ++pos; return m; }   // 空对象
+        while (true) {
+            skipWs();
+            if (eof() || peek() != '"') fail("对象的键必须是双引号字符串");
+            std::string key = parseString();
+            skipWs();
+            if (eof() || peek() != ':') fail("键后面需要 :");
+            ++pos;
+            EkoValue val = parseValue(depth + 1);
+            // 同键重复出现：后者覆盖前者（与 EkoMap::set 一致）
+            m.mapp()->set(key, val);
+            skipWs();
+            if (eof()) fail("对象没有收尾的 }");
+            if (peek() == ',') { ++pos; continue; }
+            if (peek() == '}') { ++pos; return m; }
+            fail("对象成员之间需要 , 或 }");
+        }
+    }
+
+    // 入口：整个输入必须恰好是一个 JSON 值。
+    static EkoValue parse(const std::string& srcText) {
+        JsonParser p(srcText);
+        p.skipWs();
+        if (p.eof())
+            EKO_THROW_RUNTIME("json_parse: 输入是空的，需要一个 JSON 值");
+        EkoValue out = p.parseValue(0);
+        p.skipWs();
+        if (!p.eof())
+            EKO_THROW_RUNTIME(
+                "json_parse: 非法 JSON（偏移 " + std::to_string(p.pos) +
+                "）：值后面还有多余内容");
+        return out;
+    }
+};
+
+// EkoValue → JSON 文本。函数 / channel 等装不进去的类型 throw（VM 侧同名
+// 函数是返回 false + err，这里统一 throw，由 eko_json_stringify 接住转译）。
+inline void stringify(const EkoValue& v, std::string& out, int depth) {
+    if (depth > 128)
+        EKO_THROW_RUNTIME("json_stringify: 嵌套层级超过 128 层");
+    if (v.isNil())  { out += "null"; return; }
+    if (v.type() == EkoValue::T::BOOL) { out += (v.asBool() ? "true" : "false"); return; }
+    if (v.isInt())  { out += std::to_string(v.i); return; }
+    if (v.type() == EkoValue::T::NUM) {
+        std::string t = jsonNumber(v.d);
+        // 整值浮点补 ".0"：否则 2.0 往返一次就成了 int 2，类型悄悄漂
+        if (t.find('.') == std::string::npos &&
+            t.find('e') == std::string::npos &&
+            t.find('E') == std::string::npos) {
+            t += ".0";
+        }
+        out += t;
+        return;
+    }
+    if (v.isStr()) { jsonQuote(v.asStr(), out); return; }
+    if (v.isVec()) {
+        const EkoVec* vec = v.vecp();
+        out.push_back('[');
+        for (size_t i = 0; i < vec->length; ++i) {
+            if (i) out.push_back(',');
+            stringify(vec->slots[i], out, depth + 1);
+        }
+        out.push_back(']');
+        return;
+    }
+    if (v.isMap()) {
+        // 键按字节序排序：MapObject/EkoMap 是桶链表，遍历顺序取决于哈希与
+        // 插入序，不排序的话同一份数据在两个后端可能给出不同文本。
+        std::vector<std::string> keys;
+        v.mapp()->forEachInVMOrder([&](const std::string& k, const EkoValue&) {
+            keys.push_back(k);   // forEachInVMOrder 已跳过 __ 内建键
+        });
+        std::sort(keys.begin(), keys.end());
+        out.push_back('{');
+        for (size_t i = 0; i < keys.size(); ++i) {
+            if (i) out.push_back(',');
+            jsonQuote(keys[i], out);
+            out.push_back(':');
+            const EkoValue* kv = v.mapp()->find(keys[i]);
+            if (!kv) continue;   // 不可能：键刚从桶里取出来
+            stringify(*kv, out, depth + 1);
+        }
+        out.push_back('}');
+        return;
+    }
+    EKO_THROW_RUNTIME(
+        "json_stringify: 不支持的值类型"
+        "（只能序列化 nil / bool / int / float / string / array / map）");
+}
+
+}  // namespace eko_stdlib_native
+
+// ── 六个内建，形状与 VM 侧 stdlibCall 一一对应 ──────────────────────────
+//
+// 名字映射在 backends/NativeBackend.hpp 的内建 else-if 链里。传错实参个数
+// 会生成 eko_regex_match(a, b, c) 这种 C++ 编译错误，与 mathFns 同口径。
+
+// regex_match(s, pat)：**整串**匹配（std::regex_match）。
+inline EkoValue eko_regex_match(const EkoValue& s, const EkoValue& pat) {
+    std::string subj = eko_to_string(s);
+    std::string p = eko_to_string(pat);
+    try {
+        return EkoValue::boolean_(std::regex_match(subj, std::regex(p)));
+    } catch (const std::regex_error& e) {
+        EKO_THROW_RUNTIME("regex_match: 无效的正则表达式 \"" +
+                                 p + "\": " + e.what());
+    }
+}
+
+// regex_search(s, pat)：**任意位置**存在匹配。
+inline EkoValue eko_regex_search(const EkoValue& s, const EkoValue& pat) {
+    std::string subj = eko_to_string(s);
+    std::string p = eko_to_string(pat);
+    try {
+        return EkoValue::boolean_(std::regex_search(subj, std::regex(p)));
+    } catch (const std::regex_error& e) {
+        EKO_THROW_RUNTIME("regex_search: 无效的正则表达式 \"" +
+                                 p + "\": " + e.what());
+    }
+}
+
+// regex_find(s, pat)：第一个匹配子串，无匹配给 ""。
+inline EkoValue eko_regex_find(const EkoValue& s, const EkoValue& pat) {
+    std::string subj = eko_to_string(s);
+    std::string p = eko_to_string(pat);
+    try {
+        std::smatch m;
+        if (std::regex_search(subj, m, std::regex(p)) && !m.empty())
+            return EkoValue::string_(m[0].str());
+        return EkoValue::string_("");
+    } catch (const std::regex_error& e) {
+        EKO_THROW_RUNTIME("regex_find: 无效的正则表达式 \"" +
+                                 p + "\": " + e.what());
+    }
+}
+
+// regex_replace(s, pat, rep)：全局替换，rep 支持 $1..$9 / $& 分组引用。
+inline EkoValue eko_regex_replace(const EkoValue& s, const EkoValue& pat,
+                                  const EkoValue& rep) {
+    std::string subj = eko_to_string(s);
+    std::string p = eko_to_string(pat);
+    try {
+        return EkoValue::string_(std::regex_replace(subj, std::regex(p),
+                                                    eko_to_string(rep)));
+    } catch (const std::regex_error& e) {
+        EKO_THROW_RUNTIME("regex_replace: 无效的正则表达式 \"" +
+                                 p + "\": " + e.what());
+    }
+}
+
+// json_parse(s)：严格 JSON → eko 值。非法输入 throw（与 VM 的 runtime error
+// 同形：main.cpp / 生成的 main() 都打一行 错误 [0:0]: ... 后 rc=1）。
+inline EkoValue eko_json_parse(const EkoValue& s) {
+    return eko_stdlib_native::JsonParser::parse(eko_to_string(s));
+}
+
+// json_stringify(v)：eko 值 → JSON 文本。
+inline EkoValue eko_json_stringify(const EkoValue& v) {
+    std::string out;
+    eko_stdlib_native::stringify(v, out, 0);
+    return EkoValue::string_(out);
+}
+
+// ── H5 字符串库 / H10 深拷贝 / M11 随机数 / M10 时间 ─────────────────────
+//
+// 名字映射在 backends/NativeBackend.hpp 的内建 else-if 链里。与 VM 侧
+// eko_stdlib_vm/forms（interpreter/vm/VMOptimized.hpp）**逐字节一致**：
+// 凡是算法，两边跑同一份代码文本（只差变量容器），差分测试逐行比。
+//
+// 通用约定（与 VM 侧 stdlibCall 开头 two lambda 的注释口径相同）：
+//   · 字节语义；split 的空分隔符按 UTF-8 码点切（Go strings.Split 同款，
+//     非法起始字节按 1 字节退）。
+//   · 数值实参统一 asInt()（INT 直读 / FLOAT 向零截断 / 其它 0 —— 与 VM
+//     的 toInt、本文件的 eko_substring 下标口径一致）。
+//   · 非字符串的文本参数走 eko_to_string（print / string() 同口径）。
+
+namespace eko_stdlib_native {
+
+// StringObject::seqLenAt 的镜像（VM 不能 include 本头，这里独立实现同
+// 逻辑；两边改任何一边都要同步另一边 —— 注释互指）。
+inline uint32_t seqLenAt(const std::string& s, size_t i) {
+    if (i >= s.size()) return 0;
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) return 1;
+    if (c < 0xC0) return 0;
+    uint32_t n = (c < 0xE0) ? 2 : (c < 0xF0) ? 3 : 4;
+    if (i + n > s.size()) return 0;
+    for (uint32_t k = 1; k < n; ++k) {
+        if ((static_cast<unsigned char>(s[i + k]) & 0xC0) != 0x80) return 0;
+    }
+    return n;
+}
+
+// ASCII 大小写（只转 A-Z / a-z，locale 无关）。
+inline std::string asciiUpper(const std::string& s) {
+    std::string out = s;
+    for (auto& c : out)
+        if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    return out;
+}
+inline std::string asciiLower(const std::string& s) {
+    std::string out = s;
+    for (auto& c : out)
+        if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
+    return out;
+}
+
+inline bool isTrimSpace(char c) {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+inline std::string trimStr(const std::string& s) {
+    size_t b = 0, e = s.size();
+    while (b < e && isTrimSpace(s[b])) ++b;
+    while (e > b && isTrimSpace(s[e - 1])) --e;
+    return s.substr(b, e - b);
+}
+
+// split(s, sep)：与 VM 侧 eko_stdlib_vm::splitStr 同语义（Go strings.Split
+// 同口径，见那边注释）。
+inline std::vector<std::string> splitStr(const std::string& s, const std::string& sep) {
+    std::vector<std::string> out;
+    if (sep.empty()) {
+        if (s.empty()) return out;
+        size_t i = 0;
+        while (i < s.size()) {
+            uint32_t n = seqLenAt(s, i);
+            if (n == 0) n = 1;
+            out.push_back(s.substr(i, n));
+            i += n;
+        }
+        return out;
+    }
+    if (s.empty()) { out.push_back(std::string()); return out; }
+    size_t pos = 0;
+    while (true) {
+        size_t hit = s.find(sep, pos);
+        if (hit == std::string::npos) { out.push_back(s.substr(pos)); break; }
+        out.push_back(s.substr(pos, hit - pos));
+        pos = hit + sep.size();
+    }
+    return out;
+}
+
+inline std::string joinParts(const std::vector<std::string>& parts, const std::string& sep) {
+    std::string out;
+    for (size_t i = 0; i < parts.size(); ++i) {
+        if (i) out += sep;
+        out += parts[i];
+    }
+    return out;
+}
+
+// replace(s, old, new)：全部替换；old 为空整串原样返回。
+inline std::string replaceAllStr(const std::string& s, const std::string& oldS,
+                                 const std::string& newS) {
+    if (oldS.empty()) return s;
+    std::string out;
+    size_t pos = 0;
+    while (true) {
+        size_t hit = s.find(oldS, pos);
+        if (hit == std::string::npos) { out += s.substr(pos); break; }
+        out += s.substr(pos, hit - pos);
+        out += newS;
+        pos = hit + oldS.size();
+    }
+    return out;
+}
+
+// substring(s, start, len)：字节下标，越界安全（start<0 / len<0 /
+// start>=size 给 ""，末端截断）。
+inline std::string substringStr(const std::string& s, long long start, long long len) {
+    if (start < 0 || len < 0) return std::string();
+    if (start >= static_cast<long long>(s.size())) return std::string();
+    size_t b = static_cast<size_t>(start);
+    size_t n = static_cast<size_t>(std::min<long long>(
+        len, static_cast<long long>(s.size() - b)));
+    return s.substr(b, n);
+}
+
+// H10 深拷贝本体，逐行对齐 VM 的 eko_stdlib_vm::deepCopyValue：数组/ 字典
+// 递归拷；字符串（native 侧值类型，本来就寿短）与其它对象标量原样；环
+// 用「路径指针集合」切断，深度 128 兜底。
+inline EkoValue deepCopyEko(const EkoValue& v, std::unordered_set<const void*>& path,
+                            int depth) {
+    if (depth > 128) return v;
+    if (v.isVec()) {
+        const EkoVec* src = v.vecp();
+        if (!path.insert(src).second) return v;   // 环：共享原引用
+        EkoVec* nv = new EkoVec();
+        nv->slots.resize(EkoVec::slotsFor(src->length));
+        for (size_t i = 0; i < src->length; ++i)
+            nv->slots[i] = deepCopyEko(src->slots[i], path, depth + 1);
+        nv->length = src->length;
+        path.erase(src);
+        return EkoValue::vec(nv);
+    }
+    if (v.isMap()) {
+        const EkoMap* src = v.mapp();
+        if (!path.insert(src).second) return v;   // 环：共享原引用
+        EkoValue n = EkoValue::map(new EkoMap());
+        // 含 `__` 内建键一并拷（同 VM 侧：拷出来还是同一个类的实例；
+        // 与 json_stringify 跳过它们不矛盾 —— 那是给人看，这是数据搬家）。
+        for (const auto& b : src->buckets)
+            for (const auto& kv : b)
+                n.mapp()->set(kv.first, deepCopyEko(kv.second, path, depth + 1));
+        path.erase(src);
+        return n;
+    }
+    return v;
+}
+
+// M11：每线程一个引擎（与 VM 侧 eko_stdlib_vm::randEngine 同款理由：
+// mt19937 的 operator() 不是 const，跨线程共享是 data race）。
+inline std::mt19937& randEngine() {
+    static thread_local std::mt19937 eng{std::random_device{}()};
+    return eng;
+}
+
+}  // namespace eko_stdlib_native
+
+// split(s, sep) -> array<string>。
+inline EkoValue eko_split(const EkoValue& s, const EkoValue& sep) {
+    auto parts = eko_stdlib_native::splitStr(eko_to_string(s), eko_to_string(sep));
+    EkoVec* v = new EkoVec();
+    v->slots.resize(EkoVec::slotsFor(parts.size()));
+    for (size_t i = 0; i < parts.size(); ++i)
+        v->slots[i] = EkoValue::string_(parts[i]);
+    v->length = parts.size();
+    return EkoValue::vec(v);
+}
+
+// join(arr, sep) -> string。真数组（可能空）逐元素 eko_to_string；
+// 空数组给 ""。非字符串非数组把值文本化成一个元素（join(5, "-") = "5"）。
+inline EkoValue eko_join_arr(const EkoValue& arr, const EkoValue& sep) {
+    std::vector<std::string> parts;
+    bool isArr = false;
+    if (arr.isStr()) {
+        parts.push_back(std::string(arr.asStr()));   // join("abc", "-") → "abc"
+    } else if (arr.isVec()) {
+        isArr = true;
+        const EkoVec* v = arr.vecp();
+        for (size_t i = 0; i < v->length; ++i)
+            parts.push_back(eko_to_string(v->slots[i]));
+    }
+    if (!isArr && parts.empty()) parts.push_back(eko_to_string(arr));
+    return EkoValue::string_(eko_stdlib_native::joinParts(parts, eko_to_string(sep)));
+}
+
+// replace(s, old, new)：全部替换。
+inline EkoValue eko_replace(const EkoValue& s, const EkoValue& oldV, const EkoValue& newV) {
+    return EkoValue::string_(eko_stdlib_native::replaceAllStr(
+        eko_to_string(s), eko_to_string(oldV), eko_to_string(newV)));
+}
+
+// trim(s)。
+inline EkoValue eko_trim(const EkoValue& s) {
+    return EkoValue::string_(eko_stdlib_native::trimStr(eko_to_string(s)));
+}
+
+// contains(s, sub) -> bool（空 sub 恒真）。命名 eko_contains：
+inline EkoValue eko_contains(const EkoValue& s, const EkoValue& sub) {
+    return EkoValue::boolean_(
+        eko_to_string(s).find(eko_to_string(sub)) != std::string::npos);
+}
+
+// indexOf(s, sub) -> int：字节下标，找不到 -1（空 sub 给 0）。
+inline EkoValue eko_index_of(const EkoValue& s, const EkoValue& sub) {
+    size_t hit = eko_to_string(s).find(eko_to_string(sub));
+    return EkoValue::integer(hit == std::string::npos ? -1 : static_cast<long long>(hit));
+}
+
+// toUpper / toLower：只转 ASCII（见 VM 侧同注释）。
+inline EkoValue eko_to_upper(const EkoValue& s) {
+    return EkoValue::string_(eko_stdlib_native::asciiUpper(eko_to_string(s)));
+}
+inline EkoValue eko_to_lower(const EkoValue& s) {
+    return EkoValue::string_(eko_stdlib_native::asciiLower(eko_to_string(s)));
+}
+
+// startsWith / endsWith -> bool（空前缀/后缀恒真）。
+inline EkoValue eko_starts_with(const EkoValue& s, const EkoValue& p) {
+    std::string sub = eko_to_string(s), pre = eko_to_string(p);
+    return EkoValue::boolean_(sub.size() >= pre.size() &&
+                              sub.compare(0, pre.size(), pre) == 0);
+}
+inline EkoValue eko_ends_with(const EkoValue& s, const EkoValue& p) {
+    std::string sub = eko_to_string(s), suf = eko_to_string(p);
+    return EkoValue::boolean_(sub.size() >= suf.size() &&
+                              sub.compare(sub.size() - suf.size(), suf.size(), suf) == 0);
+}
+
+// parseInt(s) -> int：与 int(s) 同口径（std::stoll 前缀解析，失败/空给 0）。
+inline EkoValue eko_parse_int(const EkoValue& s) {
+    long long v = 0;
+    try { v = std::stoll(std::string(eko_to_string(s))); } catch (...) {}
+    return EkoValue::integer(v);
+}
+
+// parseFloat(s) -> float：与 float64(s) 同口径（std::stod，失败/空给 0.0）。
+inline EkoValue eko_parse_float(const EkoValue& s) {
+    double d = 0.0;
+    try { d = std::stod(std::string(eko_to_string(s))); } catch (...) {}
+    return EkoValue::number(d);
+}
+
+// substring(s, start, len)：数值下标。start/len 吃 asInt 口径—— 与 VM 侧
+// stdlibCall 里 numLL(a1)/numLL(a2)（toInt）一致：INT 直读、FLOAT 截断、
+// 其它 0；负值与越界给 ""。
+inline EkoValue eko_substring(const EkoValue& s, const EkoValue& startV,
+                              const EkoValue& lenV) {
+    return EkoValue::string_(eko_stdlib_native::substringStr(
+        eko_to_string(s), startV.asInt(), lenV.asInt()));
+}
+
+// copy(v) -> 深拷贝。
+inline EkoValue eko_deep_copy(const EkoValue& v) {
+    std::unordered_set<const void*> path;
+    return eko_stdlib_native::deepCopyEko(v, path, 0);
+}
+
+// rand(n) -> int，[0, n)；n<=0 给 0（含非数值 asInt() 给 0 的情形）。
+inline EkoValue eko_rand(const EkoValue& nV) {
+    long long n = nV.asInt();
+    if (n <= 0) return EkoValue::integer(0);
+    if (n > 9007199254740992LL) n = 9007199254740992LL;   // 防御：分布宽度上限
+    std::uniform_int_distribution<long long> dist(0, n - 1);
+    return EkoValue::integer(dist(eko_stdlib_native::randEngine()));
+}
+
+// now() -> int：Unix 秒。两后端同用 <ctime> 的 time(nullptr)，返回值只差
+// 各自进程启动到执行点的自然间隔；测试只断言量级。
+inline EkoValue eko_now() {
+    return EkoValue::integer(static_cast<long long>(std::time(nullptr)));
+}
+
+// ── 集合 / 文件 I/O（2026-11-04）────────────────────────────────────────
+// 与 VM 侧 VMOptimized::stdlibCall 的同名分支逐条对齐。
+//   sort(arr)              -> 新数组，升序；全数值按数值，否则按字符串
+//   readFile(path)         -> 文件内容；失败给 nil
+//   writeFile(path, s)     -> bool
+//   appendFile(path, s)    -> bool
+//   exists(path)           -> bool
+inline EkoValue eko_sort(const EkoValue& v) {
+    if (!v.isVec()) return EkoValue::nil_();
+    const EkoVec* src = v.vecp();
+    std::vector<EkoValue> elems(src->slots.begin(), src->slots.begin() + src->length);
+    bool allNum = true;
+    for (const auto& x : elems)
+        if (!x.isNum()) { allNum = false; break; }
+    std::stable_sort(elems.begin(), elems.end(),
+        [allNum](const EkoValue& a, const EkoValue& b) {
+            if (allNum) return a.asNum() < b.asNum();
+            return eko_to_string(a) < eko_to_string(b);
+        });
+    EkoVec* dst = new EkoVec();
+    dst->length = elems.size();
+    dst->slots.assign(EkoVec::slotsFor(elems.size()), EkoValue::nil_());
+    for (size_t i = 0; i < elems.size(); ++i) dst->slots[i] = elems[i];
+    return EkoValue::vec(dst);
+}
+
+inline EkoValue eko_read_file(const EkoValue& p) {
+    std::string path = eko_to_string(p);
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return EkoValue::nil_();
+    std::string s;
+    char buf[4096];
+    size_t n;
+    while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) s.append(buf, n);
+    std::fclose(f);
+    return EkoValue::string_(s);
+}
+
+inline EkoValue eko_write_file(const EkoValue& p, const EkoValue& c) {
+    std::string path = eko_to_string(p);
+    std::string data = eko_to_string(c);
+    std::FILE* f = std::fopen(path.c_str(), "wb");
+    if (!f) return EkoValue::boolean_(false);
+    size_t n = std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+    return EkoValue::boolean_(n == data.size());
+}
+
+inline EkoValue eko_append_file(const EkoValue& p, const EkoValue& c) {
+    std::string path = eko_to_string(p);
+    std::string data = eko_to_string(c);
+    std::FILE* f = std::fopen(path.c_str(), "ab");
+    if (!f) return EkoValue::boolean_(false);
+    size_t n = std::fwrite(data.data(), 1, data.size(), f);
+    std::fclose(f);
+    return EkoValue::boolean_(n == data.size());
+}
+
+inline EkoValue eko_exists(const EkoValue& p) {
+    std::string path = eko_to_string(p);
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return EkoValue::boolean_(false);
+    std::fclose(f);
+    return EkoValue::boolean_(true);
 }
 
 // ---- 方法分派（class 方法）----
@@ -1141,7 +2644,7 @@ inline EkoValue eko_method_call(const EkoValue& recv, const char* name,
     // native 抛异常必然展开，不置位就会让 defer 跑起来，与 VM 不一致。
     // 详见 eko_panicking()。
     eko_panicking() = true;
-    throw std::runtime_error("no method '" + std::string(name) + "' on type '" +
+    EKO_THROW_RUNTIME("no method '" + std::string(name) + "' on type '" +
                              eko_dispatch_tag(recv) + "'");
 }
 
@@ -1181,13 +2684,10 @@ inline EkoValue eko_atan2(const EkoValue& y, const EkoValue& x) { return EkoValu
 inline EkoValue eko_hypot(const EkoValue& a, const EkoValue& b) { return EkoValue::number(std::hypot(a.asNum(), b.asNum())); }
 
 inline EkoValue eko_fmod(const EkoValue& a, const EkoValue& b) {
-    // 真正的浮点取余，和运算符 % 是**两个不同的东西**：
-    //   fmod(7.5, 2) = 1.5   （本函数）
-    //   7.5 % 2       = 1     （eko_mod，向零截断后取模，恒整数）
-    // 想要 fmod 语义就调 fmod，别拿 % 顶替。除零返回 0，对齐 eko_div/eko_mod
-    // 的保护（语言整体不用 IEEE 的 ±Inf / NaN 语义）。
-    double d = b.asNum();
-    return EkoValue::number(d != 0.0 ? std::fmod(a.asNum(), d) : 0.0);
+    // 浮点取余。`%` 在任一侧是 float 时也走 std::fmod（见 eko_mod），
+    // 两个整数的 `%` 才是整数取余。
+    // fmod(x, 0) 按 C 语义给 NaN（不是 0）：格式化走 %.6g，两端都打 `nan`。
+    return EkoValue::number(std::fmod(a.asNum(), b.asNum()));
 }
 
 // ── 协程运行时（go / yield / tasks）────────────────────────────────
@@ -1360,6 +2860,7 @@ inline void eko_sched_start_locked(EkoScheduler& s) {
 }
 
 inline void eko_go(std::function<void()> fn) {
+    eko_has_go() = true;
     EkoScheduler& s = eko_sched();
     std::lock_guard<std::mutex> lk(s.m);
     eko_sched_start_locked(s);
@@ -1376,7 +2877,13 @@ inline void eko_go(std::function<void()> fn) {
 // **超时后不无限等**：VM 的 waitAllDone 同样有 5s 上限，卡死的协程会把整个程序
 // 挂住，对测试套件来说是灾难。有了弹性池之后这 5s 正常路径不该被撞到 —— 真撞上
 // 说明有协程死锁在某个非 socket 的阻塞点上，超时后照样返回让主流程收尾。
+#if defined(EKO_NO_THREADS)
+// 程序里没有 `go`：没有任何任务需要 drain，连调度器都不用构造。
+inline void eko_join_all(int = 0) {}
+#else
 inline void eko_join_all(int timeout_ms = 5000) {
+    // 一次 go 都没有：连调度器都不构造（省 ~1.2ms 启动开销）。
+    if (!eko_has_go()) return;
     EkoScheduler& s = eko_sched();
     std::thread wd;
     {
@@ -1397,6 +2904,7 @@ inline void eko_join_all(int timeout_ms = 5000) {
     }
     if (wd.joinable()) wd.join();
 }
+#endif  // EKO_NO_THREADS
 
 // 内建 yield：调度点。对齐 VM 的 op_go 的 OP_YIELD —— 让出 worker。
 inline EkoValue eko_yield() {

@@ -35,13 +35,41 @@ public:
         bool isInt = false;   // 仅当 kind == NUM 时有意义
     };
 
+    // 函数体（具名函数 / 嵌套 func / lambda）深度守卫：>0 表示当前在某个
+    // 函数体内，`var x` 必须声明成局部量，不能写进同名全局。
+    struct FuncDepthGuard {
+        int& d;
+        explicit FuncDepthGuard(int& x) : d(x) { ++d; }
+        ~FuncDepthGuard() { --d; }
+    };
+
+    // 若 expr 是纯字符串字面量的拼接，返回折叠后的内容（out）并返回 true。
+    // 把 `"ab" + "cd"` 在编译期折成 `"abcd"`：少一次 eko_add 与一次字面量
+    // 分配（str 探针从 3 次分配/轮降到 1 次）。
+    static bool foldStringConcat(const ast::Expr* e, std::string& out) {
+        if (auto* l = dynamic_cast<const ast::LiteralExpr*>(e)) {
+            if (l->type == ast::LiteralExpr::Type::STRING) { out = l->value; return true; }
+            return false;
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            if (b->op != "+") return false;
+            std::string a, c;
+            if (!foldStringConcat(b->left.get(), a)) return false;
+            if (!foldStringConcat(b->right.get(), c)) return false;
+            out = a + c;
+            return true;
+        }
+        return false;
+    }
+
     // 入口：把 eko 源码转成 C++ 文件。成功返回 true，失败信息写入 err。
     //
     // srcDir 是被编译的 .eko 文件所在目录，用来解析 `import "m"`：
     // 先找 srcDir/m.eko，再找 srcDir/lib/m.eko（与 Interpreter::resolveModulePath
     // 的前两条规则一致）。为空时退回 CWD。
     static bool generate(const std::string& src, const std::string& cppPath,
-                         std::string& err, const std::string& srcDir = "") {
+                         std::string& err, const std::string& srcDir = "",
+                         const std::string& srcFileName = "") {
         try {
             Lexer lex;
             auto toks = lex.tokenize(src);
@@ -100,6 +128,12 @@ public:
             auto prog = parser::Parser::parse(toks, hasErr);
             if (hasErr) { err = "语法错误（parser 报 hadError）"; return false; }
 
+            // ── 顶层语句位置检查（2026-10-05 补，见下面长注释）──
+            if (!checkTopLevelStmtPosition(toks, err)) return false;
+
+            // ── 块内语句位置检查（2026-10-06 补，见下面长注释）──
+            if (!checkBareLiteralInStmts(toks, prog->statements, 0, err)) return false;
+
             NativeBackend nb;
             std::vector<ast::FuncStmt*> funcs;
             std::vector<ast::Stmt*>     topStmts;
@@ -112,6 +146,7 @@ public:
             // 作用域，名字加模块前缀；模块顶层语句（var 初始化等副作用）内联到
             // main() 里 import 语句的位置。
             nb.srcDir = srcDir;
+            nb.srcFile_ = srcFileName;
             if (!nb.loadImports(prog.get(), moduleAsts, err)) return false;
             // 源里自己声明了 func main() 时，把它改名成 eko_main：
             // 否则生成的 `EkoValue main()` 会与 C++ 入口 `int main()` 撞名，
@@ -127,6 +162,11 @@ public:
                 }
             }
 
+            // ── 过程间签名推断（形参/返回去装箱）──
+            // 必须在**前向声明与任何发射之前**：声明、定义、调用点三处
+            // 必须用同一份签名，否则 g++ 报参数/返回值类型不符。
+            nb.planFuncSigs(funcs, topStmts, nb.modules);
+
             // struct 字段表必须在**任何**发射之前登记完：函数体（emitFuncDef）
             // 和模块初始化都在后面，而它们的函数体里完全可能出现
             // `new(P)` / `P()`。晚一步登记，那些构造点就查不到类型名。
@@ -141,24 +181,82 @@ public:
                 for (auto* mf : m.funcs) nb.collectStructsIn(mf);
             }
 
+            // ── M1 / G1：登记「本 TU 里真的发射了哪些顶层函数」────────────
+            //
+            // 必须在**任何**发射之前做完：`emitExprRaw` 的 VariableExpr 分支
+            // 靠 isTopLevelFunc 决定发不发函数值，而 emitFuncDef 在上面那两圈
+            // 循环里就已经开始发射函数体了 —— 晚一步登记，`var g = add` 落在
+            // 第一个函数体里时会查不到 add，发出裸 C++ 名 `add`，g++ 报
+            //     invalid conversion from 'EkoValue (*)(...)' to 'EkoValue'
+            // 而这个错误信息对 eko 用户毫无指向性。
+            //
+            // 登记的是**源码名**（不带模块前缀）：模块体里写的是裸名 add，
+            // 发射时由 vname() 加前缀变成 math__add，所以键必须是 add。
+            // 两边都登记（带前缀与不带）会让模块体内的裸名查不到 —— currentAlias
+            // 只在发射模块代码时才非空，登记期它是空的。
+            //
+            // main 的键也要登记成 `eko_main`：改名发生在发射期（emitFuncDef 的
+            // nameOverride），但 isTopLevelFunc 查的是**源码名**，所以按源码名
+            // `main` 登记、发射时靠 vname 拿不到改名 —— 见下面 VariableExpr
+            // 分支里对 userMain 的单独处理。
+            for (const auto& m : nb.modules) {
+                for (auto* f : m.funcs) {
+                    nb.registerTopFunc(f->name, f->params.size());
+                    nb.registerTopFunc(m.prefix + f->name, f->params.size());
+                }
+            }
+            for (auto* f : funcs) nb.registerTopFunc(f->name, f->params.size());
+            nb.userMainName = userMain ? userMain->name : std::string();
+
+            // 程序是否用到 eko 的 try / go：决定要不要保留 C++ 异常与线程运行时。
+            // 两者都不用（绝大多数短程序）时，生成的 exe 不链接 libstdc++ /
+            // libgcc / libwinpthread，启动从 ~6.5ms 降到 ~5.2ms（与纯 C 持平）。
+            bool progHasTry = false, progHasGo = false;
+            for (auto* f : funcs) { progHasTry |= stmtHasTry(f); progHasGo |= stmtHasGo(f); }
+            for (auto* s : topStmts) { progHasTry |= stmtHasTry(s); progHasGo |= stmtHasGo(s); }
+            for (const auto& m : nb.modules) {
+                for (auto* f : m.funcs) { progHasTry |= stmtHasTry(f); progHasGo |= stmtHasGo(f); }
+                for (auto* s : m.topStmts) { progHasTry |= stmtHasTry(s); progHasGo |= stmtHasGo(s); }
+            }
+
             std::ostringstream o;
-            o << "#include <iostream>\n#include <string>\n#include <vector>\n"
-                 "#include <map>\n#include <memory>\n#include <cmath>\n#include <sstream>\n";
-            // 刻意不含 <functional>：嵌套 func 现在发成 `auto name = [&](...)`
-            // （逃逸已被 emitNestedFunc 挡掉，不需要类型擦除），生成代码里
-            // 没有任何 std::function。留着它只会让人在追查别的编译错误时被
-            // g++ 的 "考虑加 #include <functional>" 提示带偏 —— 那个提示在
-            // 签名拼错（std::function<EkoValue> 少了参数列表）时也会出现。
-            o << "#include \"eko_runtime.h\"\n\n";
+            // 这里**只能有一个 include**：g++ 的预编译头只在「包含点之前没有
+            // 任何其它 include」时才生效（实测：先 include 五个标准头再 include
+            // PCH 头，hello 编译从 1.47s 退回 3.27s，且 g++ 只在 -Winvalid-pch
+            // 时才提示）。标准头已经进了变体头（pch/rt_*.h），所以这里不再重复。
+            // 无 try → 致命错误直接 stderr + exit(1)（不链接异常运行时）；
+            // 无 go  → print 不加锁、不建调度器（不链接线程运行时）。
+            //
+            // `__has_include` 兜底：发布包可以只带 `eko_runtime.h` 而**不带**
+            // `pch/` 目录（老包、手工拷贝、或想自己换运行时的人）。那时退回旧的
+            // 「宏 + 标准头 + eko_runtime.h」写法，只是慢（2.7s vs 1.2s），
+            // 不会编译失败。实测这个 `#if` 不会让 PCH 失效（1.21s vs 1.24s）：
+            // 它没有在包含点之前 include 任何东西、也没有改宏。
+            const std::string pchName = std::string("rt_") + (progHasTry ? "exc" : "noexc")
+                                        + (progHasGo ? "_go" : "_nogo");
+            o << "#if __has_include(\"pch/" << pchName << ".h\")\n"
+                 "#include \"pch/" << pchName << ".h\"\n"
+                 "#else\n";
+            if (!progHasTry) o << "#define EKO_NO_EXCEPTIONS 1\n";
+            if (!progHasGo)  o << "#define EKO_NO_THREADS 1\n";
+            o << "#include <string>\n"
+                 "#include <vector>\n"
+                 "#include <map>\n"
+                 "#include <memory>\n"
+                 "#include <cmath>\n"
+                 "#include \"eko_runtime.h\"\n"
+                 "#endif\n\n";
 
             // 模块函数前向声明。放在最前面：模块之间可以互相调用，
             // 也可能被导入方的函数调用，单靠定义顺序排不开。
             for (const auto& m : nb.modules) {
                 for (auto* f : m.funcs) {
-                    o << "EkoValue " << m.prefix << f->name << "(";
+                    auto sigIt = nb.funcSigs_.find(m.prefix + f->name);
+                    const FuncSig* sig = sigIt != nb.funcSigs_.end() ? &sigIt->second : nullptr;
+                    o << (sig ? cppKind(sig->ret) : "EkoValue") << " " << m.prefix << f->name << "(";
                     for (size_t i = 0; i < f->params.size(); ++i) {
                         if (i) o << ", ";
-                        o << "EkoValue " << f->params[i];
+                        o << (sig ? cppKind(sig->params[i]) : "EkoValue") << " " << f->params[i];
                     }
                     o << ");\n";
                 }
@@ -166,8 +264,17 @@ public:
             // 前向声明，支持函数互相递归调用
             for (auto* f : funcs) {
                 // 与函数定义保持同一套改名规则，否则这里会声明出 EkoValue main();
-                o << "EkoValue " << (f == userMain ? std::string("eko_main") : f->name) << "(";
-                for (size_t i = 0; i < f->params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << f->params[i]; }
+                auto sigIt = nb.funcSigs_.find(f->name);
+                auto cppIt = nb.funcCpp_.find(f);
+                const FuncSig* sig = (sigIt != nb.funcSigs_.end() &&
+                                      cppIt != nb.funcCpp_.end() &&
+                                      cppIt->second == f->name) ? &sigIt->second : nullptr;
+                o << (sig ? cppKind(sig->ret) : "EkoValue") << " "
+                  << (f == userMain ? std::string("eko_main") : f->name) << "(";
+                for (size_t i = 0; i < f->params.size(); ++i) {
+                    if (i) o << ", ";
+                    o << (sig ? cppKind(sig->params[i]) : "EkoValue") << " " << f->params[i];
+                }
                 o << ");\n";
             }
             // 类方法前向声明（与 VM 对齐：方法以 ClassName_method 注册为全局函数）
@@ -216,9 +323,46 @@ public:
                             globals.insert(v->name);
                 }
             }
+            // 计算「可安全特化为裸数值的顶层全局」：从未出现在任何函数 /
+            // lambda 体内的全局。它们只被顶层脚本使用，函数层不碰，所以把
+            // 声明/使用改成 long long/double 不会与任何函数的 EkoValue 冲突。
+            {
+                std::set<std::string> funcRefs;
+                static const std::set<std::string> pre = {
+                    "abs", "min", "max", "clamp", "sign", "floor", "ceil", "trunc", "round"};
+                for (size_t i = 0; i < toks.size(); ++i) {
+                    if (toks[i].kind != TokenKind::FUNC) continue;
+                    size_t nm = i + 1;
+                    if (nm < toks.size() && toks[nm].kind == TokenKind::IDENTIFIER &&
+                        pre.count(toks[nm].text)) {
+                        continue;   // prelude 函数：局部量名不应误伤用户全局名
+                    }
+                    size_t k = nm;
+                    while (k < toks.size() && toks[k].kind != TokenKind::LBRACE) ++k;
+                    if (k >= toks.size()) continue;
+                    int depth = 1;
+                    for (++k; k < toks.size() && depth > 0; ++k) {
+                        if (toks[k].kind == TokenKind::LBRACE) ++depth;
+                        else if (toks[k].kind == TokenKind::RBRACE) --depth;
+                        else if (toks[k].kind == TokenKind::IDENTIFIER)
+                            funcRefs.insert(toks[k].text);
+                    }
+                }
+                nb.specializedGlobals.clear();
+                for (const auto& g : globals)
+                    if (!funcRefs.count(g)) nb.specializedGlobals.insert(g);
+            }
+            nb.globals = globals;
+            nb.keepSpecialized_ = true;
+            if (!topStmts.empty()) nb.analyze(topStmts);
+            nb.keepSpecialized_ = false;
             if (!globals.empty()) {
-                o << "// 顶层全局量（对齐 VM 的全局表）\n";
-                for (const auto& g : globals) o << "EkoValue " << g << ";\n";
+                o << "// 顶层全局量（对齐 VM 的全局表；可证明的数值全局走裸类型）\n";
+                for (const auto& g : globals) {
+                    if (nb.intVars.count(g))        o << "long long " << g << ";\n";
+                    else if (nb.floatVars.count(g)) o << "double " << g << ";\n";
+                    else                            o << "EkoValue " << g << ";\n";
+                }
                 o << "\n";
             }
             // 模块全局量同理，声明成带前缀的文件作用域 EkoValue。
@@ -241,9 +385,9 @@ public:
                 nb.currentAlias = m.alias;
                 nb.globals = g;
                 for (auto* f : m.funcs) {
-                    nb.setParams(f->params);
-                    nb.analyze(f->body->statements);
                     std::string full = m.prefix + f->name;
+                    nb.setParams(f->params, full);
+                    nb.analyze(f->body->statements);
                     o << nb.emitFuncDef(*f, &full);
                 }
                 nb.currentAlias = savedAlias;
@@ -251,7 +395,7 @@ public:
             }
 
             for (auto* f : funcs) {
-                nb.setParams(f->params);
+                nb.setParams(f->params, f->name);
                 nb.analyze(f->body->statements);
                 if (f == userMain) {
                     std::string renamed = "eko_main";
@@ -316,7 +460,7 @@ public:
             //     terminate called after throwing an instance of 'std::runtime_error'
             // 外加 abort 的非零退出码 —— 和 VM 完全对不上，差分测试直接炸。
             // 所以这里把异常转成同样的「stderr 一行 + 退出码 0」。
-            o << "    try {\n";
+            if (progHasTry) o << "    try {\n";
             // 方法注册要先于**任何**用户代码（包括模块顶层初始化）：模块顶层
             // 里就可能 `C().M()`，那时表还没填就找不到方法了。
             if (classCount > 0) o << "    __eko_register_methods();\n";
@@ -352,23 +496,51 @@ public:
             // 源码显式调用。早先这里在入口补一次 eko_main()，导致 main 被
             // 多调一遍（test_sample 打印两次 10 而 VM 只打印一次）。
             nb.setParams({});
+            nb.keepSpecialized_ = true;
             nb.analyze(topStmts);
+            nb.keepSpecialized_ = false;
             for (auto* s : topStmts) o << nb.emitStmt(*s, 1);
             // `go` 起的是真线程（见 eko_runtime.h 的协程运行时）。main 返回
             // 之前必须 drain，否则进程会在协程跑到一半时退出，表现为「输出
             // 少一半」。对应 VM 侧的 waitAllDone()。
             o << "    eko_join_all();\n";
+            if (progHasTry) {
             o << "    } catch (const EkoPanic& p) {\n";
             // 必须排在下面那个 catch(std::exception&) **之前**：EkoPanic 是它的
             // 基类，反了就永远走不到。单独一个分支是为了退出码 ——
-            // panic 的正确退出码是 1（与 VM 的 main.cpp 错误分支一致），
-            // 而「方法找不到」那类运行期错误实测两端都是 0。
+            // panic 的正确退出码是 1（与 VM 的 main.cpp 错误分支一致）。
+            //
+            // ⚠ 这一段原来写着「而『方法找不到』那类运行期错误实测两端都是 0」。
+            //   那句在 2026-10-06 **已经不成立**：那是 VM 与 native 共同的缺陷
+            //   （诊断打了、退出码却是 0），两端都已修成 1。若留着这句，
+            //   下一个人会拿它当「有意为之」的依据。
             // p.what() 自带 `错误 [0:0]: panic: ` 前缀，与 VM 逐字节相同。
-            o << "        std::cerr << p.what() << std::endl;\n";
+            o << "        std::fprintf(stderr, \"错误 [%d:%d]: \", eko_cur_line(), eko_cur_col()); std::fputs(p.what(), stderr); std::fputc('\\n', stderr);\n";
             o << "        return 1;\n";
             o << "    } catch (const std::exception& ex) {\n";
-            o << "        std::cerr << ex.what() << std::endl;\n";
+            o << "        std::fprintf(stderr, \"错误 [%d:%d]: \", eko_cur_line(), eko_cur_col()); std::fputs(ex.what(), stderr); std::fputc('\\n', stderr);\n";
+            // 2026-10-06：这一支原来只打诊断、然后掉到下面的 `return 0` ——
+            // 与 VM 侧同一个缺陷（「诊断说了失败，退出码说成功」）。
+            //
+            // 实测（test/verify_errcode.py 第 1 层，VM 已修 / native 未修时
+            // 恰好剩下这 5 条）：这 5 个形态 native rc 全是 0
+            //   x := 5\nprint(x(1))       变量被调用
+            //   x := nil\nprint(x())      nil 被调用
+            //   x := 5\nprint(x.nope())   方法缺失（int / array / map 三种接收者）
+            // ⇒ 脚本与 CI 会把失败当成功。
+            //
+            // 为什么必须两端一起改：上面那个 catch 的注释（原本写着
+            // 「而『方法找不到』那类运行期错误实测两端都是 0」）说明这个
+            // return 0 是**为了和 VM 对齐**才写的。VM 那边现在修成 1，
+            // 这里不跟着改，两端就分歧了 —— 而差分测试的价值正在于两端一致。
+            //
+            // 为什么不按异常类型再细分：能走到这一支的都是 eko 运行期往上抛的
+            // （eko_runtime.h 的 eko_call_value、eko_dispatch_method 等），
+            // 而 std::bad_alloc 之类同样该以非 0 退出。
+            // EkoPanic 在上面那个 catch 里已经先被摘走（基类必须在后）。
+            o << "        return 1;\n";
             o << "    }\n";
+            }
             o << "    return 0;\n}\n";
 
             std::ofstream out(cppPath);
@@ -395,6 +567,7 @@ private:
         std::map<std::string, std::string> alias;
     };
     std::string srcDir;                              // 被编译 .eko 所在目录，解析 import 用
+    std::string srcFile_;                            // 被编译 .eko 的文件名，用于 #line 行列映射
     std::vector<LoadedModule> modules;               // 依赖序：被依赖者在前
     std::map<std::string, std::string> modulePrefix; // 模块名 → C++ 前缀
     std::map<std::string, std::string> currentAlias; // 源码名 → C++ 名（仅发射模块代码时非空）
@@ -607,6 +780,13 @@ private:
     }
 
     std::set<std::string> numVars;   // 可证明「永远是数值」的变量名
+    // 可安全特化为裸数值的顶层全局（从未出现在任何函数 / lambda 体内）。
+    // 它们只被顶层脚本使用，函数层不碰，所以声明/使用改成 long long/double
+    // 不会与任何函数的 EkoValue 冲突。见 generate() 里的 funcRefs 计算。
+    std::set<std::string> specializedGlobals;
+    // 仅顶层 analyze() 时置 true：让可特化全局留在数值集合里；函数 analyze()
+    // 必须为 false，否则函数内与全局同名的**局部量**会被误当成全局特化。
+    bool keepSpecialized_ = false;
     std::set<std::string> intVars;   // 其中可证明「永远是 int」的（可走 long long 特化）
     std::set<std::string> floatVars; // 其中可证明「永远是 float」的（可走 double 特化）
     // 缺陷五（2026-10-03）：`:=` 名字的 C++ 作用域栈。
@@ -620,6 +800,7 @@ private:
     //     否则 `if(c){v:=1} else {v:=2}` 的 else 会把 v 当已声明而发赋值。
     // 作用域里的名字只增不减（C++ 声明可见到作用域结束）。
     std::vector<std::set<std::string>> varScopes;
+    int funcBodyDepth_ = 0;   // >0 表示在函数/lambda 体内（见 FuncDepthGuard）
     std::set<std::string> globals;   // 顶层 var：已声明为文件作用域的 EkoValue，
                                      // 这里只用来避免 main 里重复声明
     // 临时量名字的唯一序号。同一作用域里可以有多条多变量声明（每条都要一个
@@ -697,7 +878,15 @@ private:
         }
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(e))
             return num.count(v->name) > 0;
-        return false; // 函数调用：emitExprRaw 一律返回 VALUE
+        // 返回类型已特化为数值的函数调用，按数值表达式算（emitExprRaw 对
+        // 这类调用返回 EmitRes::NUM，两边必须一致）。
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                auto it = retKindMap().find(ve->name);
+                if (it != retKindMap().end()) return true;
+            }
+        }
+        return false; // 其它函数调用：emitExprRaw 一律返回 VALUE
     }
 
     // ─────────────────── 局部 int / float 细粒度推断 ───────────────────
@@ -732,7 +921,13 @@ private:
         }
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(e))
             return ints.count(v->name) > 0;
-        return false; // 函数调用在 codegen 里装箱，同 isNumExpr 的理由
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                auto it = retKindMap().find(ve->name);
+                if (it != retKindMap().end()) return it->second == K_INT;
+            }
+        }
+        return false; // 未特化的函数调用在 codegen 里装箱
     }
 
     static bool isFloatExpr(const ast::Expr* e, const std::set<std::string>& ints,
@@ -754,6 +949,12 @@ private:
         }
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(e))
             return floats.count(v->name) > 0;
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                auto it = retKindMap().find(ve->name);
+                if (it != retKindMap().end()) return it->second == K_FLOAT;
+            }
+        }
         return false;
     }
 
@@ -893,17 +1094,35 @@ private:
         // 声明走 EkoValue 分支、使用却按 long long 发射，生成
         // `EkoValue x = eko_sub(...); if ((x) < (0LL))`，直接编译失败。
         std::set<std::string> candidates = candidatesIn;
-        for (const auto& g : globals) candidates.erase(g);
-        for (const auto& p : params)  candidates.erase(p);
+        for (const auto& g : globals) if (!(keepSpecialized_ && specializedGlobals.count(g))) candidates.erase(g);
+        // 形参：被特化的留在候选里（并在下面按 kind 分到 int/float），
+        // 其余形参在生成的 C++ 里是 EkoValue，必须从候选里剔掉。
+        for (const auto& p : params) if (!currentParamKinds_.count(p)) candidates.erase(p);
+
+        // 特化形参按 kind 预先从「另一个 kind 的候选集」里剔除，
+        // 否则 `long long n` 会被 solveKind 当成候选 float 或反之。
+        std::set<std::string> intCand = candidates, floatCand = candidates;
+        for (const auto& kv : currentParamKinds_) {
+            if (kv.second == K_INT) floatCand.erase(kv.first);
+            else if (kv.second == K_FLOAT) intCand.erase(kv.first);
+        }
 
         numVars = solveNum(defs, candidates);
-        intVars = solveKind(defs, candidates, {}, true);
-        floatVars = solveKind(defs, numVars, {}, false);
+        intVars = solveKind(defs, intCand, {}, true);
+        floatVars = solveKind(defs, floatCand, {}, false);
         // 一个变量不能同时是 int 和 float（那种情况必然是推断不严谨），保守起见
         // 从 float 里剔除已在 int 中的。
         for (const auto& n : intVars) floatVars.erase(n);
-        for (const auto& g : globals) { intVars.erase(g); floatVars.erase(g); numVars.erase(g); }
-        for (const auto& p : params)  { intVars.erase(p); floatVars.erase(p); numVars.erase(p); }
+        for (const auto& g : globals) if (!(keepSpecialized_ && specializedGlobals.count(g))) { intVars.erase(g); floatVars.erase(g); numVars.erase(g); }
+        for (const auto& p : params) if (!currentParamKinds_.count(p)) { intVars.erase(p); floatVars.erase(p); numVars.erase(p); }
+        // 特化形参是**类型事实**（签名已经这么发了），不受不动点影响，强制保留。
+        for (const auto& kv : currentParamKinds_) {
+            if (kv.second == K_INT) {
+                intVars.insert(kv.first); numVars.insert(kv.first); floatVars.erase(kv.first);
+            } else if (kv.second == K_FLOAT) {
+                floatVars.insert(kv.first); numVars.insert(kv.first); intVars.erase(kv.first);
+            }
+        }
     }
     // 兼容旧调用点：没有形参信息时也要能跑
     void analyze(const std::vector<std::pair<std::string, const ast::Expr*>>& defs,
@@ -929,13 +1148,495 @@ private:
     // EkoValue，赋 long long 编译不过。
     void demoteGlobals() {
         for (const auto& g : globals) {
+            if (specializedGlobals.count(g)) continue;
             intVars.erase(g); floatVars.erase(g); numVars.erase(g);
         }
     }
-    // 供 generate() 在每个函数分析前设置形参名
-    void setParams(const std::vector<std::string>& ps) {
+    // ── 过程间签名特化：形参 / 返回去装箱 ─────────────────────────────
+    //
+    // 背景：`func fib(n) { ... }` 以前一律发成 `EkoValue fib(EkoValue n)`，
+    // 每次比较/加减都走 `eko_lt` / `eko_add` 的 tag 分派（实测比等价的 C
+    // 慢 2.4×）。这里在发射前做一次**程序级**的 kind 推断：凡所有调用点都
+    // 传数值、且形参从未被赋非数值的函数，形参特化成 `long long` / `double`，
+    // 返回类型同理。
+    //
+    // 判断标准是保守的：任何一处证明不了就退回全装箱（与 VM 逐字节一致）。
+    enum { K_NONNUM = 0, K_INT = 1, K_FLOAT = 2 };
+    static const char* cppKind(int k) {
+        return k == K_INT ? "long long" : (k == K_FLOAT ? "double" : "EkoValue");
+    }
+    struct FuncSig {
+        std::vector<int> params;   // 每个形参的 kind
+        int ret = K_NONNUM;
+        bool specialized = false;
+    };
+    std::map<std::string, FuncSig> funcSigs_;          // C++ 名 → 签名
+    std::map<std::string, const ast::FuncStmt*> progFunc_;  // C++ 名 → 函数节点
+    std::map<const ast::FuncStmt*, std::string> funcCpp_;   // 函数节点 → C++ 名
+    // 每个函数体里声明的名字（形参 + var/:= /range 变量）。用来判断
+    // `fib(...)` 里的 fib 是不是被同名局部量遮住。
+    std::map<const ast::FuncStmt*, std::set<std::string>> localNames_;
+    // 已特化返回 kind。isIntExpr / isFloatExpr / isNumExpr 要查它，才能把
+    // `fib(n-1) + fib(n-2)` 这种调用当数值表达式。
+    static std::map<std::string, int>& retKindMap() {
+        static std::map<std::string, int> m;
+        return m;
+    }
+    // 当前正在发射的函数的形参 kind / 返回 kind。analyze() 与 emit 都读它。
+    std::map<std::string, int> currentParamKinds_;
+    int currentRetKind_ = K_NONNUM;
+
+    // 供 generate() 在每个函数分析前设置形参名。fname 非空时顺带挂上
+    // 该函数已推断出的形参 kind（仅顶层函数；模块函数 / 类方法传空）。
+    void setParams(const std::vector<std::string>& ps, const std::string& fname = "") {
         params.clear();
         params.insert(ps.begin(), ps.end());
+        currentParamKinds_.clear();
+        currentRetKind_ = K_NONNUM;
+        auto it = funcSigs_.find(fname);
+        if (it == funcSigs_.end() || !it->second.specialized) return;
+        currentRetKind_ = it->second.ret;
+        for (size_t i = 0; i < ps.size() && i < it->second.params.size(); ++i)
+            if (it->second.params[i] != K_NONNUM)
+                currentParamKinds_[ps[i]] = it->second.params[i];
+    }
+
+    // ── 签名推断（过程间）──────────────────────────────────────────
+    //
+    // 跑在**任何**发射之前（generate() 里、前向声明之前）。覆盖本 TU 里
+    // 所有用户函数：顶层函数用源码名做 C++ 名，模块函数用 `模块前缀+名`
+    // （math__add），类方法不参与。
+    struct SigSite {
+        const ast::FuncStmt* callee = nullptr;
+        std::vector<const ast::Expr*> args;
+        const ast::FuncStmt* caller = nullptr;
+    };
+    struct SigFn {
+        std::vector<const ast::Expr*> returns;
+        bool hasBareReturn = false;
+        std::vector<std::pair<std::string, const ast::Expr*>> assigns;
+        bool usable = true;
+    };
+    std::map<const ast::FuncStmt*, SigFn> sigFn_;
+    std::vector<SigSite> sigSites_;
+    // 函数节点 → 它所在单元的源码名→C++ 名 映射（模块体非空；顶层为 nullptr）。
+    std::map<const ast::FuncStmt*, const std::map<std::string, std::string>*> funcAlias_;
+    // 扫描期当前单元的重命名表（模块体非空）。scanExpr/scanStmt 递归很深，
+    // 用成员比给每个递归点加参数干净。
+    const std::map<std::string, std::string>* scanAlias_ = nullptr;
+
+    // 把被调表达式解析成「本 TU 里真实的函数节点」。解析不到（内建、函数值、
+    // 被局部量遮住、非本 TU 函数）返回 nullptr。
+    const ast::FuncStmt* resolveCallee(const ast::Expr* callee, const ast::FuncStmt* ctx,
+                                       const std::map<std::string, std::string>* alias) const {
+        if (auto* ve = dynamic_cast<const ast::VariableExpr*>(callee)) {
+            auto ln = localNames_.find(ctx);
+            if (ctx && ln != localNames_.end() && ln->second.count(ve->name)) return nullptr;
+            std::string cpp = ve->name;
+            if (alias) { auto ai = alias->find(ve->name); if (ai != alias->end()) cpp = ai->second; }
+            auto pf = progFunc_.find(cpp);
+            return pf != progFunc_.end() ? pf->second : nullptr;
+        }
+        if (auto* me = dynamic_cast<const ast::MemberExpr*>(callee)) {
+            if (auto* rv = dynamic_cast<const ast::VariableExpr*>(me->object.get())) {
+                auto mp = modulePrefix.find(rv->name);
+                if (mp != modulePrefix.end()) {
+                    auto pf = progFunc_.find(mp->second + me->member);
+                    if (pf != progFunc_.end()) return pf->second;
+                }
+            }
+            return nullptr;
+        }
+        return nullptr;
+    }
+    const std::map<std::string, std::string>* aliasOf(const ast::FuncStmt* ctx) const {
+        auto it = funcAlias_.find(ctx);
+        return it != funcAlias_.end() ? it->second : nullptr;
+    }
+
+    // 函数体（不含嵌套函数体）里声明的全部名字。
+    static void collectLocalNamesIn(const ast::Stmt* s, std::set<std::string>& out) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) { out.insert(v->name); return; }
+        if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) {
+            out.insert(sv->names.begin(), sv->names.end()); return;
+        }
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s)) {
+            if (!r->keyVar.empty()) out.insert(r->keyVar);
+            if (!r->valueVar.empty()) out.insert(r->valueVar);
+            collectLocalNamesIn(r->body.get(), out);
+            return;
+        }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& x : b->statements) collectLocalNamesIn(x.get(), out);
+            return;
+        }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            collectLocalNamesIn(i->init.get(), out);
+            collectLocalNamesIn(i->thenBranch.get(), out);
+            collectLocalNamesIn(i->elseBranch.get(), out);
+            return;
+        }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) { collectLocalNamesIn(w->body.get(), out); return; }
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            collectLocalNamesIn(f->initializer.get(), out);
+            collectLocalNamesIn(f->body.get(), out);
+            return;
+        }
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            for (auto& c : sw->cases) collectLocalNamesIn(c.body.get(), out);
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TryStmt*>(s)) {
+            collectLocalNamesIn(t->tryBlock.get(), out);
+            collectLocalNamesIn(t->catchBlock.get(), out);
+            return;
+        }
+        // FuncStmt（嵌套）/ ClassStmt：新作用域，不算本帧声明
+    }
+
+    // 语句是否**必然**返回。特化返回类型必须保证没有可达的「落空」路径，
+    // 否则 VM 返回 nil、native 返回 0，两端分歧。
+    static bool definitelyReturns(const ast::Stmt* s) {
+        if (!s) return false;
+        if (dynamic_cast<const ast::ReturnStmt*>(s)) return true;
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s))
+            return !b->statements.empty() && definitelyReturns(b->statements.back().get());
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s))
+            return i->thenBranch && i->elseBranch &&
+                   definitelyReturns(i->thenBranch.get()) && definitelyReturns(i->elseBranch.get());
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            bool hasDefault = false;
+            for (auto& c : sw->cases) {
+                if (!c.value) hasDefault = true;
+                if (!c.body || !definitelyReturns(c.body.get())) return false;
+            }
+            return hasDefault && !sw->cases.empty();
+        }
+        return false;
+    }
+
+    // 一个表达式在 ctx 这个函数上下文里的 kind。ctx 为空 = 顶层。
+    int kindOf(const ast::Expr* e, const ast::FuncStmt* ctx) const {
+        if (!e) return K_NONNUM;
+        if (auto* l = dynamic_cast<const ast::LiteralExpr*>(e)) {
+            if (l->type == ast::LiteralExpr::Type::INT) return K_INT;
+            if (l->type == ast::LiteralExpr::Type::FLOAT) return K_FLOAT;
+            return K_NONNUM;
+        }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return u->op == "-" ? kindOf(u->operand.get(), ctx) : K_NONNUM;
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            static const std::set<std::string> arith = {"+","-","*","/"};
+            if (b->op == "%") {
+                int kl = kindOf(b->left.get(), ctx), kr = kindOf(b->right.get(), ctx);
+                return (kl == K_INT && kr == K_INT) ? K_INT : K_NONNUM;
+            }
+            if (arith.count(b->op)) {
+                int kl = kindOf(b->left.get(), ctx), kr = kindOf(b->right.get(), ctx);
+                if (kl == K_NONNUM || kr == K_NONNUM) return K_NONNUM;
+                if (kl == K_FLOAT || kr == K_FLOAT) return K_FLOAT;
+                return K_INT;
+            }
+            return K_NONNUM;
+        }
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e)) {
+            int a = kindOf(t->thenE.get(), ctx), b = kindOf(t->elseE.get(), ctx);
+            return (a == b) ? a : K_NONNUM;
+        }
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e)) {
+            if (!ctx) return K_NONNUM;   // 顶层全局量：保守
+            auto ci = funcCpp_.find(ctx);
+            if (ci == funcCpp_.end()) return K_NONNUM;
+            // 被标成不可特化（被当值用 / 含闭包 / 被 go|defer 调）的函数，
+            // 形参实际仍是 EkoValue，不能拿来当类型依据。
+            auto sf = sigFn_.find(ctx);
+            if (sf == sigFn_.end() || !sf->second.usable) return K_NONNUM;
+            auto it = funcSigs_.find(ci->second);
+            if (it == funcSigs_.end()) return K_NONNUM;
+            for (size_t i = 0; i < ctx->params.size(); ++i)
+                if (ctx->params[i] == v->name) return it->second.params[i];
+            return K_NONNUM;   // 局部量：不做推断（保守，只损失机会）
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            const ast::FuncStmt* target = resolveCallee(c->callee.get(), ctx, aliasOf(ctx));
+            if (target) {
+                auto ci = funcCpp_.find(target);
+                if (ci != funcCpp_.end()) {
+                    auto it = funcSigs_.find(ci->second);
+                    if (it != funcSigs_.end() && it->second.specialized)
+                        return it->second.ret;
+                }
+            }
+            return K_NONNUM;
+        }
+        return K_NONNUM;
+    }
+
+    void syncRetKinds() {
+        auto& m = retKindMap();
+        m.clear();
+        for (const auto& kv : funcSigs_)
+            if (kv.second.specialized && kv.second.ret != K_NONNUM)
+                m[kv.first] = kv.second.ret;
+    }
+
+    // 扫描：收集调用点 / return / 形参赋值，并标出「被当值用」等不可特化情形。
+    void scanExpr(const ast::Expr* e, const ast::FuncStmt* ctx) {
+        if (!e) return;
+        if (dynamic_cast<const ast::LiteralExpr*>(e)) return;
+        if (dynamic_cast<const ast::TypeExpr*>(e)) return;
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e)) {
+            std::string cpp = v->name;
+            if (scanAlias_) { auto ai = scanAlias_->find(v->name); if (ai != scanAlias_->end()) cpp = ai->second; }
+            auto it = progFunc_.find(cpp);
+            if (it != progFunc_.end()) {
+                // 函数名出现在非被调位置 = 当值用 → 不能改签名（adapter 会类型不符）
+                auto sf = sigFn_.find(it->second);
+                if (sf != sigFn_.end()) sf->second.usable = false;
+            }
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::MemberExpr*>(e)) { scanExpr(m->object.get(), ctx); return; }
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) { scanExpr(ix->object.get(), ctx); scanExpr(ix->index.get(), ctx); return; }
+        if (auto* rc = dynamic_cast<const ast::RecvExpr*>(e)) { scanExpr(rc->channel.get(), ctx); return; }
+        if (auto* mc = dynamic_cast<const ast::MakeChanExpr*>(e)) { scanExpr(mc->capacity.get(), ctx); return; }
+        if (auto* sl = dynamic_cast<const ast::SliceExpr*>(e)) { scanExpr(sl->object.get(), ctx); scanExpr(sl->low.get(), ctx); scanExpr(sl->high.get(), ctx); return; }
+        if (auto* id = dynamic_cast<const ast::IncDecrExpr*>(e)) { scanExpr(id->target.get(), ctx); return; }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) { scanExpr(u->operand.get(), ctx); return; }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) { scanExpr(b->left.get(), ctx); scanExpr(b->right.get(), ctx); return; }
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) {
+            if (ctx) {
+                auto sf = sigFn_.find(ctx);
+                if (sf != sigFn_.end())
+                    if (auto* tv = dynamic_cast<const ast::VariableExpr*>(a->target.get()))
+                        sf->second.assigns.push_back({tv->name, a->value.get()});
+            }
+            scanExpr(a->target.get(), ctx);
+            scanExpr(a->value.get(), ctx);
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e)) { scanExpr(t->cond.get(), ctx); scanExpr(t->thenE.get(), ctx); scanExpr(t->elseE.get(), ctx); return; }
+        if (auto* mp = dynamic_cast<const ast::MapExpr*>(e)) { for (auto& kv : mp->entries) { scanExpr(kv.first.get(), ctx); scanExpr(kv.second.get(), ctx); } return; }
+        if (auto* ls = dynamic_cast<const ast::ListExpr*>(e)) { for (auto& el : ls->elements) scanExpr(el.get(), ctx); return; }
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+            // lambda 是 `[&]` 按引用捕获的另一个帧。外层函数一律不特化
+            // （形参可能被捕获并按 EkoValue 写回），lambda 体内的调用照常扫，
+            // 以便把它们算作「传 EkoValue 的调用点」。
+            if (ctx) { auto sf = sigFn_.find(ctx); if (sf != sigFn_.end()) sf->second.usable = false; }
+            if (lam->body) scanStmt(lam->body.get(), nullptr);
+            return;
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            const ast::FuncStmt* target = resolveCallee(c->callee.get(), ctx, scanAlias_);
+            if (target) {
+                auto sf = sigFn_.find(target);
+                if (sf != sigFn_.end()) {
+                    if (c->arguments.size() != target->params.size())
+                        sf->second.usable = false;
+                    else {
+                        SigSite site;
+                        site.callee = target;
+                        site.caller = ctx;
+                        for (auto& a : c->arguments) site.args.push_back(a.get());
+                        sigSites_.push_back(std::move(site));
+                    }
+                }
+            } else {
+                // 被局部量遮住的同名变量不是对函数的调用，别把它当函数值
+                // 标成「不可特化」。
+                bool shadowedVar = false;
+                if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                    auto ln = localNames_.find(ctx);
+                    shadowedVar = ctx && ln != localNames_.end() && ln->second.count(ve->name);
+                }
+                if (!shadowedVar) scanExpr(c->callee.get(), ctx);
+            }
+            for (auto& a : c->arguments) scanExpr(a.get(), ctx);
+            return;
+        }
+    }
+
+    void scanStmt(const ast::Stmt* s, const ast::FuncStmt* ctx) {
+        if (!s) return;
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) { for (auto& x : b->statements) scanStmt(x.get(), ctx); return; }
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) { scanExpr(es->expression.get(), ctx); return; }
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) { scanExpr(v->initializer.get(), ctx); return; }
+        if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) { for (auto& e : sv->values) scanExpr(e.get(), ctx); return; }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) { scanStmt(i->init.get(), ctx); scanExpr(i->condition.get(), ctx); scanStmt(i->thenBranch.get(), ctx); scanStmt(i->elseBranch.get(), ctx); return; }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) { scanExpr(w->condition.get(), ctx); scanStmt(w->body.get(), ctx); return; }
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) { scanStmt(f->initializer.get(), ctx); scanExpr(f->condition.get(), ctx); scanExpr(f->increment.get(), ctx); scanStmt(f->body.get(), ctx); return; }
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s)) { scanExpr(r->collection.get(), ctx); scanStmt(r->body.get(), ctx); return; }
+        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            if (ctx) {
+                auto sf = sigFn_.find(ctx);
+                if (sf != sigFn_.end()) {
+                    if (!rs->value) sf->second.hasBareReturn = true;
+                    else sf->second.returns.push_back(rs->value.get());
+                }
+            }
+            scanExpr(rs->value.get(), ctx);
+            return;
+        }
+        if (auto* g = dynamic_cast<const ast::GoStmt*>(s)) {
+            // go 的实参在发射器里先落到 `EkoValue __goN` 临时量、再按 EkoValue
+            // 直接拼调用（见 emitGoDeferCall），与特化签名不兼容 —— 被 go
+            // 调用的函数保持装箱。
+            if (auto* c = dynamic_cast<const ast::CallExpr*>(g->call.get()))
+                if (auto* target = resolveCallee(c->callee.get(), ctx, scanAlias_))
+                    { auto sf = sigFn_.find(target); if (sf != sigFn_.end()) sf->second.usable = false; }
+            scanExpr(g->call.get(), ctx); return;
+        }
+        if (auto* d = dynamic_cast<const ast::DeferStmt*>(s)) {
+            if (auto* c = dynamic_cast<const ast::CallExpr*>(d->call.get()))
+                if (auto* target = resolveCallee(c->callee.get(), ctx, scanAlias_))
+                    { auto sf = sigFn_.find(target); if (sf != sigFn_.end()) sf->second.usable = false; }
+            scanExpr(d->call.get(), ctx); return;
+        }
+        if (auto* sn = dynamic_cast<const ast::SendStmt*>(s)) { scanExpr(sn->channel.get(), ctx); scanExpr(sn->value.get(), ctx); return; }
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) { scanExpr(sw->discriminant.get(), ctx); for (auto& c : sw->cases) { scanExpr(c.value.get(), ctx); scanStmt(c.body.get(), ctx); } return; }
+        if (auto* t = dynamic_cast<const ast::TryStmt*>(s)) { scanStmt(t->tryBlock.get(), ctx); scanStmt(t->catchBlock.get(), ctx); return; }
+        if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(s)) { for (auto& a : cs->arguments) scanExpr(a.get(), ctx); return; }
+        if (auto* fn = dynamic_cast<const ast::FuncStmt*>(s)) {
+            // 嵌套函数：新帧，[&] 捕获外层形参 → 外层一律不特化。
+            if (ctx) { auto sf = sigFn_.find(ctx); if (sf != sigFn_.end()) sf->second.usable = false; }
+            scanStmt(fn->body.get(), fn);
+            return;
+        }
+        if (auto* cl = dynamic_cast<const ast::ClassStmt*>(s)) {
+            for (auto& x : cl->body->statements) scanStmt(x.get(), nullptr);  // 方法：ctx 不是 prog 函数
+            return;
+        }
+        // StructStmt / Break / Continue / Import / Export：无子表达式
+    }
+
+    void planFuncSigs(const std::vector<ast::FuncStmt*>& funcs,
+                      const std::vector<ast::Stmt*>& topStmts,
+                      const std::vector<LoadedModule>& mods) {
+        retKindMap().clear();
+        funcSigs_.clear();
+        progFunc_.clear();
+        funcCpp_.clear();
+        localNames_.clear();
+        sigFn_.clear();
+        sigSites_.clear();
+        funcAlias_.clear();
+        scanAlias_ = nullptr;
+        // 前置数学库里的函数名和 C/C++ 标准库重名（abs/floor/ceil/round…）。
+        // 特化成 `long long abs(long long)` 会与 <cstdlib> 里的 std::abs 冲突，
+        // 所以这些函数保持装箱签名，不做特化。
+        static const std::set<std::string> prelude = {
+            "abs", "min", "max", "clamp", "sign", "floor", "ceil", "trunc", "round"};
+        for (auto* f : funcs) {
+            if (f->name == "main") continue;   // 定义时改名 eko_main，签名改动易漏
+            if (prelude.count(f->name)) continue;
+            progFunc_[f->name] = f;
+            funcCpp_[f] = f->name;
+            sigFn_[f].usable = true;
+        }
+        // 模块函数：C++ 名 = 前缀 + 源码名（math__add）。模块体内的裸名
+        // 靠模块自己的 alias 表解析，所以键不能再用源码名。
+        for (const auto& m : mods) {
+            for (auto* f : m.funcs) {
+                std::string cpp = m.prefix + f->name;
+                progFunc_[cpp] = f;
+                funcCpp_[f] = cpp;
+                sigFn_[f].usable = true;
+                funcAlias_[f] = &m.alias;
+            }
+        }
+        // 所有函数体都要登记局部名、都要扫描调用点 —— 包括 main、前置函数
+        // 与模块函数。漏扫 main 的后果实测过：main 里 createShape("circle")
+        // 的字符串实参没被看见，形参停在乐观的 int，调用点 `.asInt()` 把
+        // 字符串变成 0，switch 全部落到 default（test_factory）。
+        for (auto* f : funcs) collectLocalNamesIn(f->body.get(), localNames_[f]);
+        for (const auto& m : mods)
+            for (auto* f : m.funcs) collectLocalNamesIn(f->body.get(), localNames_[f]);
+
+        for (auto* f : funcs) scanStmt(f->body.get(), f);
+        for (auto* s : topStmts) scanStmt(s, nullptr);
+        for (const auto& m : mods) {
+            scanAlias_ = &m.alias;
+            for (auto* f : m.funcs) scanStmt(f->body.get(), f);
+            for (auto* s : m.topStmts) scanStmt(s, nullptr);
+        }
+        scanAlias_ = nullptr;
+
+        for (const auto& kv : funcCpp_) {
+            const ast::FuncStmt* f = kv.first;
+            FuncSig sig;
+            sig.params.assign(f->params.size(), K_INT);
+            sig.ret = sigFn_[f].hasBareReturn ? K_NONNUM : K_INT;
+            sig.specialized = true;
+            funcSigs_[kv.second] = sig;
+        }
+        bool changed = true;
+        int guard = 0;
+        std::set<std::string> called;
+        for (const auto& s : sigSites_) called.insert(funcCpp_[s.callee]);
+        while (changed && guard++ < 200) {
+            changed = false;
+            syncRetKinds();
+            // 没有任何调用点的函数：形参类型无从证明（可能是死代码/入口），
+            // 全部降级，避免乐观的 int 经形参传播到别的函数。
+            for (auto& kv : funcSigs_) {
+                if (!kv.second.specialized || called.count(kv.first)) continue;
+                for (int& k : kv.second.params)
+                    if (k != K_NONNUM) { k = K_NONNUM; changed = true; }
+            }
+            for (const auto& site : sigSites_) {
+                auto it = funcSigs_.find(funcCpp_[site.callee]);
+                if (it == funcSigs_.end() || !it->second.specialized) continue;
+                FuncSig& sig = it->second;
+                for (size_t i = 0; i < site.args.size() && i < sig.params.size(); ++i) {
+                    int k = kindOf(site.args[i], site.caller);
+                    if (k == sig.params[i]) continue;
+                    // int 席位遇到 float → 提升为 float；其余不一致一律降级装箱。
+                    if (sig.params[i] == K_INT && k == K_FLOAT) sig.params[i] = K_FLOAT;
+                    else sig.params[i] = K_NONNUM;
+                    changed = true;
+                }
+            }
+            for (const auto& kv : sigFn_) {
+                const ast::FuncStmt* f = kv.first;
+                auto sit = funcSigs_.find(funcCpp_[f]);
+                if (sit == funcSigs_.end() || !sit->second.specialized) continue;
+                FuncSig& sig = sit->second;
+                for (const auto& as : kv.second.assigns) {
+                    for (size_t i = 0; i < f->params.size(); ++i) {
+                        if (f->params[i] != as.first) continue;
+                        if (sig.params[i] != K_NONNUM && kindOf(as.second, f) != sig.params[i]) {
+                            sig.params[i] = K_NONNUM;
+                            changed = true;
+                        }
+                    }
+                }
+                int r = K_INT;
+                if (kv.second.hasBareReturn || kv.second.returns.empty() ||
+                    !definitelyReturns(f->body.get())) {
+                    r = K_NONNUM;
+                } else {
+                    for (const ast::Expr* e : kv.second.returns) {
+                        int k = kindOf(e, f);
+                        if (k == K_NONNUM) { r = K_NONNUM; break; }
+                        if (k == K_FLOAT && r == K_INT) r = K_FLOAT;
+                        else if (k == K_INT && r == K_FLOAT) { r = K_NONNUM; break; }
+                    }
+                }
+                if (r != sig.ret) { sig.ret = r; changed = true; }
+            }
+        }
+        // 函数被当值用（adapter 按 EkoValue 拆参）→ 不能改签名。
+        for (const auto& kv : sigFn_)
+            if (!kv.second.usable) funcSigs_.erase(funcCpp_[kv.first]);
+        // 丢掉完全没特化的签名，发射侧用 count() 判断更简单。
+        for (auto it = funcSigs_.begin(); it != funcSigs_.end(); ) {
+            bool any = it->second.ret != K_NONNUM;
+            for (int k : it->second.params) if (k != K_NONNUM) any = true;
+            if (!any) it = funcSigs_.erase(it);
+            else ++it;
+        }
+        syncRetKinds();
     }
 
     // ---- 嵌套函数（闭包）→ lambda ----
@@ -966,6 +1667,13 @@ private:
             return usedAsValue(t->cond.get(), name, false) ||
                    usedAsValue(t->thenE.get(), name, false) ||
                    usedAsValue(t->elseE.get(), name, false);
+        // M1：lambda 体里的引用同样是「逃出定义它的栈帧」—— 外层的 `[&]`
+        // 捕获会被这个 lambda 的生命周期拖长，所以要看进去。
+        // 不加这一条：`func outer() { func g() { return 1 }  f := func() { return g }
+        //                       return f }` 里的 g 明明随 f 一起活着，却会被
+        // 判成未用而漏发定义，链接期报 undefined reference。
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e))
+            return lam->body && stmtEscapes(lam->body.get(), name);
         if (auto* a = dynamic_cast<const ast::AssignExpr*>(e))
             return usedAsValue(a->value.get(), name, false);
         if (auto* l = dynamic_cast<const ast::ListExpr*>(e)) {
@@ -1041,6 +1749,443 @@ private:
         return false;
     }
 
+    // 这个表达式里（**不含**它自己）有没有嵌套的函数字面量。
+    //
+    // 为什么需要它：emitNestedFunc 的 bodyEscapes 是按**名字**查逃逸的，名字来自
+    // FuncStmt。LambdaExpr 没有名字，所以那条路看不见它 —— 实测
+    //     adder := func(n) { return func(x) { return x + n } }
+    //     add5 := adder(5)
+    //     print(add5(1))
+    // VM 给 6（正确），native 静悄悄给 1（错）：内层 lambda 用 `[&]` 捕获外层
+    // lambda 的形参 `n`（一个栈上的 EkoValue），外层一返回内层就指向已死的栈。
+    // 这种 UB 不报编译错，只是答案错，所以必须在发射期挡住。
+    static bool exprHasClosure(const ast::Expr* e) {
+        if (!e) return false;
+        if (dynamic_cast<const ast::LambdaExpr*>(e)) return true;
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (exprHasClosure(c->callee.get())) return true;
+            for (auto& a : c->arguments)
+                if (exprHasClosure(a.get())) return true;
+            return false;
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+            return exprHasClosure(b->left.get()) || exprHasClosure(b->right.get());
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return exprHasClosure(u->operand.get());
+        if (auto* i = dynamic_cast<const ast::IndexExpr*>(e))
+            return exprHasClosure(i->object.get()) || exprHasClosure(i->index.get());
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e))
+            return exprHasClosure(t->cond.get()) || exprHasClosure(t->thenE.get()) ||
+                   exprHasClosure(t->elseE.get());
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e))
+            return exprHasClosure(a->target.get()) || exprHasClosure(a->value.get());
+        if (auto* l = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (auto& x : l->elements) if (exprHasClosure(x.get())) return true;
+            return false;
+        }
+        if (auto* m = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (auto& kv : m->entries)
+                if (exprHasClosure(kv.first.get()) || exprHasClosure(kv.second.get()))
+                    return true;
+            return false;
+        }
+        return false;
+    }
+
+    static bool bodyHasClosure(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        for (auto& s : stmts) if (stmtHasClosure(s.get())) return true;
+        return false;
+    }
+
+    static bool stmtHasClosure(const ast::Stmt* s) {
+        if (!s) return false;
+        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s))
+            return exprHasClosure(r->value.get());
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(s))
+            return exprHasClosure(es->expression.get());
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s))
+            return exprHasClosure(v->initializer.get());
+        if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) {
+            for (auto& val : sv->values) if (exprHasClosure(val.get())) return true;
+            return false;
+        }
+        if (auto* c = dynamic_cast<const ast::ConsoleStmt*>(s)) {
+            for (auto& a : c->arguments) if (exprHasClosure(a.get())) return true;
+            return false;
+        }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s))
+            return bodyHasClosure(b->statements);
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            if (exprHasClosure(i->condition.get())) return true;
+            if (i->init && stmtHasClosure(i->init.get())) return true;
+            if (i->thenBranch && stmtHasClosure(i->thenBranch.get())) return true;
+            if (i->elseBranch && stmtHasClosure(i->elseBranch.get())) return true;
+            return false;
+        }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s))
+            return exprHasClosure(w->condition.get()) || stmtHasClosure(w->body.get());
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            if (exprHasClosure(f->condition.get())) return true;
+            if (f->initializer && stmtHasClosure(f->initializer.get())) return true;
+            if (exprHasClosure(f->increment.get())) return true;
+            return stmtHasClosure(f->body.get());
+        }
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            if (exprHasClosure(sw->discriminant.get())) return true;
+            for (auto& c : sw->cases)
+                if (c.value && exprHasClosure(c.value.get())) return true;
+            for (auto& c : sw->cases)
+                if (c.body && bodyHasClosure(c.body->statements)) return true;
+            return false;
+        }
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s))
+            return stmtHasClosure(r->body.get());
+        if (auto* g = dynamic_cast<const ast::GoStmt*>(s))
+            return exprHasClosure(g->call.get());
+        if (auto* d = dynamic_cast<const ast::DeferStmt*>(s))
+            return exprHasClosure(d->call.get());
+        if (auto* t = dynamic_cast<const ast::TryStmt*>(s)) {
+            if (t->tryBlock && stmtHasClosure(t->tryBlock.get())) return true;
+            if (t->catchBlock && stmtHasClosure(t->catchBlock.get())) return true;
+            return false;
+        }
+        // 嵌套 FuncStmt / ClassStmt 各自是独立栈帧，帧内的 lambda 不会因为
+        // 跨出这个语句而悬垂 —— 它们自己的 emitNestedFunc / emitLambda 各自管自己。
+        return false;
+    }
+
+    // ════════════════════════════════════════════════════════════════════
+    // 「lambda 捕获了本帧的局部量并逃出本帧」的判定。
+    //
+    // 与上面 bodyHasClosure 的分工：那一对只看**函数体里有没有嵌套 lambda**，
+    // 这一对看的是具名函数体（emitFuncDef / emitNestedFunc）里的 lambda 有没有
+    // 把帧上的东西带走。两者合起来盖住两种悬垂：
+    //   ① lambda 套 lambda：内层捕获外层形参，外层一返回就悬垂。
+    //   ② 具名函数返回一个捕获了它形参/局部量的 lambda：函数一返回就悬垂。
+    //
+    // 实测（z12/z13，VM 与 native 逐行不一致，且 native 那一行是**错的**）：
+    //     func mk(n) {
+    //       t := n * 2
+    //       s := "aaaa...."
+    //       return func(x) { return x + n + len(s) + t }
+    //     }
+    //     add5 := mk(5)
+    //     print(add5(1))
+    // VM 76 / native 16。加几行无关语句把栈脚手架覆掉之后，同一个文件给出
+    // 1 / 6995 / 7999 这种数（见 s5 报告的 z12）—— 读的是别人的栈。
+    // ════════════════════════════════════════════════════════════════════
+
+    // 这一帧里声明了哪些名字（形参 + `:=` / var / 赋值目标 / for 变量 /
+    // range 键值 / 嵌套 func 名 —— 后者在生成代码里是本帧的 C++ 局部量）。
+    static void collectFrameNames(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        std::set<std::string>& out) {
+        for (auto& s : stmts) collectFrameNames(s.get(), out);
+    }
+
+    static void collectFrameNames(const ast::Stmt* s, std::set<std::string>& out) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) { out.insert(v->name); return; }
+        if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) {
+            for (auto& n : sv->names) out.insert(n);
+            return;
+        }
+        if (auto* fn = dynamic_cast<const ast::FuncStmt*>(s)) { out.insert(fn->name); return; }
+        if (auto* cs = dynamic_cast<const ast::ClassStmt*>(s)) { out.insert(cs->name); return; }
+        if (auto* ss = dynamic_cast<const ast::StructStmt*>(s)) { out.insert(ss->name); return; }
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
+            if (auto* a = dynamic_cast<const ast::AssignExpr*>(es->expression.get()))
+                if (auto* v = dynamic_cast<const ast::VariableExpr*>(a->target.get()))
+                    out.insert(v->name);
+            return;
+        }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) { collectFrameNames(b->statements, out); return; }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            if (i->init) collectFrameNames(i->init.get(), out);
+            if (i->thenBranch) collectFrameNames(i->thenBranch.get(), out);
+            if (i->elseBranch) collectFrameNames(i->elseBranch.get(), out);
+            return;
+        }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) { collectFrameNames(w->body.get(), out); return; }
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            if (f->initializer) collectFrameNames(f->initializer.get(), out);
+            collectFrameNames(f->body.get(), out);
+            return;
+        }
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s)) {
+            if (!r->keyVar.empty())   out.insert(r->keyVar);
+            if (!r->valueVar.empty()) out.insert(r->valueVar);
+            collectFrameNames(r->body.get(), out);
+            return;
+        }
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            for (auto& c : sw->cases)
+                if (c.body) collectFrameNames(c.body->statements, out);
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TryStmt*>(s)) {
+            if (t->tryBlock) collectFrameNames(t->tryBlock.get(), out);
+            if (t->catchBlock) collectFrameNames(t->catchBlock.get(), out);
+            return;
+        }
+        // 方法体是**另一个** emitFuncDef 的帧，这里声明的名字不进本帧集合。
+        return;
+    }
+
+    // 这个 lambda 的函数体有没有提到本帧的某个名字（提到 = `[&]` 会捕获它）。
+    //
+    // `frame` 里有本帧所有名字（含形参）。但形参/局部量**同名遮蔽**时
+    // `[&]` 捕的是内层的，所以先减掉 lambda 自己的形参与自己声明的名字，
+    // 再看剩下的 —— 否则 `func outer(n) { f := func(n) { return n } }`
+    // 会被误判成捕获了 outer 的 n（其实内层 n 遮蔽了它，捕的是自己那份）。
+    static bool lamCapturesFrame(const ast::LambdaExpr& lam,
+                                 const std::set<std::string>& frame,
+                                 const std::set<std::string>& holders) {
+        if (!lam.body) return false;
+        std::set<std::string> shadowed;
+        for (const auto& p : lam.params) shadowed.insert(p);
+        collectFrameNames(lam.body->statements, shadowed);
+        // 已经在 holders 里的名字本身就是「装了一个捕获型 lambda 的量」，
+        // lambda 里提到它 = 提到那个 lambda，不是提到本帧的栈槽。
+        for (const auto& h : holders) shadowed.insert(h);
+        for (const auto& n : frame) {
+            if (shadowed.count(n)) continue;
+            if (stmtsRef(lam.body->statements, n)) return true;
+        }
+        return false;
+    }
+
+    // 这个表达式里有没有「捕获了本帧局部量的 lambda」，或者「装着这样一个
+    // lambda 的变量」。
+    //
+    // `holders` 是**已经确认装了一个捕获型 lambda 的本帧变量名**。只看
+    // `frame`（本帧所有名字）会炸：`func abs(x) { ... return x }` 里
+    // `x` 是形参，于是 `return x` 被判成逃逸 —— 实测那样写会让
+    // **内建 abs 自己编译失败**，整个语言只剩下一半能用。所以变量这条路
+    // 必须先知道「它装的是不是那种 lambda」。
+    static bool exprHasEscapingLambda(const ast::Expr* e,
+                                      const std::set<std::string>& frame,
+                                      const std::set<std::string>& holders) {
+        if (!e) return false;
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e))
+            return lamCapturesFrame(*lam, frame, holders);
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e))
+            return holders.count(v->name) > 0;
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            // **不看被调者**：`return inner(1)` 里 inner 装的就是捕获型
+            // lambda，但这一行是**在本帧里把它叫掉**，结果是个值不是闭包，
+            // 帧一死没人再碰它 —— 安全（实测 z8：这样写两个后端都给 11）。
+            // 把被调者也算进来会把这种正当写法一起拒掉。
+            for (auto& a : c->arguments)
+                if (exprHasEscapingLambda(a.get(), frame, holders)) return true;
+            return false;
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+            return exprHasEscapingLambda(b->left.get(), frame, holders) ||
+                   exprHasEscapingLambda(b->right.get(), frame, holders);
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return exprHasEscapingLambda(u->operand.get(), frame, holders);
+        if (auto* i = dynamic_cast<const ast::IndexExpr*>(e))
+            return exprHasEscapingLambda(i->object.get(), frame, holders) ||
+                   exprHasEscapingLambda(i->index.get(), frame, holders);
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e))
+            return exprHasEscapingLambda(t->cond.get(), frame, holders) ||
+                   exprHasEscapingLambda(t->thenE.get(), frame, holders) ||
+                   exprHasEscapingLambda(t->elseE.get(), frame, holders);
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e))
+            return exprHasEscapingLambda(a->target.get(), frame, holders) ||
+                   exprHasEscapingLambda(a->value.get(), frame, holders);
+        if (auto* l = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (auto& x : l->elements)
+                if (exprHasEscapingLambda(x.get(), frame, holders)) return true;
+            return false;
+        }
+        if (auto* m = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (auto& kv : m->entries)
+                if (exprHasEscapingLambda(kv.first.get(), frame, holders) ||
+                    exprHasEscapingLambda(kv.second.get(), frame, holders))
+                    return true;
+            return false;
+        }
+        return false;
+    }
+
+    // 这个**语句**有没有把捕获了本帧局部量的 lambda 交给帧外。
+    //
+    // 判定规则（保守取向：宁可多拒，不可静默给出错值）：
+    //   · return / 实参 / 容器字面量 / go / defer 里的 lambda ⇒ 逃逸。
+    //   · `:=` / `var` 声明 ⇒ **不**算逃逸：那个变量就住在本帧里，
+    //     随帧一起死。它被交出去的那一刻（return h / f(h) / [h]）由
+    //     上面那几条规则抓住。
+    //   · 赋值给**帧内已声明**的名字 ⇒ 不算（`h = func(){...}` 仍是帧内量）。
+    //     赋值给帧内没有的名字 ⇒ 算（那是全局/外层的槽）。
+    static bool stmtEscapesFrame(const ast::Stmt* s,
+                                 const std::set<std::string>& frame,
+                                 const std::set<std::string>& holders) {
+        if (!s) return false;
+        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s))
+            return exprHasEscapingLambda(r->value.get(), frame, holders);
+        if (auto* c = dynamic_cast<const ast::ConsoleStmt*>(s)) {
+            for (auto& a : c->arguments)
+                if (exprHasEscapingLambda(a.get(), frame, holders)) return true;
+            return false;
+        }
+        if (auto* g = dynamic_cast<const ast::GoStmt*>(s))
+            return exprHasEscapingLambda(g->call.get(), frame, holders);
+        if (auto* d = dynamic_cast<const ast::DeferStmt*>(s))
+            return exprHasEscapingLambda(d->call.get(), frame, holders);
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
+            if (auto* a = dynamic_cast<const ast::AssignExpr*>(es->expression.get())) {
+                if (auto* v = dynamic_cast<const ast::VariableExpr*>(a->target.get()))
+                    return frame.count(v->name) == 0 &&
+                           exprHasEscapingLambda(a->value.get(), frame, holders);
+                // 写进容器 / 对象字段：那个容器比帧活得久。
+                return exprHasEscapingLambda(a->value.get(), frame, holders);
+            }
+            // 裸值语句（`func(){}\` 单独一行）被 SemanticAnalyzer 挡掉了。
+            return false;
+        }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s))
+            return bodyEscapesFrame(b->statements, frame, holders);
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            if (i->init && stmtEscapesFrame(i->init.get(), frame, holders)) return true;
+            if (i->thenBranch && stmtEscapesFrame(i->thenBranch.get(), frame, holders)) return true;
+            if (i->elseBranch && stmtEscapesFrame(i->elseBranch.get(), frame, holders)) return true;
+            return false;
+        }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s))
+            return stmtEscapesFrame(w->body.get(), frame, holders);
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            if (f->initializer && stmtEscapesFrame(f->initializer.get(), frame, holders)) return true;
+            return stmtEscapesFrame(f->body.get(), frame, holders);
+        }
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s))
+            return stmtEscapesFrame(r->body.get(), frame, holders);
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            for (auto& c : sw->cases)
+                if (c.body && bodyEscapesFrame(c.body->statements, frame, holders)) return true;
+            return false;
+        }
+        if (auto* t = dynamic_cast<const ast::TryStmt*>(s)) {
+            if (t->tryBlock && stmtEscapesFrame(t->tryBlock.get(), frame, holders)) return true;
+            if (t->catchBlock && stmtEscapesFrame(t->catchBlock.get(), frame, holders)) return true;
+            return false;
+        }
+        // VarStmt / ShortVarDeclStmt：声明在本帧，随帧一起死 ⇒ 不算。
+        // FuncStmt / ClassStmt：各自新帧 ⇒ 由它们自己的发射处判。
+        return false;
+    }
+
+    static bool bodyEscapesFrame(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        const std::set<std::string>& frame,
+        const std::set<std::string>& holders) {
+        for (auto& s : stmts)
+            if (stmtEscapesFrame(s.get(), frame, holders)) return true;
+        return false;
+    }
+
+    // 本帧里哪些变量装了「捕获了本帧局部量的 lambda」。
+    static void collectFrameLambdaHolders(
+        const std::vector<std::unique_ptr<ast::Stmt>>& stmts,
+        const std::set<std::string>& frame,
+        std::set<std::string>& holders) {
+        for (auto& s : stmts)
+            collectFrameLambdaHolders(s.get(), frame, holders);
+    }
+
+    static void collectFrameLambdaHolders(const ast::Stmt* s,
+                                          const std::set<std::string>& frame,
+                                          std::set<std::string>& holders) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) {
+            if (v->initializer &&
+                exprHasEscapingLambda(v->initializer.get(), frame, holders))
+                holders.insert(v->name);
+            return;
+        }
+        if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) {
+            for (size_t i = 0; i < sv->values.size(); ++i) {
+                if (!exprHasEscapingLambda(sv->values[i].get(), frame, holders))
+                    continue;
+                if (i < sv->names.size()) holders.insert(sv->names[i]);
+            }
+            return;
+        }
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
+            if (auto* a = dynamic_cast<const ast::AssignExpr*>(es->expression.get()))
+                if (auto* v = dynamic_cast<const ast::VariableExpr*>(a->target.get()))
+                    if (exprHasEscapingLambda(a->value.get(), frame, holders))
+                        holders.insert(v->name);
+            return;
+        }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            collectFrameLambdaHolders(b->statements, frame, holders);
+            return;
+        }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            if (i->init) collectFrameLambdaHolders(i->init.get(), frame, holders);
+            if (i->thenBranch) collectFrameLambdaHolders(i->thenBranch.get(), frame, holders);
+            if (i->elseBranch) collectFrameLambdaHolders(i->elseBranch.get(), frame, holders);
+            return;
+        }
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) {
+            collectFrameLambdaHolders(w->body.get(), frame, holders);
+            return;
+        }
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            if (f->initializer) collectFrameLambdaHolders(f->initializer.get(), frame, holders);
+            collectFrameLambdaHolders(f->body.get(), frame, holders);
+            return;
+        }
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s)) {
+            collectFrameLambdaHolders(r->body.get(), frame, holders);
+            return;
+        }
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            for (auto& c : sw->cases)
+                if (c.body) collectFrameLambdaHolders(c.body->statements, frame, holders);
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TryStmt*>(s)) {
+            if (t->tryBlock) collectFrameLambdaHolders(t->tryBlock.get(), frame, holders);
+            if (t->catchBlock) collectFrameLambdaHolders(t->catchBlock.get(), frame, holders);
+            return;
+        }
+        return;
+    }
+
+    // 发射具名函数体之前的统一拦截。
+    //
+    // 两轮：第 1 轮先把「哪些变量装了捕获型 lambda」定下来（holders），
+    // 第 2 轮才判逃逸。顺序反了会漏判
+    //     h := func() { return n }
+    //     return h
+    // —— 第一行的赋值不逃逸（h 住在本帧），第二行才是交出去的那一刻。
+    void checkFrameLambdaEscape(const ast::FuncStmt& f) {
+        if (!f.body) return;
+        std::set<std::string> frame;
+        for (const auto& p : f.params) frame.insert(p);
+        collectFrameNames(f.body->statements, frame);
+        std::set<std::string> holders;
+        bool escaped = false;
+        // 帧很小（局部量个位数），固定点迭代几轮足够；多留几轮也不贵。
+        for (int round = 0; round < 8 && !escaped; ++round) {
+            collectFrameLambdaHolders(f.body->statements, frame, holders);
+            escaped = bodyEscapesFrame(f.body->statements, frame, holders);
+        }
+        if (!escaped) return;
+        throw std::runtime_error(
+            "native backend: 函数 '" + f.name +
+            "' 的体里有一个捕获了本函数局部量（含形参）的函数字面量，"
+            "而它被 return / 传参 / 存进容器交给了函数外面。"
+            "native 后端用 lambda 的按引用捕获实现闭包，函数一返回被捕获的"
+            "局部量就没了，内层读到的是别人的栈（静默给错值，不报错）；"
+            "VM 侧用 upvalue 单元，所以是对的。请把这个函数提到顶层，"
+            "或改成用返回值把数据带出来。");
+    }
+
     // 发出一条嵌套 `func` 定义：
     //     auto name = [&](EkoValue p1, ...) -> EkoValue { ...body... };
     //
@@ -1077,6 +2222,12 @@ private:
         if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e))
             return exprRefs(t->cond.get(), name) || exprRefs(t->thenE.get(), name) ||
                    exprRefs(t->elseE.get(), name);
+        // M1：自递归的嵌套函数名可能藏在 lambda 里
+        //     `f := func() { return f() }` —— 不看进去会漏判自递归，
+        // 发出 `auto f = [&](...)` 后函数体里 `f()` 指的是**还没初始化完的
+        // 那个 std::function**，运行期是空指针调用。
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(e))
+            return lam->body && stmtRefs(lam->body.get(), name);
         if (auto* a = dynamic_cast<const ast::AssignExpr*>(e))
             return exprRefs(a->target.get(), name) || exprRefs(a->value.get(), name);
         if (auto* l = dynamic_cast<const ast::ListExpr*>(e)) {
@@ -1162,6 +2313,9 @@ private:
     }
 
     std::string emitNestedFunc(const ast::FuncStmt& f, int ind) {
+        FuncDepthGuard _fdg(funcBodyDepth_);
+        // M1：嵌套 func 的体也是一帧，同样可能有 lambda 捕获它的局部量并逃出去。
+        checkFrameLambdaEscape(f);
         // currentFuncBody 只在 emitFuncDef 期间有值。理论上嵌套 func 必然在某个
         // 顶层函数/方法体内（主程序里的 func 都被提到文件作用域了），但仍然判空：
         // 解引用 nullptr 得到的不是"检查通过"，是段错误。
@@ -1220,7 +2374,7 @@ private:
         //
         // 原实现把三档数值集合**清空**再发射闭包体，于是外层声明成
         // `long long i` 的变量在 lambda 里被当成裸 EkoValue 引用：
-        //     eko_print_impl(std::cout, i)   // i 是 long long
+        //     eko_print_to(i)   // i 是 long long
         // g++ 报 invalid initialization of reference 'const EkoValue&' from
         // 'long long int'（实测 nogc_eq_closure.gen.cpp:249/261/269）。
         //
@@ -1248,7 +2402,177 @@ private:
         return o.str();
     }
 
-    // 注：这里原来有一组「编译期猜 collection 是不是 map」的辅助函数
+    // ── M1 / G1：顶层函数表（供「函数名当值」判据用）────────────────────
+//
+// 判据必须**精确**：只有「本 TU 里真的发射出了一个同名顶层函数」才算。
+// 漏判的后果分两种，都很坏：
+//   · 该判不判 → 发出裸 `add` 当 EkoValue，g++ 报看不懂的转换错误；
+//   · 不该判却判了 → 把内建名（`len`）也发成 eko_func_named("len")，
+//     而 eko_runtime.h 里根本没有名为 len 的顶层函数，链接期错误。
+// 所以表在发射前一次性填好（emitProgram 里那两处收集），判据只有这一个来源。
+std::map<std::string, size_t> topFuncArityMap;
+
+void registerTopFunc(const std::string& name, size_t arity) {
+    topFuncArityMap[name] = arity;
+}
+bool isTopLevelFunc(const std::string& name) const {
+    return topFuncArityMap.count(name) > 0;
+}
+// 这个名字在生成代码里是**一个 C++ 可调用对象**，而不是一个 EkoValue。
+//
+// M1 之后调用点必须区分这两者：`g(1)` 里 g 是函数值，要发 eko_call_value；
+// 而 `inner(1)` 里 inner 是 `auto inner = [&](…) -> EkoValue`（C++ 闭包，
+// 见 emitNestedFunc），必须发 `inner(1)` —— 把 C++ 闭包塞进 eko_call_value
+// 会生成 `invalid initialization of reference of type 'const EkoValue&' from
+// expression of type 'captureReader()::<lambda()>'`（实测 test_gcmark）。
+//
+// 两类判据：
+//   1. 本 TU 发射出的同名顶层函数，且没被局部量遮住；
+//   2. 当前函数体里的**嵌套 func**（bodyFuncNames）。嵌套 func 在生成代码里
+//      是 C++ lambda，名字也会出现在 C++ 作用域里（所以 varVisible 为真），
+//      但它不是 EkoValue。
+// 判据用**源码名**：判别「是不是函数」与改名（模块前缀 / main→eko_main）无关。
+bool isNativeCallableName(const std::string& name) const {
+    if (isTopLevelFunc(name) && !varVisible(name)) return true;
+    std::set<std::string> nested;
+    if (currentFuncBody) bodyFuncNames(*currentFuncBody, nested);
+    return nested.count(name) > 0;
+}
+// 源码里那个会被改名成 eko_main 的函数名（没有就是空串）。
+//
+// 为什么单独记：改名只发生在 emitFuncDef(nameOverride) 里，而 vname() 只查
+// currentAlias（模块前缀）—— 它**不知道** main 这个特例。所以发射
+// `var g = main` 时 vname("main") 给出的是 `main`，而那个名字在生成代码里是
+// C++ 的 `int main()`，套进 EkoValue 就是 g++ 的
+//     invalid conversion from 'int' to 'EkoValue'
+// 靠这张表才能在发射期把它换成 eko_main。
+std::string userMainName;
+size_t topFuncArity(const std::string& name) const {
+    auto it = topFuncArityMap.find(name);
+    return it == topFuncArityMap.end() ? 0 : it->second;
+}
+
+// 拆 vector 成具名形参的实参表达式。
+//
+// 形状与 eko_method_call 那份**逐字相同**（越界给 nil）：`(a.size() > 0 ? a[0] : EkoValue())`。
+// 两处必须是同一个形状 —— 方法走注册表、具名函数走函数值，两条路给出不同的
+// 缺参处理会让「少传一个实参」在两个后端表现不同。
+static std::string adapterArgs(size_t arity) {
+    std::string s;
+    for (size_t i = 0; i < arity; ++i) {
+        if (i) s += ", ";
+        s += "(a.size() > " + std::to_string(i) + " ? a[" +
+             std::to_string(i) + "] : EkoValue())";
+    }
+    return s;
+}
+
+// 发射一个函数字面量为 EkoValue。
+std::string emitLambda(const ast::LambdaExpr& lam) {
+    // **嵌套**函数字面量（外层 lambda 的体里还有 lambda）在 native 后端一律拒掉。
+    //
+    // 内层 lambda 用 `[&]` 捕获外层的局部量（含外层 lambda 的形参），而外层
+    // 一返回那些量就没了：内层函数值还活着，但捕获的引用指向已死的栈。
+    // emitNestedFunc 早就用 bodyEscapes 挡了具名 func 的同一件事，lambda 没名字，
+    // 那条路看不见它，只能在这里单独判。
+    //
+    // 实测（z2.eko）：
+    //     adder := func(n) { return func(x) { return x + n } }
+    //     add5 := adder(5)
+    //     print(add5(1))
+    // VM 给 6，native 静悄悄给 1 —— 不报任何错。所以必须发射期就报错。
+    if (lam.body && bodyHasClosure(lam.body->statements)) {
+        throw std::runtime_error(
+            "native backend: 第 " + std::to_string(lam.line) +
+            " 行的函数字面量的体里嵌套了另一个函数字面量。"
+            "native 后端用 lambda 的按引用捕获实现闭包，内层捕获的外层局部量"
+            "（含外层形参）在外层返回后就没了，会读到悬垂引用；"
+            "请把内层函数提到顶层，或改成用返回值把数据带出来。");
+    }
+    std::ostringstream o;
+    // 实参容器的名字刻意叫 __eko_a 而不是 a：形参会**原名**落地成局部量
+    // （`func(a, b) { ... }` 里的 a 就是 a），同名会让形参把容器影子掉 ——
+    // g++ 报 `declaration of 'EkoValue a' shadows a parameter`，而且后面
+    // 每一条 `__eko_a[i]` 都会变成对 EkoValue 取下标。
+    //
+    // 名字用 `<lambda@行>` 而不是裸 `lambda`：VM 侧 Compiler 给 lambda 的
+    // 函数名是 `<lambda@N>`（Compiler.hpp:526，带行号以便同一文件里的多个
+    // 匿名函数互相区分）。两边必须**逐字同形**，否则 `print(f)` 这种
+    // 一等函数值的打印输出在两个后端不一致 —— S5（逐行一致）当场不过，
+    // 而且打印出来的东西没法当阳性/阴性对照。
+    std::string lamName = "<lambda@" + std::to_string(lam.line) + ">";
+    o << "eko_func_named(\"" << lamName << "\", " << lam.params.size() << ", "
+         "[&](const std::vector<EkoValue>& __eko_a) -> EkoValue {\n";
+    // 形参先落地成局部量：`__eko_a[0]` 直接用会让形参名在这个作用域里不存在。
+    // 越界给 nil（与 adapterArgs / 方法注册表同一套缺参处理）。
+    for (size_t i = 0; i < lam.params.size(); ++i) {
+        o << I(2) << "EkoValue " << lam.params[i] << " = (__eko_a.size() > " << i
+          << " ? __eko_a[" << i << "] : EkoValue());\n";
+    }
+    // lambda 自带一层作用域（与 emitNestedFunc 同理），但**不清空**外层的
+    // 数值特化集合 —— 那些是外层真变量的类型信息，清掉会让 `n + 1` 里的 n
+    // 按 EkoValue 用而外层声明成 long long，g++ 报 invalid initialization。
+    auto savedScopes = varScopes;
+    varScopes.push_back({});
+    for (const auto& p : lam.params) varScopes.back().insert(p);
+    FuncDepthGuard _fdg(funcBodyDepth_);
+    bool hasReturn = false;
+    if (lam.body) {
+        for (auto& st : lam.body->statements) {
+            if (dynamic_cast<const ast::ReturnStmt*>(st.get())) hasReturn = true;
+            o << emitStmt(*st, 2);
+        }
+    }
+    varScopes = savedScopes;
+    if (!hasReturn) o << I(2) << "return EkoValue::nil_();\n";
+    o << I(1) << "})";
+    return o.str();
+}
+
+// go / defer 用：「按已经算好的实参列表调用 callee」发射成**一个完整表达式**。
+//
+// 为什么这两个语句要单独一条路：它们把 `callee(args)` 拆开成
+// 「实参先落临时量 → lambda 里再按名调用」，于是它们拿的是
+// `emitExprVal(callee)` 的**文本**再自己拼 `(` + 实参 + `)`。
+// 而 M1 之后 emitExprVal 对「顶层函数名」返回的是函数**值**
+// （`eko_func_named("cleanup", 0, [](…){ return cleanup(); })`），
+// 拼出来就是
+//     eko_func_named("cleanup", 0, [](…) -> EkoValue { return cleanup(); })()
+// C++ 里不存在这种语法，g++ 报 `no match for call to '(EkoValue) ()'`。
+// 症状很误导：报错落在 defer/go 的 lambda 上，而真因是 emitExprVal 的形状变了。
+//
+// 三类被调方，三种形状：
+//   1. 顶层具名函数 → 直接 C++ 调用（与 M1 之前**逐字同形**，实测 12 个
+//      go/defer 用例的 native COMPILE-FAIL 就是这一类退化出来的）。
+//   2. C++ 可调用对象（嵌套 func / 顶层函数）→ 直接 C++ 调用，见
+//      isNativeCallableName。**必须**与 1 一起判：只判 1 时 `inner()` 里
+//      inner 落到分支 2，被当成 EkoValue，生成 C++ 编译错误。
+//   3. 可见变量（局部/形参/顶层量）→ eko_call_value：它装的是函数值，
+//      G1 之后这在语言里成立（`g := add; go g(1)`）。
+//   4. 其余（内建 / struct 构造 / 模块成员等）→ 沿用原来的
+//      `emitExprVal(callee)(args)` 形状，一个字都不改。
+std::string emitGoDeferCall(const ast::Expr& callee, const std::string& argList) {
+    if (auto* ve = dynamic_cast<const ast::VariableExpr*>(&callee)) {
+        const std::string& n = ve->name;
+        if (isTopLevelFunc(n) && !varVisible(n)) {
+            std::string cppName = vname(n);
+            if (!userMainName.empty() && n == userMainName) cppName = "eko_main";
+            return cppName + "(" + argList + ")";
+        }
+        if (isNativeCallableName(n)) {
+            std::string cppName = vname(n);
+            if (!userMainName.empty() && n == userMainName) cppName = "eko_main";
+            return cppName + "(" + argList + ")";
+        }
+        if (varVisible(n)) {
+            return "eko_call_value(" + emitExprVal(callee) +
+                   ", std::vector<EkoValue>{" + argList + "})";
+        }
+    }
+    return emitExprVal(callee) + "(" + argList + ")";
+}
+
+// 注：这里原来有一组「编译期猜 collection 是不是 map」的辅助函数
     // （collIsMap / mapVars / collectMapVars）。它们已被 range 发射处的
     // 运行期 `__coll.isMap()` 分流取代，所以一并删掉了 —— 留着会让下一个人
     // 以为「编译期就知道类型」，从而在别处再犯一次同样的错。
@@ -1283,10 +2607,427 @@ private:
 
     // ── P0-2：除数为字面量 0 的编译期拦截 ─────────────────────────────
     //
-    // VM 侧这条检查在 SemanticAnalyzer 里，而 **native 不走 SemanticAnalyzer**
-    // （两条前端只共享 Lexer，见 语言技术文档 §1.2.1）。不在这里再拦一次的话，
-    // `1 / 0` 在 native 上只会变成运行期 panic —— 报错形态、退出码、是否带行列
-    // 都与 VM 不同，「两端一致」当场破掉。
+    // ── 顶层语句位置检查：字面量不能出现在语句位置（2026-10-05 补）──────
+    //
+    // VM 侧这条诊断在 `Compiler.hpp` 的 parseStatement() **末尾 else 分支**：
+    // 语句位置上出现一个不认识的首 token，就报「这一行不该出现 X（它出现在
+    // 语句位置上）」。**它只住在 Compiler 层** —— native 后端不走 Compiler
+    // （它在上面 :100 parse 完就进发射，没有语句级 token 分派），于是：
+    //
+    //   `x := 5` 换行 `42`   VM rc=1 带行列报错   native rc=0 **静默跑过去**
+    //
+    // 这是**漏检**，不是能力收窄：native 没少做功能，只是少了一条判据。
+    // 实测漏检形态共 **6 种**，**全是字面量类** token（int / float / str /
+    // true / false / nil）。不漏的：标识符（那条由 SemanticAnalyzer 的
+    // `isBareValueStatement` 管着，两端都拒）、函数定义、map/列表字面量、
+    // 一元负号（`-1` 是完整表达式，合法）。
+    //
+    // 为什么**不在这里重写一遍 Compiler 的全部分派**、只拦字面量：
+    //   完整分派是「凡是不认识的首 token 都报」，它的权威在 Compiler 的
+    //   if-else 链上。native 侧复制那份链 = 两处判据各自演化，那才是
+    //   「改判据」的真正温床。这里只补**实测确实漏、且判据无歧义**的那一类：
+    //   语句位置上的裸字面量。其余形态留给差分工具继续发现 ——
+    //   **发现一条补一条，而不是先猜一整套。**
+    //
+    // 判据与消息与 Compiler 那份**逐字相同**（同一个规则的第二处实现，
+    // 改一处必须同时改另一处）。判据本身是常设门禁
+    // `test/verify_native_stmt_position.py`：修之前它 rc=1（30/44 通过），
+    // 修之后必须 rc=0。它带阳性对照（这 6 种两侧同拒）与阴性对照
+    //（位置正确的字面量不许误伤）。
+    static bool isBareLiteralKind(TokenKind k) {
+        switch (k) {
+            case TokenKind::INT: case TokenKind::FLOAT:
+            case TokenKind::STRING: case TokenKind::TRUE:
+            case TokenKind::FALSE: case TokenKind::NIL:
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    // 「前一个 token 能不能结束一条语句」—— 决定本行开头的字面量是
+    // **新语句的开头**（非法）还是**上一条的续行**（合法）。
+    //
+    // ⚠ 为什么用**白名单**而不是「运算符黑名单」：黑名单要列全 ~60 个运算符 /
+    //   分隔符，漏一个就是**误拒合法程序**（回归）；白名单只列「值类」token，
+    //   漏一个的后果只是**漏检**（良性，差分工具会继续发现）。两个方向的
+    //   代价不对称，所以选白名单。
+    //
+    // 实测踩过的坑（2026-10-05）：最初这一层判据用的是「本 token 在行首」。
+    //   那会把**续行**误判成新语句 —— 实测 4 个合法程序被 native 误拒：
+    //     x := 1 +⏎     2      /  print(1 +⏎      2)
+    //     x := 1 +⏎2 +⏎3      /  x := [1,⏎     2, 3]
+    //   四例 VM 侧全 rc=0。**行首 ≠ 语句位置**：eko 不强制分号，「漏了分号」
+    //   和「合法的续行」在词法上长得一样，只有前一个 token 能区分。
+    static bool canEndStatement(TokenKind k) {
+        switch (k) {
+            // 值类：表达式到此结束
+            case TokenKind::IDENTIFIER:
+            case TokenKind::INT: case TokenKind::FLOAT: case TokenKind::STRING:
+            case TokenKind::TRUE: case TokenKind::FALSE: case TokenKind::NIL:
+            // 后缀自增自减：`x++` 也是一条完整语句
+            case TokenKind::PLUS_PLUS: case TokenKind::MINUS_MINUS:
+            // 右括号类：调用 / 下标 / 字面量集合到此结束
+            case TokenKind::RPAREN: case TokenKind::RBRACKET: case TokenKind::RBRACE:
+            // 语句收尾符：后面必然是**新**语句
+            case TokenKind::SEMICOLON:
+            // 这三个本身就终结一条语句（顶层出现时 VM 已经会先报错）
+            case TokenKind::RETURN: case TokenKind::BREAK: case TokenKind::CONTINUE:
+                return true;
+            default:
+                // 其余全是「表达式还没写完」：运算符、逗号、左括号、左方括号、
+                // 左花括号、各类关键字。后面跟的字面量是**续行**，合法。
+                return false;
+        }
+    }
+
+    // 「前一个 token 之后可以开始一条**新语句**」= 块首 `{` 或「能结束上一条
+    //   语句」，但 **return / break / continue 除外** —— 它们后面跟的是
+    //   **表达式**（`return 42` 的 42 是 return 的值，不是语句位置）。
+    //
+    // 与 startsStmtAfter 的区别：那三个关键字后面跟表达式，不算新语句边界。
+    // 没有它们，`return 42` 会被误判成「语句位置上的裸字面量」。
+    static bool isStmtBoundary(TokenKind k) {
+        if (k == TokenKind::RETURN || k == TokenKind::BREAK ||
+            k == TokenKind::CONTINUE) return false;
+        return k == TokenKind::LBRACE || canEndStatement(k);
+    }
+
+    // 返回 false 表示已写入 err（带行列），调用方应直接 return false。
+    static bool checkTopLevelStmtPosition(const std::vector<Token>& toks,
+                                          std::string& err) {
+        // 只看**顶层**：函数体 / 类体 / 块内的语句由各自的解析路径负责，
+        // 这个扫描不能进去 —— 进去就会把 `f := func(a) { return 42 }` 里那个
+        // 42 误判成「语句位置上的字面量」。用花括号深度跟踪。
+        // ⚠ 已知**未覆盖**：块内（depth>0）的同一形态仍漏检，例如
+        //   `if true {⏎  42⏎}` VM rc=1 / native rc=0。判据在顶层已绿，
+        //   块内要正确必须复制 Compiler 的语句分派（if/else/for/while/func 各自
+        //   的块起点），风险高于收益 —— **挂账，未修**，由差分工具继续发现。
+        //
+        // 字符串与注释里的花括号**不会**干扰这个深度计数：Lexer 把 `"{"`
+        // 整体产出成**一个** STRING token（tok.text 是去引号后的内容），
+        // 注释根本不产出 token。实测 `s := "{"⏎42` 两端都 rc=1。
+        int depth = 0;
+        for (size_t i = 0; i < toks.size(); ++i) {
+            const Token& t = toks[i];
+            if (t.kind == TokenKind::LBRACE) { ++depth; continue; }
+            if (t.kind == TokenKind::RBRACE) { if (depth > 0) --depth; continue; }
+            if (depth != 0) continue;
+            if (!isBareLiteralKind(t.kind)) continue;
+            // 判定「这是新语句的开头」：程序第一个 token，或者前一个 token
+            // 结束了一条语句。行首是**必要条件**不是充分条件 —— 续行同样在行首。
+            if (i != 0) {
+                const Token& prev = toks[i - 1];
+                // 与前 token 同行：**默认**是同一表达式内（续行）。但「语句
+                // 边界」（分号 / 右花括号 / 右括号 / 右方括号 / 值类 token）
+                // 之后即使同行也是**新语句** —— 实测 `x := 5; 42` VM rc=1 `[1:8]`、
+                // `if true { x := 1; } 42` VM rc=1 `[2:19]`，旧代码漏检。
+                // return/break/continue 除外（后面跟表达式，见 isStmtBoundary）。
+                if (prev.line == t.line && !isStmtBoundary(prev.kind)) continue;
+                if (!canEndStatement(prev.kind)) continue; // 续行，合法
+            }
+            // tok.text 对 STRING 是**去引号后**的内容，Compiler 那份也用它 ——
+            // 所以两边消息会一致（实测 VM 对 "s" 报的是「不该出现 s」）。
+            // `kindToString` 是 Lexer 的**非 static** 成员（Lexer.hpp:871），
+            // 这里按 Compiler 同一个写法用一个局部实例调用它，不删这条分支 ——
+            // 删掉就等于在第二处实现里改动判据，超出本次修复的范围。
+            Lexer kindlex;
+            std::string shown = t.text.empty() ? kindlex.kindToString(t.kind)
+                                                : t.text;
+            err = "错误 [" + std::to_string(t.line) + ":" +
+                  std::to_string(t.column) + "]: 这一行不该出现 " + shown +
+                  "（它出现在语句位置上）。若它本该属于上一条语句，"
+                  "多半是上一句少了收尾符号：检查这一行之前"
+                  "每个 '(' 都有配对的 ')'、每个 '{' 都有配对的 '}'、"
+                  "每个 '[' 都有配对的 ']'，以及上一句末尾的分号 ';'。";
+            return false;
+        }
+        return true;
+    }
+
+    // ── 块内语句位置检查：裸字面量不能出现在块内语句位置（2026-10-06 补）──
+    //
+    // 顶层那份（checkTopLevelStmtPosition）只扫 depth==0，块内同一形态仍漏检：
+    //     `if true {⏎  42⏎}`   VM rc=1 带行列   native rc=0 **静默跑过去**
+    //（旧注释把它写成「要正确必须复制 Compiler 的语句分派，风险高于收益」。
+    //  那个判断在 **token 层**是对的 —— 见下。）
+    //
+    // 为什么不在 token 层往 depth>0 扩：顶层那份靠「前一个 token 能不能结束
+    //   语句」区分「新语句开头 / 续行」。块首 `{` 不在 canEndStatement 白名单
+    //   里，因为 `{` 既可能是**块**的开始，也可能是 **map 字面量**的开始；把
+    //   `{` 加进白名单，`x := {⏎ "k": 1 }` 里的 "k" 就会被误判成裸字面量
+    //   （**误拒合法程序**，比漏检严重）。要区分两种 `{` 就得复制 Compiler 的
+    //   语句分派 —— 那正是顶层注释里说「风险高于收益」的那条路。
+    //
+    // 走 AST：parser 已经把两种 `{` 分好了 —— BlockStmt 是块，MapExpr 是 map。
+    //   所以这里直接走 AST，判据无歧义，也不需要复制任何分派。
+    //
+    // 范围与顶层那份**刻意一致**：只拦**裸字面量**（int/float/str/true/false/
+    //   nil）。实测块内 VM 还会拒 `[1,2]` / `-1` / `(1)` / `1 + 2` 这些
+    //   **非字面量 / 括号包裹**的表达式语句，native 仍接受 —— 那是**另一类**，
+    //   本轮不碰，另记挂账（顶层那份也不管它们，两处范围一致才便于对照）。
+    //
+    // 顶层交给 checkTopLevelStmtPosition（它先跑，且覆盖 top-level），这里只
+    //   处理 depth>0，避免同一形态两处判据重叠。
+    static bool literalDisplayText(const ast::LiteralExpr* lit,
+                                   std::string& out) {
+        switch (lit->type) {
+            case ast::LiteralExpr::Type::INT:
+            case ast::LiteralExpr::Type::FLOAT:
+            case ast::LiteralExpr::Type::STRING:
+            case ast::LiteralExpr::Type::BOOL:
+                out = lit->value;
+                return true;
+            case ast::LiteralExpr::Type::NONE:
+                // ⚠ 不能直接用 lit->value：parser 给 NIL 填的是 "none"
+                //   （parser.hpp primary()），而 VM（Compiler 的 token 检查）
+                //   报的是 "nil"。两处消息必须逐字相同，所以这里按 VM 写。
+                out = "nil";
+                return true;
+        }
+        return false;
+    }
+
+    // 返回 false 表示已写入 err，调用方应直接 return false。
+    static bool reportBareLiteral(const ast::LiteralExpr* lit,
+                                  std::string& err) {
+        std::string shown;
+        if (!literalDisplayText(lit, shown)) return true;
+        // 与 checkTopLevelStmtPosition / Compiler.hpp:3398 逐字相同的消息
+        err = "错误 [" + std::to_string(lit->line) + ":" +
+              std::to_string(lit->column) + "]: 这一行不该出现 " + shown +
+              "（它出现在语句位置上）。若它本该属于上一条语句，"
+              "多半是上一句少了收尾符号：检查这一行之前"
+              "每个 '(' 都有配对的 ')'、每个 '{' 都有配对的 '}'、"
+              "每个 '[' 都有配对的 ']'，以及上一句末尾的分号 ';'。";
+        return false;
+    }
+
+    // 「这个 token 之后可以开始一条新语句」= 块首 `{` 或能结束上一条语句。
+    // 比顶层那份多认一个 LBRACE —— 块首的 `{` 既不是续行也不是表达式的一部分。
+    static bool startsStmtAfter(TokenKind k) {
+        return k == TokenKind::LBRACE || canEndStatement(k);
+    }
+
+    // 括号在 parser 里是**透明**的（不建分组节点）：`(1)` 的 AST 与 `1` 完全
+    // 一样是 LiteralExpr，但 VM 对 `(1)` 报的是**第一个 token** `(`（列号也在
+    // `(` 上）。若不核对，native 会对 `(1)` 报「不该出现 1」—— 同 rc、消息不同，
+    // 违反「两侧消息逐字相同」。所以要求字面量**就是该语句的第一个 token**。
+    static bool isStmtFirstToken(const std::vector<Token>& toks,
+                                 const ast::LiteralExpr* lit) {
+        size_t k = toks.size();
+        for (size_t i = 0; i < toks.size(); ++i) {
+            if (toks[i].line == lit->line && toks[i].column == lit->column &&
+                isBareLiteralKind(toks[i].kind)) {
+                k = i;
+                break;
+            }
+        }
+        if (k == toks.size()) return false;   // 定位不到 -> 不报（宁漏勿错）
+        if (k == 0) return true;
+        const Token& prev = toks[k - 1];
+        if (prev.line == lit->line) {
+            // 同一行：默认是同一表达式内。但「语句边界」之后即使同行也是
+            // 新语句 —— 实测 `if true { x := 1; 42 }` VM rc=1 `[1:18]`，
+            // 旧代码只认块首 `{`，漏了 `;`。
+            return isStmtBoundary(prev.kind);
+        }
+        return startsStmtAfter(prev.kind);    // 跨行：必须是「能开始新语句」
+    }
+
+    // ⚠ 本函数**自递归**（列表用内联 for 展开），不调用 checkBareLiteralInStmts：
+    //   类体里「先声明、后内联定义」同一个成员会被 g++ 判成重载冲突
+    //   （`cannot be overloaded with itself`）。自递归就不需要前置声明。
+    static bool checkBareLiteralInStmt(const std::vector<Token>& toks,
+                                       const ast::Stmt* s, int depth,
+                                       std::string& err) {
+        if (!s) return true;
+        // 语句位置上的裸字面量：这就是要找的东西。depth==0 交给顶层那份。
+        if (const auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
+            if (depth > 0) {
+                if (const auto* lit = dynamic_cast<const ast::LiteralExpr*>(
+                        es->expression.get())) {
+                    if (!isStmtFirstToken(toks, lit)) return true;
+                    return reportBareLiteral(lit, err);
+                }
+                // 表达式里可能藏着 lambda（`f = func(){ 42 }`）—— 语句树
+                // 走不到表达式内部，要单独下钻（缺口 B）。
+                if (!checkLambdasInExpr(toks, es->expression.get(), depth, err))
+                    return false;
+            }
+            return true;
+        }
+        // `f := func(){ 42 }` 是 ShortVarDeclStmt，值里藏着 lambda。
+        if (const auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) {
+            for (const auto& v : sv->values)
+                if (!checkLambdasInExpr(toks, v.get(), depth, err))
+                    return false;
+            return true;
+        }
+        if (const auto* vs = dynamic_cast<const ast::VarStmt*>(s))
+            return checkLambdasInExpr(toks, vs->initializer.get(), depth, err);
+        if (const auto* rs = dynamic_cast<const ast::ReturnStmt*>(s))
+            return checkLambdasInExpr(toks, rs->value.get(), depth, err);
+        // 各种带块的语句：递归进去
+        if (const auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (const auto& c : b->statements)
+                if (!checkBareLiteralInStmt(toks, c.get(), depth + 1, err))
+                    return false;
+            return true;
+        }
+        if (const auto* f = dynamic_cast<const ast::FuncStmt*>(s)) {
+            if (f->body)
+                for (const auto& c : f->body->statements)
+                    if (!checkBareLiteralInStmt(toks, c.get(), depth + 1, err))
+                        return false;
+            return true;
+        }
+        if (const auto* cl = dynamic_cast<const ast::ClassStmt*>(s)) {
+            if (cl->body)
+                for (const auto& c : cl->body->statements)
+                    if (!checkBareLiteralInStmt(toks, c.get(), depth + 1, err))
+                        return false;
+            return true;
+        }
+        if (const auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            if (!checkBareLiteralInStmt(toks, i->init.get(), depth, err))
+                return false;
+            if (!checkBareLiteralInStmt(toks, i->thenBranch.get(), depth, err))
+                return false;
+            return checkBareLiteralInStmt(toks, i->elseBranch.get(), depth, err);
+        }
+        if (const auto* w = dynamic_cast<const ast::WhileStmt*>(s))
+            return checkBareLiteralInStmt(toks, w->body.get(), depth, err);
+        if (const auto* fo = dynamic_cast<const ast::ForStmt*>(s)) {
+            if (!checkBareLiteralInStmt(toks, fo->initializer.get(), depth, err))
+                return false;
+            return checkBareLiteralInStmt(toks, fo->body.get(), depth, err);
+        }
+        if (const auto* r = dynamic_cast<const ast::RangeStmt*>(s))
+            return checkBareLiteralInStmt(toks, r->body.get(), depth, err);
+        if (const auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            for (const auto& cc : sw->cases) {
+                if (!cc.body) continue;
+                for (const auto& c : cc.body->statements)
+                    if (!checkBareLiteralInStmt(toks, c.get(), depth + 1, err))
+                        return false;
+            }
+            return true;
+        }
+        if (const auto* t = dynamic_cast<const ast::TryStmt*>(s)) {
+            if (t->tryBlock)
+                for (const auto& c : t->tryBlock->statements)
+                    if (!checkBareLiteralInStmt(toks, c.get(), depth + 1, err))
+                        return false;
+            if (t->catchBlock)
+                for (const auto& c : t->catchBlock->statements)
+                    if (!checkBareLiteralInStmt(toks, c.get(), depth + 1, err))
+                        return false;
+            return true;
+        }
+        return true;
+    }
+
+    // 入口：整棵顶层语句表。定义在上面那个自递归函数**之后**，故无需前置声明。
+    static bool checkBareLiteralInStmts(
+            const std::vector<Token>& toks,
+            const std::vector<std::unique_ptr<ast::Stmt>>& stmts, int depth,
+            std::string& err) {
+        for (const auto& sp : stmts) {
+            if (!sp) continue;
+            if (!checkBareLiteralInStmt(toks, sp.get(), depth, err))
+                return false;
+        }
+        return true;
+    }
+
+    // 下钻**表达式**找 lambda：`f := func(){ 42 }` 的 lambda 体在表达式
+    //   内部（ShortVarDeclStmt 的 value），语句树走不到 ⇒ 漏检（缺口 B）。
+    //   找到 lambda 就检查它的体（BlockStmt），递归回 checkBareLiteralInStmt。
+    //
+    // 定义在 checkBareLiteralInStmt **之后**，故可直接调用它（无需前置声明）。
+    // ⚠ 只找 lambda，不检查表达式里的一般裸字面量 —— 那是另一类（见挂账）。
+    static bool checkLambdasInExpr(const std::vector<Token>& toks,
+                                    const ast::Expr* e, int depth,
+                                    std::string& err) {
+        if (!e) return true;
+        if (const auto* lam = dynamic_cast<const ast::LambdaExpr*>(e)) {
+            if (lam->body)
+                for (const auto& c : lam->body->statements)
+                    if (!checkBareLiteralInStmt(toks, c.get(), depth + 1, err))
+                        return false;
+            return true;                 // params 是标识符，不含表达式
+        }
+        if (const auto* m = dynamic_cast<const ast::MemberExpr*>(e))
+            return checkLambdasInExpr(toks, m->object.get(), depth, err);
+        if (const auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            return checkLambdasInExpr(toks, ix->object.get(), depth, err) &&
+                   checkLambdasInExpr(toks, ix->index.get(), depth, err);
+        }
+        if (const auto* rc = dynamic_cast<const ast::RecvExpr*>(e))
+            return checkLambdasInExpr(toks, rc->channel.get(), depth, err);
+        if (const auto* ty = dynamic_cast<const ast::TypeExpr*>(e))
+            return checkLambdasInExpr(toks, ty->elem.get(), depth, err);
+        if (const auto* mc = dynamic_cast<const ast::MakeChanExpr*>(e)) {
+            return checkLambdasInExpr(toks, mc->elemType.get(), depth, err) &&
+                   checkLambdasInExpr(toks, mc->capacity.get(), depth, err);
+        }
+        if (const auto* sl = dynamic_cast<const ast::SliceExpr*>(e)) {
+            return checkLambdasInExpr(toks, sl->object.get(), depth, err) &&
+                   checkLambdasInExpr(toks, sl->low.get(), depth, err) &&
+                   checkLambdasInExpr(toks, sl->high.get(), depth, err);
+        }
+        if (const auto* id = dynamic_cast<const ast::IncDecrExpr*>(e))
+            return checkLambdasInExpr(toks, id->target.get(), depth, err);
+        if (const auto* un = dynamic_cast<const ast::UnaryExpr*>(e))
+            return checkLambdasInExpr(toks, un->operand.get(), depth, err);
+        if (const auto* bi = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            return checkLambdasInExpr(toks, bi->left.get(), depth, err) &&
+                   checkLambdasInExpr(toks, bi->right.get(), depth, err);
+        }
+        if (const auto* as = dynamic_cast<const ast::AssignExpr*>(e)) {
+            return checkLambdasInExpr(toks, as->target.get(), depth, err) &&
+                   checkLambdasInExpr(toks, as->value.get(), depth, err);
+        }
+        if (const auto* ca = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (!checkLambdasInExpr(toks, ca->callee.get(), depth, err))
+                return false;
+            for (const auto& a : ca->arguments)
+                if (!checkLambdasInExpr(toks, a.get(), depth, err))
+                    return false;
+            return true;
+        }
+        if (const auto* te = dynamic_cast<const ast::TernaryExpr*>(e)) {
+            return checkLambdasInExpr(toks, te->cond.get(), depth, err) &&
+                   checkLambdasInExpr(toks, te->thenE.get(), depth, err) &&
+                   checkLambdasInExpr(toks, te->elseE.get(), depth, err);
+        }
+        if (const auto* mp = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (const auto& kv : mp->entries) {
+                if (!checkLambdasInExpr(toks, kv.first.get(), depth, err))
+                    return false;
+                if (!checkLambdasInExpr(toks, kv.second.get(), depth, err))
+                    return false;
+            }
+            return true;
+        }
+        if (const auto* li = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (const auto& el : li->elements)
+                if (!checkLambdasInExpr(toks, el.get(), depth, err))
+                    return false;
+            return true;
+        }
+        return true;   // LiteralExpr / VariableExpr：叶子，无子表达式
+    }
+
+    // ── P0-2：除数为字面量 0 的编译期拦截 ─────────────────────────────
+    //
+    // VM 侧这条检查在 SemanticAnalyzer 里。⚠ **2026-10-05 更正**：本函数原先
+    // 写着「native **不走** SemanticAnalyzer（两条前端只共享 Lexer）」——
+    // **那句话已陈旧**。NativeBackend 上面 :85 早就改成方案 (a)「复用 VM 的
+    // SemanticAnalyzer」，实测「变量未声明 / 除零字面量 / 裸函数名」在 native
+    // 上都是 rc=1 且与 VM 同一条消息。⇒ P0-2 这份拦截**现在是可以省掉的
+    // 重复**，留着无害；**未删，挂账** —— 删它要另立判据，不能顺手做。
     //
     // 判据与消息必须与 SemanticAnalyzer 里那份**逐字相同**：这是同一个规则的
     // 两处实现（各自前端里唯一的一份），改一处必须同时改另一处。
@@ -1318,7 +3059,53 @@ private:
             "（C++ 中整数除零是未定义行为）");
     }
 
-    // ─────────────────── 表达式生成（带类型标记）───────────────────
+    // 字符串字面量的发射。
+    //
+    // ≤7 字节走 EkoValue 的内联串（SSO），一次分配都没有；更长的字面量
+    // 每求值一次就 `new EkoStr` + `std::string::assign`（16 字节已超过
+    // libstdc++ 的 15 字节 SSO，等于两次堆分配）。字面量是不可变的，
+    // 同一调用点完全没必要重复分配 —— 发成函数级 static 单例，
+    // 首次构造后只剩一次 magic-static 的 guard 检查。
+    static std::string emitStrLiteral(const std::string& s) {
+        if (s.size() <= 7)
+            return "EkoValue::string_(\"" + escape(s) + "\")";
+        return "([]() -> const EkoValue& { static const EkoValue __eko_lit = "
+               "EkoValue::string_(\"" + escape(s) + "\"); return __eko_lit; }())";
+    }
+
+    // 若 callee（C++ 名）是已特化的本 TU 函数，按签名发调用并写 out。
+    // 返回 false 表示「不是特化函数」，调用方走原来的装箱路径。
+    bool emitSpecializedCall(const std::string& callee, const ast::CallExpr& c, EmitRes& out) {
+        auto sigIt = funcSigs_.find(callee);
+        if (sigIt == funcSigs_.end() || !sigIt->second.specialized) return false;
+        const FuncSig& sig = sigIt->second;
+        std::string sargs;
+        for (size_t i = 0; i < c.arguments.size(); ++i) {
+            if (i) sargs += ", ";
+            EmitRes a = emitExprRaw(*c.arguments[i]);
+            int pk = (i < sig.params.size()) ? sig.params[i] : K_NONNUM;
+            if (pk == K_INT) {
+                if (a.kind == EmitRes::NUM)
+                    sargs += a.isInt ? a.code : ("static_cast<long long>(" + a.code + ")");
+                else
+                    sargs += "(" + wrapVal(a) + ").asInt()";
+            } else if (pk == K_FLOAT) {
+                if (a.kind == EmitRes::NUM)
+                    sargs += a.isInt ? ("static_cast<double>(" + a.code + ")") : a.code;
+                else
+                    sargs += "(" + wrapVal(a) + ").asNum()";
+            } else {
+                sargs += wrapVal(a);
+            }
+        }
+        std::string call = callee + "(" + sargs + ")";
+        if (sig.ret == K_INT)        out = { call, EmitRes::NUM, true };
+        else if (sig.ret == K_FLOAT) out = { call, EmitRes::NUM, false };
+        else                         out = { call, EmitRes::VALUE };
+        return true;
+    }
+
+    // ── 表达式生成（带类型标记）───────────────────
     EmitRes emitExprRaw(const ast::Expr& e) {
         if (auto* l = dynamic_cast<const ast::LiteralExpr*>(&e)) {
             if (l->type == ast::LiteralExpr::Type::INT)
@@ -1331,10 +3118,46 @@ private:
             if (l->type == ast::LiteralExpr::Type::BOOL)
                 return { std::string("EkoValue::boolean_(") + (l->value == "true" ? "true" : "false") + ")", EmitRes::VALUE };
             if (l->type == ast::LiteralExpr::Type::STRING)
-                return { "EkoValue::string_(\"" + escape(l->value) + "\")", EmitRes::VALUE };
+                return { emitStrLiteral(l->value), EmitRes::VALUE };
             return { "EkoValue::nil_()", EmitRes::VALUE }; // NONE
         }
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(&e)) {
+            // ── M1 / G1：函数名当**值**（不是调用）────────────────────
+            //
+            // G1 之前这里一律发成裸 C++ 名：`add` → `add`，而 `add` 在生成
+            // 代码里是个 `void`-ish 的函数对象，套进 `var g = add` 就成了
+            // 「函数指针赋给 EkoValue」，g++ 直接编译失败。M0 时语义分析器
+            // 先把它拦成编译错误，native 从没走到这里；G1 落地后必须给出
+            // 真正的函数值。
+            //
+            // 发射形状：`eko_func_named("add", 2, [](const std::vector<EkoValue>& a){...})`
+            // —— 一个把 vector 拆成具名形参的 adapter。**必须逐字同名**：
+            // eko_runtime.h 里 eko_func_named / eko_call_value / eko_method_value
+            // 是唯一定义处，这里只拼调用。
+            //
+            // 判据是「这个名字在本 TU 里是个已定义的顶层函数」。
+            // builtin / struct 构造器 / 类名**不走这里**：它们的处理在下面
+            // 各自分支里，且形状不同（内建是固定名字的 wrapper）。
+            // 判据 = 「是个顶层函数」且「当前作用域里没有同名变量遮住它」。
+            //
+            // 后半个条件不能省：`func f(a){ var f := 1  return f }` 里 f 既是
+            // 顶层函数名也是局部量。只判前者会发出函数值 —— 而局部 f 在 C++
+            // 里是 `long long f = 1`，函数值分支被跳过、`a[0]` 里的形参 f 也
+            // 影子不赢顶层 f，于是整个函数的算术全错，且**编译得过**。
+            // varVisible 查的是 params + globals + 所有在途 varScopes，
+            // 正好是「C++ 里名字会被局部量吃掉」的全部情形。
+            if (isTopLevelFunc(v->name) && !varVisible(v->name)) {
+                // 发射的 C++ 名要走 vname（模块前缀）**并**处理 main 改名。
+                std::string cppName = vname(v->name);
+                if (!userMainName.empty() && v->name == userMainName)
+                    cppName = "eko_main";
+                return { "eko_func_named(\"" + escape(v->name) + "\", " +
+                              std::to_string(topFuncArity(v->name)) +
+                              ", [](const std::vector<EkoValue>& a) -> EkoValue { return " +
+                              cppName + "(" + adapterArgs(topFuncArity(v->name)) +
+                              "); })",
+                         EmitRes::VALUE };
+            }
             // 只有「可证明恒为 int」或「恒为 float」才走未装箱特化；仅知道它是
             // 数值但 int/float 不定时必须装箱，否则除法的截断行为会与 VM 分歧。
             // 判定用**源码名**（analyze 的键），发射用**改名后**的名字：
@@ -1343,6 +3166,23 @@ private:
             if (intVars.count(v->name))  return { n, EmitRes::NUM, true };
             if (floatVars.count(v->name)) return { n, EmitRes::NUM, false };
             return { n, EmitRes::VALUE };
+        }
+        // ── M1 / G1：函数字面量 `func(a, b) { ... }` ────────────────────
+        //
+        // 发成一个 `[&]` 捕获的 C++ lambda 装进 EkoFunc。
+        //
+        // `[&]` 而不是 `[=]`：VM 侧的 upvalue 是**共享单元**（引用语义），
+        // `[&]` 捕获的也是外层同一个 C++ 变量，两边同语义。用 `[=]` 会拷一份
+        // 快照，于是
+        //     n := 0
+        //     f := func() { n = n + 1 }
+        //     f()  f()  print(n)      // VM 给 2，native 给 0
+        // —— 这正是 Object.hpp:496 记的那个「快照 vs 共享」的坑，不能重蹈。
+        //
+        // 逃逸（lambda 被 return / 存进变量后带出定义它的栈帧）与
+        // emitNestedFunc 同一套限制，且同样在上方报错而不是生成 UB 代码。
+        if (auto* lam = dynamic_cast<const ast::LambdaExpr*>(&e)) {
+            return { emitLambda(*lam), EmitRes::VALUE };
         }
         if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e)) {
             EmitRes op = emitExprRaw(*u->operand);
@@ -1353,6 +3193,12 @@ private:
             return { "eko_not(" + wrapVal(op) + ")", EmitRes::VALUE };
         }
         if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
+            // 字符串字面量拼接在编译期折叠（"ab" + "cd" → "abcd"）。
+            if (b->op == "+") {
+                std::string folded;
+                if (foldStringConcat(b, folded))
+                    return { emitStrLiteral(folded), EmitRes::VALUE };
+            }
             EmitRes L = emitExprRaw(*b->left);
             EmitRes R = emitExprRaw(*b->right);
             static const std::set<std::string> arith = {"+","-","*","/","%"};
@@ -1445,7 +3291,7 @@ private:
                 if (name == "print")          callee = "eko_println";
                 else if (name == "input")     callee = "eko_input";
                 else if (name == "len")       callee = "eko_len";
-                else if (name == "cap")       callee = "eko_len";   // VM 里 cap 退化成 len
+                else if (name == "cap")       callee = "eko_cap";  // 06 报告 L1：读真实容量，不再映射成 eko_len
                 else if (name == "has")       callee = "eko_has";
                 else if (name == "int")       callee = "eko_int";
                 else if (name == "float64")   callee = "eko_float";
@@ -1482,9 +3328,9 @@ private:
                 // （让出调度）与 Scheduler::activeTasks()。
                 else if (name == "yield")     callee = "eko_yield";
                 else if (name == "tasks")     callee = "eko_tasks";
-                // 注意：没有 split —— VM 里就不存在这个内建，早先这里映射到
-                // eko_split，而那个函数在 eko_runtime.h 里根本没定义，
-                // 一旦有人写 split(...) 就是链接期错误。
+                // （历史注记：这里曾经没有 split —— 那条注释说「VM 里不存在
+                // 这个内建，映射到未定义的 eko_split 会在链接期炸」。2026-10
+                // 本批落地 H5 字符串库后 split 已是真正的内建，映射见下层。）
                 else if (name == "main")     callee = "eko_main";
                 // struct 构造。**必须留在同一条 else-if 链里**，不能另起一个
                 // `if (name == "new") { ... }` 语句 —— 那会把后面的
@@ -1518,18 +3364,201 @@ private:
                 // 与 VM 侧 Compiler.hpp 的 panic 分支一致（Go 里 `panic()`
                 // 等价于 panic(nil)，仍然终止）。两侧文案同为 `panic: nil`。
                 else if (name == "panic")   callee = "eko_panic";
+                // assert(cond, msg)：条件为假时 panic。
+                // 需要特殊处理：eko_assert 需要三个参数（cond, msg, line），
+                // 而 callee 映射只会生成两个参数的调用。
+                else if (name == "assert") {
+                    if (c->arguments.size() < 1)
+                        throw std::runtime_error(
+                            "native backend: assert() 需要至少 1 个参数");
+                    // 获取行号（从第一个参数的 AST 节点）
+                    long long line = c->arguments[0]->line;
+                    std::string call = "eko_assert(" + emitExprVal(*c->arguments[0]);
+                    if (c->arguments.size() >= 2) {
+                        call += ", " + emitExprVal(*c->arguments[1]);
+                    } else {
+                        call += ", EkoValue::string_(\"assertion failed\")";
+                    }
+                    call += ", " + std::to_string(line) + ")";
+                    return { call, EmitRes::VALUE };
+                }
                 // P()：struct 类型的零参构造
                 else if (structFields.count(name) && c->arguments.empty()) {
                     return { emitStructNew(name), EmitRes::VALUE };
+                }
+                // 标准库内建（正则 / JSON，06 报告 L14 / L15）。VM 侧由
+                // op_native1/2/3 在 libm 表未命中时转到 stdlibCall；这里映射到
+                // eko_runtime.h 的同名实现，两份语义逐条对齐（见各自段说明）。
+                // arity 不在这里查：传错个数会生成 eko_regex_match(a, b, c)
+                // 这种 C++ 编译错误，与下面的 mathFns 同口径。
+                else if (name == "regex_match")    callee = "eko_regex_match";
+                else if (name == "regex_search")   callee = "eko_regex_search";
+                else if (name == "regex_find")     callee = "eko_regex_find";
+                else if (name == "regex_replace")  callee = "eko_regex_replace";
+                else if (name == "json_parse")     callee = "eko_json_parse";
+                else if (name == "json_stringify") callee = "eko_json_stringify";
+                // H5 字符串库 / H10 深拷贝 / M11 / M10（06 号报告本批）。
+                // 实现全在 eko_runtime.h（ekolib 同名函数 + eko_stdlib_native
+                // 纯函数层），与 VM 侧 eko_stdlib_vm::stdlibCall 逐条对齐。
+                // `join` 的名字被两个语义共用（协程 join(task) / 字符串
+                // join(arr, sep)），见 Builtins.hpp 名单处注释：这里只吃
+                // **2 参**形态，其余实参个数当场给清晰编译错误 —— 与
+                // assert / new 的特判同款（`join(t)` 单参形态在本后端没有
+                // 发射通道，改动前也是生成未声明名 `join(...)` 的烂报错）。
+                else if (name == "split")         callee = "eko_split";
+                else if (name == "replace")       callee = "eko_replace";
+                else if (name == "trim")          callee = "eko_trim";
+                else if (name == "contains")      callee = "eko_contains";
+                else if (name == "indexOf")       callee = "eko_index_of";
+                else if (name == "toUpper")       callee = "eko_to_upper";
+                else if (name == "toLower")       callee = "eko_to_lower";
+                else if (name == "startsWith")    callee = "eko_starts_with";
+                else if (name == "endsWith")      callee = "eko_ends_with";
+                else if (name == "parseInt")      callee = "eko_parse_int";
+                else if (name == "parseFloat")    callee = "eko_parse_float";
+                else if (name == "substring")     callee = "eko_substring";
+                else if (name == "copy")          callee = "eko_deep_copy";
+                else if (name == "rand")          callee = "eko_rand";
+                else if (name == "now")           callee = "eko_now";
+                else if (name == "sort")          callee = "eko_sort";
+                else if (name == "readFile")      callee = "eko_read_file";
+                else if (name == "writeFile")     callee = "eko_write_file";
+                else if (name == "appendFile")    callee = "eko_append_file";
+                else if (name == "exists")        callee = "eko_exists";
+                else if (name == "join") {
+                    if (c->arguments.size() != 2)
+                        throw std::runtime_error(
+                            "native backend: 本后端只支持 join(arr, sep) 恰好 2 个实参"
+                            "（协程 join(task) 是 VM 专属内建）");
+                    callee = "eko_join_arr";
                 }
                 // libm 内建放最后（用表而不是继续加 else if）：19 个名字
                 // 串成 if 链会淹没上面那 8 行真正需要解释的映射。
                 // arity 不在这里查 —— 传错个数会生成 eko_sqrt(a, b) 这种
                 // C++ 编译错误，信息已经足够清楚。
                 else if (mathFns().count(name)) callee = mathFns().at(name);
-                else                          callee = name; // 用户函数
+                // ── M1 / G1：`g(args)` —— g 是一个装在变量里的函数值 ──────
+                //
+                // 走到这里说明：既不是内建、也不是模块成员、也不是顶层函数名。
+                // 那 g 就**一定是个变量**，而它被调用这件事在 eko 里只有一种
+                // 意思：它装着一个函数值（G1 之前这种写法根本编不出来，
+                // 所以「变量当被调方」在这条链上第一次成立）。
+                //
+                // 判据用 varVisible 而不是「不是全局」：形参、局部量、顶层量
+                // 都要算上。varVisible 查的正是「这个名字在 C++ 里是一个
+                // 变量」的全部情形。
+                //
+                // 为什么不直接落到末尾的 `callee = name`：那样会生成
+                //     g(EkoValue::integer(1LL), ...)
+                // 而 C++ 里 g 是 `EkoValue`，g++ 报
+                //     no match for call to '(EkoValue) (EkoValue)'
+                // 这条消息经 main.cpp 的翻译层变成「试图调用一个不可调用的值」，
+                // 看着像「eko 不支持可变调用」，而真实原因是**少发了一个
+                // eko_call_value** —— 一句会误导人去改语言的提示。
+                else if (varVisible(name) && !isNativeCallableName(name)) {
+                    std::string vals = "eko_call_value(" + emitExprVal(*ve) +
+                                       ", std::vector<EkoValue>{";
+                    for (size_t i = 0; i < c->arguments.size(); ++i) {
+                        if (i) vals += ", ";
+                        vals += emitExprVal(*c->arguments[i]);
+                    }
+                    vals += "})";
+                    return { vals, EmitRes::VALUE };
+                }
+                // 用户函数。必须走 vname：模块体里的裸名 `add(...)` 要变成
+                // `math__add(...)`，与定义/前向声明同一套改名规则。
+                else                          callee = vname(name);
+            } else if (auto* idx = dynamic_cast<const ast::IndexExpr*>(c->callee.get())) {
+                // ── M1 / G1：`v["k"](args)` / `v[i](args)` ────────────────
+                //
+                // 以前 callee 是裸表达式，拼出来是 `eko_index(v, "add")(3, 4)`
+                // —— C++ 里不存在这种语法，g++ 直接编译失败。这是「可变调用
+                // 解析器不接受」在 native 侧的**第二层**症状：第一层是语义
+                // 分析器先把函数名当值拦掉（已撤），第二层是这里的发射。
+                //
+                // 判据分两类，必须区分：
+                //   · 被调者是**字面量字符串下标** → 走 eko_call_value，
+                //     因为 eko_index 在 miss 时已经能返回绑定方法（eko_method_value）。
+                //   · 被调者是**函数名**（`math.add(...)` 那条 modulePrefix
+                //     分支已在上面处理掉）→ 也走 eko_call_value，此时
+                //     eko_index 取到的是 eko_func_named 造的函数值。
+                // 两种都能落到 eko_call_value 上，所以统一走它，不再判断形状 ——
+                // 判断形状反而会漏掉「下标是变量」的 `v[n](args)`。
+                //
+                // 为什么必须与 `x.M(args)` 分开：那条路的接收者是 x，
+                // 由 eko_method_call 负责；这里接收者是**被调的值自己**，
+                // 由 eko_call_value 负责。混起来会多传一个 self。
+                (void)idx;
+                std::string vals;
+                vals += emitExprVal(*c->callee);
+                vals += ", std::vector<EkoValue>{";
+                for (size_t i = 0; i < c->arguments.size(); ++i) {
+                    if (i) vals += ", ";
+                    vals += emitExprVal(*c->arguments[i]);
+                }
+                vals += "}";
+                return { "eko_call_value(" + vals + ")", EmitRes::VALUE };
+            } else if (auto* memv = dynamic_cast<const ast::MemberExpr*>(c->callee.get())) {
+                // 同上：`v.k(args)` 且 v 不是模块名。
+                //
+                // 走到这里说明 modulePrefix 那条分支没命中（否则上面已经返回了），
+                // 所以 v 是普通表达式：eko_get 在 miss 时会返回绑定方法，
+                // 命中时返回字段值。两种都由 eko_call_value 收口。
+                //
+                // **模块成员必须在这里再排除一次**：上面那段 `isModuleMember`
+                // 判断只挡住了 `eko_method_call` 那条路，没挡住本分支。
+                // `math.add(10, 20)` 于是被发成
+                //     eko_call_value(math__add, {10, 20})
+                // 而 math__add 是个 **C++ 函数**不是 EkoValue，g++ 报
+                // `invalid initialization of reference of type 'const EkoValue&'
+                // from expression of type 'EkoValue(EkoValue, EkoValue)'`
+                // （实测 test_import / test_native_gaps）。模块成员必须原样
+                // 落到末尾的 `callee + "(" + args + ")"`。
+                if (auto* recvVar = dynamic_cast<const ast::VariableExpr*>(
+                        memv->object.get());
+                    recvVar && modulePrefix.count(recvVar->name) > 0) {
+                    callee = emitExprVal(*c->callee);
+                    {
+                        EmitRes spec;
+                        if (emitSpecializedCall(callee, *c, spec)) return spec;
+                    }
+                    std::string margs;
+                    for (size_t i = 0; i < c->arguments.size(); ++i) {
+                        if (i) margs += ", ";
+                        margs += emitExprVal(*c->arguments[i]);
+                    }
+                    return { callee + "(" + margs + ")", EmitRes::VALUE };
+                }
+                std::string vals;
+                vals += emitExprVal(*c->callee);
+                vals += ", std::vector<EkoValue>{";
+                for (size_t i = 0; i < c->arguments.size(); ++i) {
+                    if (i) vals += ", ";
+                    vals += emitExprVal(*c->arguments[i]);
+                }
+                vals += "}";
+                return { "eko_call_value(" + vals + ")", EmitRes::VALUE };
+            } else if (auto* lamv = dynamic_cast<const ast::LambdaExpr*>(c->callee.get())) {
+                // `func(a,b){...}(1,2)` —— 立即调用函数字面量。
+                (void)lamv;
+                std::string vals;
+                vals += emitLambda(*lamv);
+                vals += ", std::vector<EkoValue>{";
+                for (size_t i = 0; i < c->arguments.size(); ++i) {
+                    if (i) vals += ", ";
+                    vals += emitExprVal(*c->arguments[i]);
+                }
+                vals += "}";
+                return { "eko_call_value(" + vals + ")", EmitRes::VALUE };
             } else {
                 callee = emitExprVal(*c->callee);
+            }
+            // ── 形参/返回去装箱：调用点按推断出的签名拆箱 ──
+            // callee 是 C++ 名（顶层函数就是源码名；模块函数已在
+            // `callee = vname(name)` 里变成 math__add）。
+            {
+                EmitRes spec;
+                if (emitSpecializedCall(callee, *c, spec)) return spec;
             }
             std::string args;
             for (size_t i = 0; i < c->arguments.size(); ++i) {
@@ -1663,8 +3692,10 @@ private:
         auto bindBoxed = [&](const std::string& name, const std::string& boxedExpr) {
             // 判定用源码名，发射用改名后的名字（模块顶层量：PI → math__PI）
             std::string n = vname(name);
-            if (globals.count(name)) {
-                o << t << n << " = " << boxedExpr << ";\n";
+            if (globals.count(name) && funcBodyDepth_ == 0) {
+                if (intVars.count(name))        o << t << n << " = (" << boxedExpr << ").asInt();\n";
+                else if (floatVars.count(name)) o << t << n << " = (" << boxedExpr << ").asNum();\n";
+                else                            o << t << n << " = " << boxedExpr << ";\n";
             } else if (varVisible(name)) {
                 // 同名再次 `:=` → 写穿（块级/函数级/闭包捕获均按 VM 平表槽位语义）。
                 if (intVars.count(name))        o << t << n << " = (" << boxedExpr << ").asInt();\n";
@@ -1684,8 +3715,17 @@ private:
         if (sv.values.size() == 1 && sv.names.size() == 1) {
             const std::string& name = sv.names[0];
             EmitRes r = emitExprRaw(*sv.values[0]);
-            if (globals.count(name)) {
-                o << t << vname(name) << " = " << wrapVal(r) << ";\n";
+            if (globals.count(name) && funcBodyDepth_ == 0) {
+                std::string n = vname(name);
+                // 同 VarStmt：只有 intVars/floatVars 才允许未装箱发射。
+                if (r.kind == EmitRes::NUM && (intVars.count(name) || floatVars.count(name)))
+                    o << t << n << " = " << r.code << ";\n";
+                else if (intVars.count(name))
+                    o << t << n << " = (" << wrapVal(r) << ").asInt();\n";
+                else if (floatVars.count(name))
+                    o << t << n << " = (" << wrapVal(r) << ").asNum();\n";
+                else
+                    o << t << n << " = " << wrapVal(r) << ";\n";
             } else if (varVisible(name)) {
                 // 同名再次 `:=` → 赋值（不再发声明），避免 g++ redeclaration。
                 std::string n = vname(name);
@@ -1701,11 +3741,41 @@ private:
                 o << t << (r.isInt ? "long long " : "double ") << vname(name)
                   << " = " << r.code << ";\n";
                 varDeclare(name);
+            } else if (intVars.count(name)) {
+                // 初始化式是 VALUE 但分析判定 int：按 int 声明并拆箱（同 VarStmt）
+                o << t << "long long " << vname(name) << " = ("
+                  << wrapVal(r) << ").asInt();\n";
+                varDeclare(name);
+            } else if (floatVars.count(name)) {
+                o << t << "double " << vname(name) << " = ("
+                  << wrapVal(r) << ").asNum();\n";
+                varDeclare(name);
             } else {
                 o << t << "EkoValue " << vname(name) << " = " << wrapVal(r) << ";\n";
                 varDeclare(name);
             }
             return;
+        }
+        // `v, ok := <-ch`：不是多返回值解构，而是「带 ok 的阻塞接收」。
+        if (sv.names.size() == 2 && sv.values.size() == 1) {
+            if (auto* rc = dynamic_cast<const ast::RecvExpr*>(sv.values[0].get())) {
+                EmitRes ch = emitExprRaw(*rc->channel);
+                const std::string chTmp = freshTmp("recvch");
+                o << t << "EkoValue " << chTmp << " = " << wrapVal(ch) << ";\n";
+                const std::string& vn = sv.names[0];
+                const std::string& on = sv.names[1];
+                auto ensure = [&](const std::string& name) {
+                    if (globals.count(name) && funcBodyDepth_ == 0) return;
+                    if (varVisible(name)) return;
+                    o << t << "EkoValue " << vname(name) << ";\n";
+                    varDeclare(name);
+                };
+                ensure(vn);
+                ensure(on);
+                o << t << vname(on) << " = EkoValue::boolean_("
+                  << "eko_chan_recv_ok(" << chTmp << ", " << vname(vn) << "));\n";
+                return;
+            }
         }
         // 一个值配多个名字 = 多返回值解构：`a, b := f()`
         //
@@ -1774,6 +3844,36 @@ private:
         return "eko_set(" + emitExprVal(*idx->object) + ", " + idxs + ", " + val + ")";
     }
 
+    // 自赋值快速路径：`x = append(x, e)` / `x = x + e`。
+    //
+    // 运行时用「唯一所有权」（引用计数 == 1）决定能不能原地写：
+    //   · 唯一 → 原地追加，O(1) 摊还；调用点马上把结果赋回 x，别名看不到中间态；
+    //   · 有别名 → 退回普通复制语义，输出与 VM 完全一致。
+    // 只匹配「目标是简单变量，且与第一个操作数同名」这一种形状。其它形状
+    // （`m[k] = append(m[k], e)`、`a = append(b, e)`）保持原样，不做猜测。
+    std::string emitSelfReuse(const std::string& name, const ast::Expr& rhs) {
+        if (auto* call = dynamic_cast<const ast::CallExpr*>(&rhs)) {
+            auto* cal = dynamic_cast<const ast::VariableExpr*>(call->callee.get());
+            if (cal && cal->name == "append" && call->arguments.size() == 2) {
+                auto* first = dynamic_cast<const ast::VariableExpr*>(call->arguments[0].get());
+                if (first && first->name == name) {
+                    return "eko_append_reuse(" + vname(name) + ", "
+                           + emitExprVal(*call->arguments[1]) + ")";
+                }
+            }
+        }
+        if (auto* bin = dynamic_cast<const ast::BinaryExpr*>(&rhs)) {
+            if (bin->op == "+") {
+                auto* left = dynamic_cast<const ast::VariableExpr*>(bin->left.get());
+                if (left && left->name == name) {
+                    return "eko_add_reuse(" + vname(name) + ", "
+                           + emitExprVal(*bin->right) + ")";
+                }
+            }
+        }
+        return "";
+    }
+
     // 赋值表达式（返回赋值表达式字符串，调用方负责结尾 ';'）
     std::string emitAssign(const ast::AssignExpr& a) {
         EmitRes rhs = emitExprRaw(*a.value);
@@ -1806,6 +3906,12 @@ private:
                 if (floatVars.count(v->name))
                     return n + " = (" + wrapVal(rhs) + ").asNum()";
                 return n + " = " + wrapVal(rhs); // int/float 未定：保持原样
+            }
+            // 装箱变量：唯一所有权时原地追加（见 emitSelfReuse）。
+            // 数值特化变量（numVars）不走这里 —— 它们的赋值是裸 C++ 类型。
+            {
+                std::string reuse = emitSelfReuse(v->name, *a.value);
+                if (!reuse.empty()) return n + " = " + reuse;
             }
             return n + " = " + wrapVal(rhs);
         }
@@ -1844,7 +3950,88 @@ private:
     }
 
     // ─────────────────── 语句生成 ───────────────────
+    // H3：给每条语句前插 `#line <eko行> "<eko文件>"`，使 g++ 报错和运行期
+    // __LINE__ 直接指向 .eko 源码行，而不是 .gen.cpp 行。空语句（struct /
+    // class 声明）不发 #line，避免悬空指令。
+
+    // ── 运行期行号：语句是否可能抛错 ──
+    //
+    // 只对含**调用**的语句写 `eko_cur_line()`，纯算术/赋值不写，避免给热循环
+    // 加全局 store。索引/成员访问在 native 里返回 nil，不会抛错，所以不算。
+    static bool exprCanThrow(const ast::Expr* e) {
+        if (!e) return false;
+        if (dynamic_cast<const ast::CallExpr*>(e)) return true;
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) return exprCanThrow(u->operand.get());
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+            return exprCanThrow(b->left.get()) || exprCanThrow(b->right.get());
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) return exprCanThrow(a->value.get());
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e))
+            return exprCanThrow(t->cond.get()) || exprCanThrow(t->thenE.get()) || exprCanThrow(t->elseE.get());
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e))
+            return exprCanThrow(ix->object.get()) || exprCanThrow(ix->index.get());
+        if (auto* m = dynamic_cast<const ast::MemberExpr*>(e)) return exprCanThrow(m->object.get());
+        if (auto* sl = dynamic_cast<const ast::SliceExpr*>(e))
+            return exprCanThrow(sl->object.get()) || exprCanThrow(sl->low.get()) || exprCanThrow(sl->high.get());
+        if (auto* l = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (auto& x : l->elements) if (exprCanThrow(x.get())) return true;
+            return false;
+        }
+        if (auto* mp = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (auto& kv : mp->entries)
+                if (exprCanThrow(kv.first.get()) || exprCanThrow(kv.second.get())) return true;
+            return false;
+        }
+        if (auto* rc = dynamic_cast<const ast::RecvExpr*>(e)) return exprCanThrow(rc->channel.get());
+        if (auto* mc = dynamic_cast<const ast::MakeChanExpr*>(e)) return exprCanThrow(mc->capacity.get());
+        if (auto* id = dynamic_cast<const ast::IncDecrExpr*>(e)) return exprCanThrow(id->target.get());
+        return false;
+    }
+    static bool stmtCanThrow(const ast::Stmt* s) {
+        if (!s) return false;
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) return exprCanThrow(es->expression.get());
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) return exprCanThrow(v->initializer.get());
+        if (auto* sv = dynamic_cast<const ast::ShortVarDeclStmt*>(s)) {
+            for (auto& e : sv->values) if (exprCanThrow(e.get())) return true;
+            return false;
+        }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s))
+            return stmtCanThrow(i->init.get()) || exprCanThrow(i->condition.get());
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) return exprCanThrow(w->condition.get());
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s))
+            return stmtCanThrow(f->initializer.get()) || exprCanThrow(f->condition.get()) ||
+                   exprCanThrow(f->increment.get());
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s)) return exprCanThrow(r->collection.get());
+        if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) return exprCanThrow(rs->value.get());
+        if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(s)) {
+            for (auto& a : cs->arguments) if (exprCanThrow(a.get())) return true;
+            return false;
+        }
+        if (auto* sn = dynamic_cast<const ast::SendStmt*>(s))
+            return exprCanThrow(sn->channel.get()) || exprCanThrow(sn->value.get());
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) return exprCanThrow(sw->discriminant.get());
+        // select 的发送分支会抛「向已关闭的 channel 发送」，所以整条语句按可抛处理
+        if (dynamic_cast<const ast::SelectStmt*>(s)) return true;
+        if (dynamic_cast<const ast::GoStmt*>(s)) return true;
+        if (dynamic_cast<const ast::DeferStmt*>(s)) return true;
+        return false;
+    }
+
     std::string emitStmt(const ast::Stmt& s, int ind) {
+        std::string body = emitStmtBody(s, ind);
+        if (body.empty()) return body;
+        std::string pre;
+        if (s.line > 0 && stmtCanThrow(&s))
+            pre = I(ind) + "eko_cur_line() = " + std::to_string(s.line) +
+                  "; eko_cur_col() = " + std::to_string(s.column) + ";\n";
+        if (s.line > 0 && !srcFile_.empty()) {
+            std::string f = srcFile_;
+            for (char& c : f) if (c == '\\') c = '/';
+            return "#line " + std::to_string(s.line) + " \"" + f + "\"\n" + pre + body;
+        }
+        return pre + body;
+    }
+
+    std::string emitStmtBody(const ast::Stmt& s, int ind) {
         std::string t = I(ind);
         if (dynamic_cast<const ast::StructStmt*>(&s)) {
             // struct 只是**类型声明**：字段信息已由 collectStructsIn 收进
@@ -1866,9 +4053,22 @@ private:
             return o.str();
         }
         if (auto* v = dynamic_cast<const ast::VarStmt*>(&s)) {
-            // 顶层 var 已在文件作用域声明成 EkoValue 全局量，这里只能赋值，
-            // 不能再声明一遍（重复定义），也不能走数值特化（类型对不上）。
-            if (globals.count(v->name)) {
+            // 顶层 var 已在文件作用域声明成（可能特化的）全局量，这里只能赋值，
+            // 不能再声明一遍（重复定义）。
+            // 「顶层全局赋值」只在最外层作用域成立；函数体 / 嵌套块里的同名
+            // `var` 是**局部声明**（即使它与某个全局同名），必须走下面的局部
+            // 分支，否则会写进全局（prelude 的 floor/ceil 就是这种）。
+            if (globals.count(v->name) && funcBodyDepth_ == 0) {
+                // 只有已定类型（intVars/floatVars，声明为 long long/double）
+                // 才拆箱；仅 numVars（类型未定，声明为 EkoValue）仍走装箱。
+                if ((intVars.count(v->name) || floatVars.count(v->name)) && v->initializer) {
+                    EmitRes r = emitExprRaw(*v->initializer);
+                    std::string rhs;
+                    if (r.kind == EmitRes::NUM) rhs = r.code;
+                    else if (intVars.count(v->name)) rhs = "(" + wrapVal(r) + ").asInt()";
+                    else rhs = "(" + wrapVal(r) + ").asNum()";
+                    return t + vname(v->name) + " = " + rhs + ";\n";
+                }
                 return t + vname(v->name) + " = "
                        + (v->initializer ? wrapVal(emitExprRaw(*v->initializer))
                                          : std::string("EkoValue::nil_()")) + ";\n";
@@ -1883,6 +4083,16 @@ private:
                     if (r.kind == EmitRes::NUM)
                         return t + (r.isInt ? "long long " : "double ") + v->name
                                  + " = " + r.code + ";\n";
+                    // 初始化式是 VALUE（`%` / `/` 走 eko_mod/eko_div 等），但
+                    // 分析判定该变量是 int/float —— 必须按分析的类型声明并拆箱，
+                    // 否则使用点按 NUM 发射会与 EkoValue 声明冲突
+                    // （实测 nogc_oom_small_block 的 k：long long < EkoValue）。
+                    if (intVars.count(v->name))
+                        return t + "long long " + v->name + " = ("
+                                 + wrapVal(r) + ").asInt();\n";
+                    if (floatVars.count(v->name))
+                        return t + "double " + v->name + " = ("
+                                 + wrapVal(r) + ").asNum();\n";
                 }
                 // 推断与实情不符的极少数情况：回退为 EkoValue
                 return t + "EkoValue " + v->name + " = "
@@ -1919,8 +4129,15 @@ private:
             if (cs->command == "print") {
                 if (cs->arguments.empty())
                     return t + "eko_println(EkoValue::nil_());\n";
-                if (cs->arguments.size() == 1)
-                    return t + "eko_println(" + emitExprVal(*cs->arguments[0]) + ");\n";
+                if (cs->arguments.size() == 1) {
+                    // 数值实参走纯 C 快路径：不构造 std::string，避免把
+                    // libstdc++ 拉进导入表（启动 +1.4ms）。格式与 eko_print_impl
+                    // 的 INT/NUM 分支逐字节相同。
+                    EmitRes r = emitExprRaw(*cs->arguments[0]);
+                    if (r.kind == EmitRes::NUM)
+                        return t + (r.isInt ? "eko_println_int(" : "eko_println_num(") + r.code + ");\n";
+                    return t + "eko_println(" + wrapVal(r) + ");\n";
+                }
                 // 多实参：非末位「值 + 一个空格」但不换行，末位换行。
                 // 与 VM 的 OP_PRINT_ARG / OP_PRINT 一一对应，两个后端逐行一致。
                 // 写成独立语句而非一个大拼接：拼接要求各实参先转成字符串
@@ -1937,8 +4154,7 @@ private:
                 // 加了花括号后 guard 的作用域止于本条语句，块内可重复出现。
                 std::string expr = "{ eko_print_guard __pg; (void)__pg; ";
                 for (size_t i = 0; i + 1 < cs->arguments.size(); ++i) {
-                    expr += "eko_print_impl(std::cout, " + emitExprVal(*cs->arguments[i]) + "); ";
-                    expr += "std::cout << ' '; ";
+                    expr += "eko_print_to(" + emitExprVal(*cs->arguments[i]) + "); ";
                 }
                 expr += "eko_println(" + emitExprVal(*cs->arguments.back()) + "); }";
                 return t + expr + "\n";
@@ -1988,18 +4204,96 @@ private:
             varScopes.pop_back();
             return o.str();
         }
-        if (auto* tr = dynamic_cast<const ast::TryStmt*>(&s)) {
-            // try/catch → C++ try/catch。本后端的运行时不用异常做控制流，
-            // 所以 catch 基本不会命中；仍按原结构生成以保持形状。
+        // select：接收 / 发送分支 + default；无 default 时条件变量等待（非忙等）
+        if (auto* sel = dynamic_cast<const ast::SelectStmt*>(&s)) {
             std::ostringstream o;
-            o << t << "try {\n";
+            o << t << "{\n";
+            std::vector<std::string> chVars(sel->cases.size());
+            std::vector<std::string> valVars(sel->cases.size());
+            for (size_t i = 0; i < sel->cases.size(); ++i) {
+                const auto& c = sel->cases[i];
+                if (!c.channel) continue;
+                // 通道（以及发送值）都只求值一次：Go 的 select 在进入时求值
+                chVars[i] = "__sel_ch" + std::to_string(i);
+                o << t << "    EkoValue " << chVars[i] << " = "
+                  << emitExprVal(*c.channel) << ";\n";
+                if (c.isSend()) {
+                    valVars[i] = "__sel_val" + std::to_string(i);
+                    o << t << "    EkoValue " << valVars[i] << " = "
+                      << emitExprVal(*c.sendValue) << ";\n";
+                }
+            }
+            o << t << "    for (;;) {\n";
+            o << t << "        uint64_t __sel_epoch = eko_select_epoch();\n";
+            bool hasDefault = false;
+            size_t defIdx = 0;
+            for (size_t i = 0; i < sel->cases.size(); ++i) {
+                const auto& c = sel->cases[i];
+                if (!c.channel) { hasDefault = true; defIdx = i; continue; }
+                if (c.isSend()) {
+                    o << t << "        if (eko_chan_try_send(" << chVars[i] << ", "
+                      << valVars[i] << ")) {\n";
+                } else if (!c.okVar.empty()) {
+                    o << t << "        { EkoValue __sel_v; EkoValue __sel_ok;"
+                      << " if (eko_chan_try_recv_ok(" << chVars[i]
+                      << ", __sel_v, __sel_ok)) {\n";
+                } else {
+                    o << t << "        { EkoValue __sel_v; if (eko_chan_try_recv("
+                      << chVars[i] << ", __sel_v)) {\n";
+                }
+                if (!c.var.empty())
+                    o << t << "            EkoValue " << c.var << " = __sel_v;\n";
+                if (!c.okVar.empty())
+                    o << t << "            EkoValue " << c.okVar << " = __sel_ok;\n";
+                o << emitStmt(*c.body, ind + 3);
+                o << t << "            break;\n";
+                // 接收多一层 `{ EkoValue __sel_v; ... }` 作用域
+                o << t << (c.isSend() ? "        }\n" : "        } }\n");
+            }
+            if (hasDefault) {
+                o << emitStmt(*sel->cases[defIdx].body, ind + 2);
+                o << t << "        break;\n";
+            } else {
+                // epoch 在**尝试分支之前**读：任何 send/close/接收者就位都会
+                // 推进 epoch，所以「尝试失败 → 等 epoch 变化」不会丢唤醒。
+                // 等待期间把无缓冲 channel 登记成「有接收者在等」，否则对端
+                // 的发送方看不到我们 → 真 rendezvous 会死锁。
+                for (size_t i = 0; i < sel->cases.size(); ++i)
+                    if (sel->cases[i].channel)
+                        o << t << "        eko_chan_sel_begin(" << chVars[i] << ");\n";
+                o << t << "        eko_select_wait(__sel_epoch);\n";
+                for (size_t i = 0; i < sel->cases.size(); ++i)
+                    if (sel->cases[i].channel)
+                        o << t << "        eko_chan_sel_end(" << chVars[i] << ");\n";
+            }
+            o << t << "    }\n";
+            o << t << "}\n";
+            return o.str();
+        }
+
+        if (auto* tr = dynamic_cast<const ast::TryStmt*>(&s)) {
+            // try/catch → C++ try/catch。
+            // EkoPanic（panic）**不**被捕获：先 catch 再原样 throw，保持
+            // 「panic 终止」的语义（与 VM 一致）；普通运行期错误由
+            // std::exception 分支接住，e 绑定到消息字符串。
+            std::ostringstream o;
+            o << t << "{\n";
+            o << t << "    try {\n";
             varScopes.push_back({});
-            o << emitStmt(*tr->tryBlock, ind + 1);
+            o << emitStmt(*tr->tryBlock, ind + 2);
             varScopes.pop_back();
-            o << t << "} catch (...) {\n";
+            o << t << "    } catch (const std::bad_alloc&) { throw; }\n";
+            // EkoPanic 也是 std::exception：panic 与运行期错误都在这里接住，
+            // e 拿到原始消息（panic 是 "panic: ..."，与 VM 一致）。
+            o << t << "    catch (const std::exception& __eko_ex) {\n";
+            if (!tr->catchVar.empty())
+                o << t << "        EkoValue " << tr->catchVar
+                  << " = EkoValue::string_(__eko_ex.what());\n";
             varScopes.push_back({});
-            o << emitStmt(*tr->catchBlock, ind + 1);
+            if (!tr->catchVar.empty()) varScopes.back().insert(tr->catchVar);
+            o << emitStmt(*tr->catchBlock, ind + 2);
             varScopes.pop_back();
+            o << t << "    }\n";
             o << t << "}\n";
             return o.str();
         }
@@ -2012,10 +4306,18 @@ private:
         }
         if (auto* rg = dynamic_cast<const ast::RangeStmt*>(&s)) {
             // for k, v := range coll
-            // 语义与 Go 相反：单变量是**值**，双变量才是 (键/下标, 值)。
-            // 迭代的是**快照**（先取 len），与 VM 一致。
             //
-            // map 与数组走两条完全不同的循环，靠**运行期** __coll.isMap() 分流，
+            // **单变量给「键」，与 Go 对齐**（06 号报告 L2）。parser.hpp 把
+            // `for v := range c` 记成 keyVar="" / valueVar=v，本函数**不再**
+            // 把那个 v 当值用，而是当作键位（map 的键 / 序列的下标）：
+            //     for i := range m     -> i 是 m 的键
+            //     for i := range a     -> i 是 a 的下标
+            //     for i := range s     -> i 是 s 各码点起点的字节下标
+            // 要值必须写两变量 `for i, v := range c`。
+            //
+            // 改前单变量给的是**值**，与 Go 相反（map 给值、数组给元素）。
+            //
+            // map 与数组/字符串走两条完全不同的循环，靠**运行期** __coll.isMap() 分流，
             // 不再靠编译期猜。编译期猜原来是 collIsMap()：它只能认出「用 map
             // 字面量初始化的变量」，于是函数参数、从函数返回的 map、
             // `var m = {}` 后逐条插入的局部 map 全都判不出来 —— 而判不出来
@@ -2026,6 +4328,10 @@ private:
             //
             // map 必须按 VM 的**桶遍历顺序**遍历 —— VM 侧是「桶号升序 + 桶内
             // 链表」，而 map 的元素在 EkoMap 里不是连续数组，eko_index 拿不到第 i 项。
+            //
+            // 单变量时「键位」落在哪个名字上：keyVar 为空就用 valueVar 的名字。
+            const std::string __kn = rg->keyVar.empty() ? rg->valueVar : rg->keyVar;
+            const std::string __vn = rg->keyVar.empty() ? std::string() : rg->valueVar;
             std::ostringstream o;
             o << t << "{\n";
             o << I(ind + 1) << "EkoValue __coll = " << emitExprVal(*rg->collection) << ";\n";
@@ -2047,29 +4353,54 @@ private:
               <<             "[&](const std::string& __k, const EkoValue& __v) "
               <<             "{ __ents.push_back(std::make_pair(__k, __v)); });\n";
             o << I(ind + 2) << "for (size_t __e = 0; __e < __ents.size(); ++__e) {\n";
-            if (!rg->keyVar.empty())
-                o << I(ind + 3) << "EkoValue " << rg->keyVar << " = EkoValue::string_(__ents[__e].first);\n";
-            if (!rg->valueVar.empty())
-                o << I(ind + 3) << "EkoValue " << rg->valueVar << " = __ents[__e].second;\n";
+            if (!__kn.empty())
+                o << I(ind + 3) << "EkoValue " << __kn << " = EkoValue::string_(__ents[__e].first);\n";
+            if (!__vn.empty())
+                o << I(ind + 3) << "EkoValue " << __vn << " = __ents[__e].second;\n";
             varScopes.push_back({});
-            if (!rg->keyVar.empty())   varScopes.back().insert(rg->keyVar);
-            if (!rg->valueVar.empty()) varScopes.back().insert(rg->valueVar);
+            if (!__kn.empty()) varScopes.back().insert(__kn);
+            if (!__vn.empty()) varScopes.back().insert(__vn);
             o << emitStmt(*rg->body, ind + 3);
             varScopes.pop_back();
             o << I(ind + 2) << "}\n";
             o << I(ind + 1) << "} else {\n";
-            o << I(ind + 2) << "long long __n = eko_len(__coll).asInt();\n";
-            o << I(ind + 2) << "for (long long __i = 0; __i < __n; ++__i) {\n";
+            // 键位序列。数组/向量是 0..len-1；**字符串是各码点起点的字节
+            // 下标**（Go 的 `for i := range s` 就是这个序列）。
+            //
+            // 改前这里是 `for (__i = 0; __i < eko_len; ++__i)`，即**逐字节**。
+            // 对 "中a文" 那就是 0..6 共 7 次，而 Go 只有 0/3/6 三次；与 VM 的
+            // 码点语义也对不上（VM 改前同样逐字节、且吐的是半个 UTF-8 序列）。
+            // 判定「码点起点」用与 eko_index / StringObject::seqLenAt 相同的规则：
+            // 0b10xxxxxx 是续字节，不是一个码点的起点。
+            o << I(ind + 2) << "std::vector<long long> __idxs;\n";
+            o << I(ind + 2) << "if (__coll.isStr()) {\n";
+            o << I(ind + 3) << "std::string_view __s = __coll.asStr();\n";
+            o << I(ind + 3) << "size_t __p = 0;\n";
+            o << I(ind + 3) << "while (__p < __s.size()) {\n";
+            o << I(ind + 4) << "unsigned char __b = (unsigned char)__s[__p];\n";
+            o << I(ind + 4) << "size_t __w = 1;\n";
+            o << I(ind + 4) << "if (__b >= 0xF0) __w = 4; else if (__b >= 0xE0) __w = 3; else if (__b >= 0xC0) __w = 2;\n";
+            o << I(ind + 4) << "if (__b >= 0x80 && __b < 0xC0) { ++__p; continue; }\n";
+            o << I(ind + 4) << "if (__p + __w > __s.size()) __w = __s.size() - __p;\n";
+            o << I(ind + 4) << "__idxs.push_back((long long)__p);\n";
+            o << I(ind + 4) << "__p += __w;\n";
+            o << I(ind + 3) << "}\n";
+            o << I(ind + 2) << "} else {\n";
+            o << I(ind + 3) << "long long __n = eko_len(__coll).asInt();\n";
+            o << I(ind + 3) << "for (long long __i = 0; __i < __n; ++__i) __idxs.push_back(__i);\n";
+            o << I(ind + 2) << "}\n";
+            o << I(ind + 2) << "for (long long __e = 0; __e < (long long)__idxs.size(); ++__e) {\n";
+            o << I(ind + 3) << "long long __i = __idxs[__e];\n";
             o << I(ind + 3) << "EkoValue __v = eko_index(__coll, EkoValue::integer(__i));\n";
             // 循环变量在循环体内**声明**：for 体自带作用域，每轮重新绑定，
             // 既避免了 C++ 的重复定义，也让闭包捕获到的是本轮的副本。
-            if (!rg->keyVar.empty())
-                o << I(ind + 3) << "EkoValue " << rg->keyVar << " = EkoValue::integer(__i);\n";
-            if (!rg->valueVar.empty())
-                o << I(ind + 3) << "EkoValue " << rg->valueVar << " = __v;\n";
+            if (!__kn.empty())
+                o << I(ind + 3) << "EkoValue " << __kn << " = EkoValue::integer(__i);\n";
+            if (!__vn.empty())
+                o << I(ind + 3) << "EkoValue " << __vn << " = __v;\n";
             varScopes.push_back({});
-            if (!rg->keyVar.empty())   varScopes.back().insert(rg->keyVar);
-            if (!rg->valueVar.empty()) varScopes.back().insert(rg->valueVar);
+            if (!__kn.empty()) varScopes.back().insert(__kn);
+            if (!__vn.empty()) varScopes.back().insert(__vn);
             o << emitStmt(*rg->body, ind + 3);
             varScopes.pop_back();
             o << I(ind + 2) << "}\n";
@@ -2118,14 +4449,17 @@ private:
               //
               // 落到临时量这一步在**发起线程**上执行，lambda 按值捕获的又
               // 是自动变量，两个条件凑齐才是 spawn-time 语义。
-              std::string callee = emitExprVal(*call->callee);
               std::string decls, passed;
               for (size_t i = 0; i < call->arguments.size(); ++i) {
                   decls  += "EkoValue __go" + std::to_string(i) + " = "
                          +  emitExprVal(*call->arguments[i]) + "; ";
                   passed += (i ? ", " : "") + std::string("__go") + std::to_string(i);
               }
-              return t + "{ " + decls + "eko_go([=]{ " + callee + "(" + passed + "); }); }\n";
+              // 被调方的形状由 emitGoDeferCall 决定，**不是** emitExprVal(callee)
+              // 再拼 `(` —— 见那个函数的注释（M1 之后顶层函数名是函数**值**，
+              // 直接拼 `(` 会生成 `eko_func_named(...)()`）。
+              std::string invoke = emitGoDeferCall(*call->callee, passed);
+              return t + "{ " + decls + "eko_go([=]{ " + invoke + "; }); }\n";
             }
             // 不是调用表达式（parser 目前不会产生这种 go）：直接包一层。
             return t + "eko_go([=]{ " + emitExprVal(*g->call) + "; });\n";
@@ -2145,15 +4479,16 @@ private:
             // 变量，于是拿到的是登记那一刻的快照 —— 与 Go、也与 VM 的
             // op_defer_push（注册时把实参弹出存进 DeferredCall）一致。
             if (auto* call = dynamic_cast<const ast::CallExpr*>(d->call.get())) {
-                std::string callee = emitExprVal(*call->callee);
                 std::string decls, passed;
                 for (size_t i = 0; i < call->arguments.size(); ++i) {
                     decls  += "EkoValue __df" + std::to_string(i) + " = "
                              +  emitExprVal(*call->arguments[i]) + "; ";
                     passed += (i ? ", " : "") + std::string("__df") + std::to_string(i);
                 }
-                return t + "{ " + decls + "__ds.push([=]{ " + callee + "("
-                     + passed + "); }); }\n";
+                // 同 go：见 emitGoDeferCall 的注释。
+                std::string invoke = emitGoDeferCall(*call->callee, passed);
+                return t + "{ " + decls + "__ds.push([=]{ " + invoke
+                     + "; }); }\n";
             }
             // 不是调用表达式：只能整体延后到出口时刻求值。
             return t + "__ds.push([&]{ " + emitExprVal(*d->call) + "; });\n";
@@ -2227,7 +4562,23 @@ private:
             return o.str();
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(&s)) {
-            if (r->value) return t + "return " + emitExprVal(*r->value) + ";\n";
+            if (r->value) {
+                if (currentRetKind_ == K_INT) {
+                    EmitRes e = emitExprRaw(*r->value);
+                    std::string v = (e.kind == EmitRes::NUM)
+                        ? (e.isInt ? e.code : "static_cast<long long>(" + e.code + ")")
+                        : "(" + wrapVal(e) + ").asInt()";
+                    return t + "return " + v + ";\n";
+                }
+                if (currentRetKind_ == K_FLOAT) {
+                    EmitRes e = emitExprRaw(*r->value);
+                    std::string v = (e.kind == EmitRes::NUM)
+                        ? (e.isInt ? "static_cast<double>(" + e.code + ")" : e.code)
+                        : "(" + wrapVal(e) + ").asNum()";
+                    return t + "return " + v + ";\n";
+                }
+                return t + "return " + emitExprVal(*r->value) + ";\n";
+            }
             return t + "return EkoValue::nil_();\n";
         }
         if (dynamic_cast<const ast::BreakStmt*>(&s))    return t + "break;\n";
@@ -2283,6 +4634,46 @@ private:
         if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
             for (auto& cs : sw->cases) if (stmtHasFunc(cs.body.get())) return true;
         }
+        return false;
+    }
+
+    // 体内（任意深度，含函数 / 类方法）是否出现某个语句种类。
+    // wantGo=true 找 go；false 找 try。
+    static bool stmtHasKind(const ast::Stmt* s, bool wantGo) {
+        if (!s) return false;
+        if (wantGo) { if (dynamic_cast<const ast::GoStmt*>(s)) return true; }
+        else        { if (dynamic_cast<const ast::TryStmt*>(s)) return true; }
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& x : b->statements) if (stmtHasKind(x.get(), wantGo)) return true;
+            return false;
+        }
+        if (auto* f = dynamic_cast<const ast::FuncStmt*>(s))
+            return f->body && stmtHasKind(f->body.get(), wantGo);
+        if (auto* c = dynamic_cast<const ast::ClassStmt*>(s)) {
+            if (c->body) for (auto& x : c->body->statements) if (stmtHasKind(x.get(), wantGo)) return true;
+            return false;
+        }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s))
+            return stmtHasKind(i->init.get(), wantGo) || stmtHasKind(i->thenBranch.get(), wantGo) ||
+                   stmtHasKind(i->elseBranch.get(), wantGo);
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) return stmtHasKind(w->body.get(), wantGo);
+        if (auto* fo = dynamic_cast<const ast::ForStmt*>(s))
+            return stmtHasKind(fo->initializer.get(), wantGo) || stmtHasKind(fo->body.get(), wantGo);
+        if (auto* r = dynamic_cast<const ast::RangeStmt*>(s)) return stmtHasKind(r->body.get(), wantGo);
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            for (auto& cs : sw->cases) if (stmtHasKind(cs.body.get(), wantGo)) return true;
+            return false;
+        }
+        return false;
+    }
+    static bool stmtHasTry(const ast::Stmt* s) { return stmtHasKind(s, false); }
+    static bool stmtHasGo(const ast::Stmt* s)  { return stmtHasKind(s, true); }
+    static bool bodyHasGo(const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        for (auto& s : stmts) if (stmtHasGo(s.get())) return true;
+        return false;
+    }
+    static bool bodyHasTry(const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        for (auto& s : stmts) if (stmtHasTry(s.get())) return true;
         return false;
     }
 
@@ -2372,10 +4763,29 @@ private:
     }
 
     std::string emitFuncDef(const ast::FuncStmt& f, const std::string* nameOverride = nullptr) {
+        FuncDepthGuard _fdg(funcBodyDepth_);
+        // M1：本函数体是一帧，里面可能有 lambda 捕获形参/局部量并逃出去。
+        checkFrameLambdaEscape(f);
         std::ostringstream o;
         std::string fname = nameOverride ? *nameOverride : f.name;
-        o << "EkoValue " << fname << "(";
-        for (size_t i = 0; i < f.params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << f.params[i]; }
+        // 签名特化只对本 TU 里登记过的函数生效（顶层函数 / 模块函数）；
+        // 类方法不在 funcCpp_ 里，保持装箱。
+        const FuncSig* sig = nullptr;
+        {
+            auto ci = funcCpp_.find(&f);
+            if (ci != funcCpp_.end() && ci->second == fname) {
+                auto it = funcSigs_.find(fname);
+                if (it != funcSigs_.end()) sig = &it->second;
+            }
+        }
+        int savedRetKind = currentRetKind_;
+        currentRetKind_ = sig ? sig->ret : K_NONNUM;
+        o << (sig ? cppKind(sig->ret) : "EkoValue") << " " << fname << "(";
+        for (size_t i = 0; i < f.params.size(); ++i) {
+            if (i) o << ", ";
+            int k = sig ? sig->params[i] : K_NONNUM;
+            o << cppKind(k) << " " << f.params[i];
+        }
         o << ") {\n";
         // 闭包逃逸检查需要知道「当前函数的完整函数体」，在 emitStmt 之前挂上。
         auto* savedBody = currentFuncBody;
@@ -2408,11 +4818,20 @@ private:
         }
         // 已有 return 时不再补兜底：原来无条件追加 `return EkoValue::nil_();`
         // 会生成不可达代码，虽能编译但掩盖了「函数末尾缺 return」的真实情况。
-        if (!hasReturn) o << "    return EkoValue::nil_();\n";
+        //
+        // 特化返回的函数不能补 `nil_()`（返回类型是 long long/double）。
+        // 这类函数在 planFuncSigs 里已用 definitelyReturns 证明「没有可达的
+        // 落空路径」，所以下面的零值是**不可达**的，不会改变语义。
+        if (!hasReturn) {
+            if (currentRetKind_ == K_INT)        o << "    return 0LL;\n";
+            else if (currentRetKind_ == K_FLOAT) o << "    return 0.0;\n";
+            else                                 o << "    return EkoValue::nil_();\n";
+        }
         currentFuncBody = savedBody;
         numVars = savedNum;
         intVars = savedInt;
         floatVars = savedFloat;
+        currentRetKind_ = savedRetKind;
         varScopes.clear();
         o << "}\n\n";
         return o.str();

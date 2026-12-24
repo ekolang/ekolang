@@ -8,6 +8,8 @@
 #include <vector>
 #include <mutex>
 #include <condition_variable>
+#include <atomic>
+#include <unordered_map>
 
 enum class ObjectType : uint8_t {
     STRING,
@@ -18,6 +20,7 @@ enum class ObjectType : uint8_t {
     CHANNEL,
     SOCKET,   // 网络套接字（配合 runtime/ 的 park/resume I/O）
     TASK,     // 协程句柄
+    WEAK_REF, // 弱引用（预留：不阻止目标对象被 GC 回收）
 };
 
 // `__` 开头的键是**语言内建的**，不是程序数据：不参与 print、range、len。
@@ -56,10 +59,16 @@ struct Object {
     ObjectType type;
     uint8_t marked;
     uint32_t size;
+    // next 同时承担两个角色：
+    //   1. GC 对象链表指针（mark-sweep 阶段）
+    //   2. forwarding pointer（未来压缩 GC 阶段）—— 对象被搬移后，
+    //      这里存新地址，标记阶段通过它追踪搬移后的位置。
+    // 复用而非新增字段，避免增大每个对象的内存开销。
     Object* next;
+    bool is_weak;  // 弱引用标志：true 表示此对象是弱引用，不阻止目标被 GC 回收
 
-    Object() : type(ObjectType::STRING), marked(0), size(0), next(nullptr) {}
-    Object(ObjectType t) : type(t), marked(0), size(0), next(nullptr) {}
+    Object() : type(ObjectType::STRING), marked(0), size(0), next(nullptr), is_weak(false) {}
+    Object(ObjectType t) : type(t), marked(0), size(0), next(nullptr), is_weak(false) {}
 };
 
 struct StringObject : Object {
@@ -92,6 +101,16 @@ struct StringObject : Object {
     // 拿 IGC* 而不是 GC 具体类型 —— 见本文件顶部 IGC 前向声明处的说明。
     static StringObject* create(const char* str, uint32_t len, IGC* gc);
     static StringObject* create(const char* str, IGC* gc);
+
+    // 直接拼两段字节：一次分配 + 两次 memcpy。
+    //
+    // 旧路径每次拼接要 4 次拷贝：valueToString(a) 一次、valueToString(b) 一次、
+    // `sa + sb` 一次、create 里的 memcpy 又一次，还带 2~3 次 JSON 临时分配。
+    // 实测 40k 次 `s = s + "x"`（VM）光是这些临时量就吃掉 879MB 峰值 RSS、
+    // 3.0s。这里把「两边都已经是字符串」的热路径压到一次分配两次拷贝；
+    // 仍然是 O(n²)（每次都要重写整串），但常数大幅下降。
+    static StringObject* createConcat(const char* a, uint32_t la,
+                                      const char* b, uint32_t lb, IGC* gc);
 
     const char* c_str() const { return chars; }
     std::string str() const { return std::string(chars, length); }
@@ -193,6 +212,60 @@ struct MapObject : Object {
     // 退化成 O(n) —— set/remove 里顺手维护，代价是两次比较。
     uint32_t hidden_count;
 
+    // ── 旁路查找索引（可选）────────────────────────────────────────────
+    //
+    // 桶数固定 16，而桶号升序 + 桶内头插链序是**语言可观察的输出**
+    // （print / range 的顺序），所以不能靠加桶或 rehash 提速 —— 那会改黄金
+    // 文件。20k 键时链长平均 1250，get/set 退化成 O(n)（实测 20 万次查找
+    // 1.19s，1k 键时只要 0.09s）。
+    //
+    // 解法：16 个**遍历**桶一个不动，另配一张哈希表只做查找。遍历仍走桶链，
+    // 输出零变化；查找 O(1)。
+    //
+    // 懒建：entry_count 到 kIndexThreshold 才建。小 map（字段访问、类实例、
+    // 模块导出表）仍然走原来的短链，不为它们多分配一次。
+    //
+    // 用 void* + 显式 new/delete 而不是成员对象：MapObject 由 GC 的裸内存
+    // 分配（raw_->free，不跑析构），放非平凡成员会泄漏/UB。生命周期与
+    // Entry 一致 —— 都在 releaseEntries() 里释放。
+    mutable void* index_ptr = nullptr;
+    static const uint32_t kIndexThreshold = 32;
+
+    using IndexMap = std::unordered_map<std::string, Entry*>;
+
+    IndexMap* index() const { return static_cast<IndexMap*>(index_ptr); }
+
+    void dropIndex() const {
+        delete index();
+        index_ptr = nullptr;
+    }
+
+    // 一次 O(n) 扫描建表；之后 get/set/remove 都命中哈希。
+    void buildIndex() const {
+        auto* m = new IndexMap();
+        m->reserve(entry_count * 2 + 8);
+        for (uint32_t i = 0; i < bucket_count; ++i)
+            for (Entry* e = buckets[i]; e; e = e->next) (*m)[e->key] = e;
+        index_ptr = m;
+    }
+
+    // 所有读取路径的唯一入口。大 map 首次访问顺手建索引。
+    Entry* findEntry(const char* key) const {
+        if (!index_ptr && entry_count >= kIndexThreshold) buildIndex();
+        if (IndexMap* m = index()) {
+            auto it = m->find(key);
+            return it == m->end() ? nullptr : it->second;
+        }
+        for (Entry* e = buckets[bucketIndex(key, bucket_count)]; e; e = e->next)
+            if (std::strcmp(e->key, key) == 0) return e;
+        return nullptr;
+    }
+
+    // 插入后同步索引（没建索引时是空操作）。
+    void noteInserted(Entry* e) {
+        if (IndexMap* m = index()) (*m)[e->key] = e;
+    }
+
     static MapObject* create(uint32_t bucket_cap = 16) {
         size_t total = sizeof(MapObject) + bucket_cap * sizeof(Entry*);
         char* mem = new char[total];
@@ -205,6 +278,7 @@ struct MapObject : Object {
         obj->bucket_count = bucket_cap;
         obj->entry_count = 0;
         obj->hidden_count = 0;
+        obj->index_ptr = nullptr;
         for (uint32_t i = 0; i < bucket_cap; ++i) {
             obj->buckets[i] = nullptr;
         }
@@ -214,36 +288,16 @@ struct MapObject : Object {
     // 走 GC 分配（实现在 core/ObjectFactory.hpp）。返回前已挂进 GC 链表。
     static MapObject* create(uint32_t bucket_cap, IGC* gc);
 
+    // 查找统一走 findEntry：小 map 扫短链，大 map 走旁路索引。
+    // 桶链本身从此只负责**顺序**，不再是查找路径。
     Value get(const char* key) const {
-        uint32_t hash = 0;
-        for (const char* p = key; *p; ++p) {
-            hash = hash * 31 + *p;
-        }
-        uint32_t idx = hash % bucket_count;
-        Entry* entry = buckets[idx];
-        while (entry) {
-            if (std::strcmp(entry->key, key) == 0) {
-                return entry->value;
-            }
-            entry = entry->next;
-        }
+        if (Entry* e = findEntry(key)) return e->value;
         return Value();
     }
 
     void set(const char* key, Value val) {
-        uint32_t hash = 0;
-        for (const char* p = key; *p; ++p) {
-            hash = hash * 31 + *p;
-        }
-        uint32_t idx = hash % bucket_count;
-        Entry* entry = buckets[idx];
-        while (entry) {
-            if (std::strcmp(entry->key, key) == 0) {
-                entry->value = val;
-                return;
-            }
-            entry = entry->next;
-        }
+        if (Entry* e = findEntry(key)) { e->value = val; return; }
+        uint32_t idx = bucketIndex(key, bucket_count);
         Entry* newEntry = new Entry();
         newEntry->key = new char[std::strlen(key) + 1];
         std::strcpy(newEntry->key, key);
@@ -252,6 +306,7 @@ struct MapObject : Object {
         buckets[idx] = newEntry;
         entry_count++;
         if (isHiddenKey(key)) hidden_count++;
+        noteInserted(newEntry);
     }
 
     // 用户可见的条目数：len / range 用这个，而不是 entry_count。
@@ -274,15 +329,9 @@ struct MapObject : Object {
 
     // 返回 key 对应值的槽位指针（不存在则返回 nullptr，便于 set 直接写回）。
     Value* getSlot(const char* key) {
-        uint32_t idx = bucketIndex(key, bucket_count);
-        Entry* entry = buckets[idx];
-        while (entry) {
-            if (std::strcmp(entry->key, key) == 0) {
-                return &entry->value;
-            }
-            entry = entry->next;
-        }
+        if (Entry* e = findEntry(key)) return &e->value;
         // 不存在则新建条目（set 语义）
+        uint32_t idx = bucketIndex(key, bucket_count);
         Entry* newEntry = new Entry();
         newEntry->key = new char[std::strlen(key) + 1];
         std::strcpy(newEntry->key, key);
@@ -291,31 +340,19 @@ struct MapObject : Object {
         buckets[idx] = newEntry;
         entry_count++;
         if (isHiddenKey(key)) hidden_count++;
+        noteInserted(newEntry);
         return &newEntry->value;
     }
 
     const Value* getSlot(const char* key) const {
-        uint32_t idx = bucketIndex(key, bucket_count);
-        Entry* entry = buckets[idx];
-        while (entry) {
-            if (std::strcmp(entry->key, key) == 0) {
-                return &entry->value;
-            }
-            entry = entry->next;
-        }
+        if (Entry* e = findEntry(key)) return &e->value;
         return nullptr;
     }
 
-    // 单态热路径：调用方已确认 key 命中缓存，直接按桶定位。
+    // 单态热路径：调用方已确认 key 命中缓存，直接定位。
+    // 名称保留（caller 侧签名不变），实现与 getSlot 的查找路径合一。
     Value* getByHash(const char* key, uint32_t /*hint*/) {
-        uint32_t idx = bucketIndex(key, bucket_count);
-        Entry* entry = buckets[idx];
-        while (entry) {
-            if (std::strcmp(entry->key, key) == 0) {
-                return &entry->value;
-            }
-            entry = entry->next;
-        }
+        if (Entry* e = findEntry(key)) return &e->value;
         return nullptr;
     }
 
@@ -331,28 +368,11 @@ struct MapObject : Object {
     // 一个「读」把 map 改了，后面所有遍历/长度/has 的结果都跟着错。
     // （op_get_elem 的 MAP 分支踩过这个坑，见 VMOptimized 同处注释。）
     const Value* find(const char* key) const {
-        uint32_t idx = bucketIndex(key, bucket_count);
-        for (Entry* entry = buckets[idx]; entry; entry = entry->next) {
-            if (std::strcmp(entry->key, key) == 0) return &entry->value;
-        }
+        if (Entry* e = findEntry(key)) return &e->value;
         return nullptr;
     }
 
-    bool has(const char* key) const {
-        uint32_t hash = 0;
-        for (const char* p = key; *p; ++p) {
-            hash = hash * 31 + *p;
-        }
-        uint32_t idx = hash % bucket_count;
-        Entry* entry = buckets[idx];
-        while (entry) {
-            if (std::strcmp(entry->key, key) == 0) {
-                return true;
-            }
-            entry = entry->next;
-        }
-        return false;
-    }
+    bool has(const char* key) const { return findEntry(key) != nullptr; }
 
     // 删除一个 key。返回是否真的删掉了东西（key 不存在返回 false）。
     //
@@ -383,13 +403,75 @@ struct MapObject : Object {
                 delete dead;
                 entry_count--;
                 if (hidden) hidden_count--;
+                if (IndexMap* m = index()) m->erase(key);
                 return true;
             }
             link = &(*link)->next;
         }
         return false;
     }
+
+    // 释放所有 Entry 及其 key。Entry/key 不受 GC 管理（手动 new/delete），
+    // 当 MapObject 被整体回收时必须显式调用此方法，否则全部泄漏。
+    // 由 GC sweep 在释放对象内存之前调用。
+    //
+    // 旁路索引也在这里释放：它是 new 出来的 unordered_map，同样不受 GC 管辖，
+    // 不删就是「每个大 map 漏一张哈希表」—— 而这次改动正是为了不漏。
+    void releaseEntries() {
+        dropIndex();
+        for (uint32_t i = 0; i < bucket_count; ++i) {
+            Entry* entry = buckets[i];
+            while (entry) {
+                Entry* next = entry->next;
+                delete[] entry->key;
+                delete entry;
+                entry = next;
+            }
+        }
+    }
 };
+
+// ── channel 变化的全局时钟（VM 的 select 在**主程序**上用它做阻塞等待）──
+//
+// 主程序不是调度器任务，不能 park。select 要一次等多个 channel，又没法逐个
+// 挂到 channel 的 cv 上。这里用一条全局 epoch：任何 channel 的 send / close /
+// 接收者就位都会 +1 并 notify。主程序在**尝试分支之前**读 epoch，失败后等
+// 「epoch 变了」—— 这样「尝试失败 → 开始等待」之间发生的唤醒不会丢。
+inline std::mutex& eko_chan_global_mutex() {
+    static std::mutex m;
+    return m;
+}
+inline std::condition_variable& eko_chan_global_cv() {
+    static std::condition_variable cv;
+    return cv;
+}
+inline uint64_t& eko_chan_epoch_ref() {
+    static uint64_t e = 0;
+    return e;
+}
+inline void eko_chan_notify() {
+    {
+        std::lock_guard<std::mutex> lk(eko_chan_global_mutex());
+        ++eko_chan_epoch_ref();
+    }
+    eko_chan_global_cv().notify_all();
+}
+inline uint64_t eko_chan_epoch_snapshot() {
+    std::lock_guard<std::mutex> lk(eko_chan_global_mutex());
+    return eko_chan_epoch_ref();
+}
+// 30 位票据（存进 Value 的 int 不会溢出）。所有「读 epoch / 比较 / 等待」
+// 必须用这同一个口径，否则票据永远不相等 → 等待立刻返回（退化成忙轮询）。
+inline uint32_t eko_chan_epoch_ticket() {
+    std::lock_guard<std::mutex> lk(eko_chan_global_mutex());
+    return static_cast<uint32_t>(eko_chan_epoch_ref() & 0x7FFFFFFFu);
+}
+inline void eko_chan_wait(uint32_t seen) {
+    std::unique_lock<std::mutex> lk(eko_chan_global_mutex());
+    eko_chan_global_cv().wait(lk, [&]{
+        return static_cast<uint32_t>(eko_chan_epoch_ref() & 0x7FFFFFFFu) != seen;
+    });
+}
 
 struct ChannelObject : Object {
     std::vector<Value> buffer;
@@ -397,6 +479,9 @@ struct ChannelObject : Object {
     bool closed;
     mutable std::mutex chan_mutex;
     std::condition_variable chan_cv;
+    // 正在阻塞等待接收的线程/主程序数。无缓冲 channel 的发送要靠它判断
+    // 「现在发出去会不会有人接」（真 rendezvous）。
+    std::atomic<int> waiting_recv{0};
 
     static ChannelObject* create(size_t cap = 0) {
         ChannelObject* obj = new ChannelObject();
@@ -425,6 +510,7 @@ struct ChannelObject : Object {
         if (capacity > 0 && buffer.size() >= capacity) return false;
         buffer.push_back(val);
         chan_cv.notify_one();
+        eko_chan_notify();
         return true;
     }
 
@@ -433,6 +519,7 @@ struct ChannelObject : Object {
         if (!buffer.empty()) {
             val = buffer.front();
             buffer.erase(buffer.begin());
+            eko_chan_notify();
             return true;
         }
         if (closed) return false;
@@ -440,11 +527,13 @@ struct ChannelObject : Object {
     }
 
     bool blockingRecv(Value& val) {
+        eko_chan_notify();   // 接收者就位：可能让 select 的发送分支就绪
         std::unique_lock<std::mutex> lock(chan_mutex);
         chan_cv.wait(lock, [this]{ return !buffer.empty() || closed; });
         if (!buffer.empty()) {
             val = buffer.front();
             buffer.erase(buffer.begin());
+            eko_chan_notify();
             return true;
         }
         return false;
@@ -464,6 +553,7 @@ struct ChannelObject : Object {
         std::lock_guard<std::mutex> lock(chan_mutex);
         closed = true;
         chan_cv.notify_all();
+        eko_chan_notify();
     }
 };
 
@@ -514,7 +604,30 @@ struct ClosureObject : Object {
     // 每个元素是一个**共享**单元，不是值的副本。
     Upvalue** upvalues;
     uint8_t upvalue_count;
-    uint8_t fnIdx;  // 在 function_table 中的索引 (-1=未关联)
+    // 在 function_table 中的索引。**uint16_t**（VERSION 7 起，与字节码里
+    // 函数表下标的宽度一致）；0xFFFF = 未关联（-1 的 16 位写法）。
+    //
+    // 原来是 uint8_t、哨兵 0xFF。改窄类型的代价是双向的：表里第 256 个
+    // 之后的闭包会被登记成 0xFF，而 0xFF 恰好是「未关联」的哨兵 ——
+    // 于是 op_call_closure 的 `clo->fnIdx < function_table.size()` 在
+    // 函数表不足 255 项时判成 true，跳进一个**别的**函数体执行，且不报错。
+    uint16_t fnIdx;
+
+    // ── M1 / G1：绑定方法（bound method）─────────────────────────────
+    //
+    // 一等函数值落地后，`s["run"]` 必须给出**能调**的东西，而不是 nil。
+    // class 实例在运行期就是一个带 `__type` 键的 map，方法不在 map 里
+    // （见 op_make_type 的注释），所以「按名字取方法」这件事只有运行期
+    // 才知道该去 method_table 里查。查到的结果用**同一个 ClosureObject**
+    // 表示，只是多带一个已经绑好的接收者 —— 于是 `s["run"]()` 与
+    // `s.run()` 走同一条 op_call_closure 路径，不需要第二个对象类型。
+    //
+    // 为什么不用新开一个 ObjectType：ObjectType 是 print / == / GC /
+    // dispatchTag 等十几处 switch 的判据，加一个新枚举值就要把每一处
+    // 都补齐，漏一处就是「某类值在某条路上变成 <object>」。绑一个字段
+    // 的代价是所有既有 switch 立刻继续正确工作。
+    Value receiver;   // 仅 bound 时有意义（否则是 nil）
+    uint8_t bound;    // 0 = 普通闭包；1 = 绑定方法，调用时 receiver 占 locals[0]
 
     static ClosureObject* create(FunctionObject* fn) {
         ClosureObject* obj = new ClosureObject();
@@ -525,7 +638,26 @@ struct ClosureObject : Object {
         obj->func = fn;
         obj->upvalue_count = 0;
         obj->upvalues = nullptr;
-        obj->fnIdx = 0xFF;
+        obj->fnIdx = 0xFFFF;   // 未关联（-1 的 16 位写法）
+        obj->bound = 0;
+        obj->receiver = Value::fromNil();
+        return obj;
+    }
+
+    // 绑定方法：funcIdx 指方法在 function_table 里的下标，recv 是接收者。
+    // 不造 FunctionObject —— 绑定方法不是新的函数体，只是「函数 + 接收者」。
+    static ClosureObject* createBound(uint16_t funcIdx, const Value& recv) {
+        ClosureObject* obj = new ClosureObject();
+        obj->type = ObjectType::CLOSURE;
+        obj->marked = 0;
+        obj->size = sizeof(ClosureObject);
+        obj->next = nullptr;
+        obj->func = nullptr;
+        obj->upvalue_count = 0;
+        obj->upvalues = nullptr;
+        obj->fnIdx = funcIdx;
+        obj->bound = 1;
+        obj->receiver = recv;
         return obj;
     }
 
@@ -542,7 +674,9 @@ struct ClosureObject : Object {
         obj->next = nullptr;
         obj->func = fn;
         obj->upvalue_count = count;
-        obj->fnIdx = 0xFF;
+        obj->fnIdx = 0xFFFF;   // 未关联（-1 的 16 位写法）
+        obj->bound = 0;
+        obj->receiver = Value::fromNil();
         if (count > 0 && cells) {
             obj->upvalues = new Upvalue*[count];
             for (uint8_t i = 0; i < count; ++i) {
@@ -555,9 +689,48 @@ struct ClosureObject : Object {
     }
 };
 
+// ── 弱引用对象（预留）────────────────────────────────────────────────────────
+//
+// 设计意图：
+// - 弱引用不阻止目标对象被 GC 回收
+// - 当目标对象被回收后，弱引用自动变为 nil（target 被置为 nullptr）
+//
+// 实现路径：
+// 1. WeakRefObject 存储目标对象的指针
+// 2. GC 在标记阶段检查弱引用目标是否可达
+// 3. 不可达则清除弱引用（将 target 置为 nullptr）
+//
+// 当前状态：接口预留，未实现完整弱引用机制。
+// 需要实现时，在 GC 的 markObject 中添加弱引用处理逻辑：
+//   - 标记阶段：如果对象是弱引用，检查其 target 是否被标记
+//   - 如果 target 未被标记，调用 weakRef->clear() 清除弱引用
+struct WeakRefObject : Object {
+    Object* target;  // 弱引用目标（nullptr 表示已清除）
+
+    static WeakRefObject* create(Object* target) {
+        WeakRefObject* obj = new WeakRefObject();
+        obj->type = ObjectType::WEAK_REF;
+        obj->marked = 0;
+        obj->size = sizeof(WeakRefObject);
+        obj->next = nullptr;
+        obj->is_weak = true;
+        obj->target = target;
+        return obj;
+    }
+
+    // 检查弱引用是否仍然有效
+    bool isValid() const { return target != nullptr; }
+
+    // 获取弱引用目标（如果已清除则返回 nullptr）
+    Object* get() const { return target; }
+
+    // 清除弱引用（GC 在发现目标不可达时调用）
+    void clear() { target = nullptr; }
+};
+
 // 7.1 类型闭环：Value 的对象类型访问实现（此处已知 Object 完整定义）
 inline ObjectType Value::objectType() const {
-    if (type == ValueType::OBJECT && as_object) {
+    if (isObject() && as_object) {
         return static_cast<Object*>(as_object)->type;
     }
     return static_cast<ObjectType>(0xFF); // 非对象哨兵
@@ -569,6 +742,17 @@ inline const char* Value::typeName() const {
         case ValueType::INT: return "int";
         case ValueType::FLOAT: return "float";
         case ValueType::BOOL: return "bool";
+        // 7.2 类型系统扩展：新的具体类型直接返回对应名称
+        case ValueType::STRING: return "string";
+        case ValueType::ARRAY: return "array";
+        case ValueType::MAP: return "map";
+        case ValueType::FUNCTION: return "function";
+        case ValueType::CLOSURE: return "closure";
+        case ValueType::CHANNEL: return "channel";
+        case ValueType::SOCKET: return "socket";
+        case ValueType::TASK: return "task";
+        case ValueType::WEAK_REF: return "weak_ref";
+        // 旧的 OBJECT 类型：尝试从 Object 获取具体类型
         case ValueType::OBJECT: {
             Object* obj = static_cast<Object*>(as_object);
             if (!obj) return "object";
@@ -581,6 +765,7 @@ inline const char* Value::typeName() const {
                 case ObjectType::CHANNEL: return "channel";
                 case ObjectType::SOCKET: return "socket";
                 case ObjectType::TASK: return "task";
+                case ObjectType::WEAK_REF: return "weak_ref";
             }
             return "object";
         }

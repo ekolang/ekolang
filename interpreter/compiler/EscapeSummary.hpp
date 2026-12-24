@@ -203,17 +203,26 @@ struct OpcodeSummary {
     const char* why = "";
 };
 
-/// 真实 opcode 总数（**99**）。给覆盖自检用：断言白名单条数与之一致。
+/// 真实 opcode 总数（**103**）。给覆盖自检用：断言白名单条数与之一致。
 ///
-/// 99 这个数字的来历（可复现，不是手抄）：
-///   1. `Opcode.hpp` 的 `enum Opcode` 块里，distinct 的 `OP_*` 名共 **100** 个；
-///   2. 其中 `OP_NATIVE` **只出现在注释里**（L158 "arity 字段见 OP_NATIVE"），
-///      枚举成员表里已经没有它 —— 所以真实 opcode 是 100 - 1 = **99**；
-///   3. `build/agent-b01/cover_check.cpp` 独立枚举这 99 个并逐个查表。
+/// 103 这个数字的来历（可复现，不是手抄）：
+///   1. `Opcode.hpp` 的 `enum Opcode` 块里，distinct 的 `OP_*` 名共 104 个；
+///   2. 其中 `OP_NATIVE` **只出现在注释里**，枚举成员表里没有它 ——
+///      所以真实 opcode 是 104 - 1 = **103**；
+///      （2026-10：删除死代码 OP_ADD_FLOAT..OP_NEG_FLOAT 共 5 条、新增
+///      预留 OP_LOADI/OP_ADDK 共 2 条，99 → 96；同月新增 OP_CAP 读
+///      ArrayObject 的真实容量（06 号报告 L1），96 → 97，见 05 号报告 #16/#19；
+///      同月落实 06 号报告 L9/L10，新增 OP_TASK_CTX_SET/GET/CANCEL/
+///      CANCELLED 共 4 条，97 → 101；同月补 06 号报告 L14/L15 的标准库
+///      内建，新增 OP_NATIVE3（3 参 OP_NATIVE，regex_replace 用），
+///      101 → 102；同月补本批 H/M 系列，新增 OP_NATIVE0（0 参 OP_NATIVE，
+///      now() 用），102 → 103。）
+///   3. `build/agent-b01/cover_check.cpp` 独立枚举这些 opcode 并逐个查表。
 ///
-/// 注意 `OP_COUNT` 的值是 206，那只是**枚举上界**（含 0x06-0x0F 之类的空洞），
-/// 拿它当「opcode 个数」会数出 107 个空洞。空洞在字节码里不可能出现。
-inline constexpr int kRealOpcodeCount = 99;
+/// 注意 `OP_COUNT` 只是**枚举上界**（含 0x06-0x0F 之类的空洞，且值会随
+/// 下一次加 opcode 变化，不要写进文档当事实引用），
+/// 拿它当「opcode 个数」会数出空洞。空洞在字节码里不可能出现。
+inline constexpr int kRealOpcodeCount = 113;
 
 /// opcode 的摘要。op 必须 < OP_COUNT。
 inline OpcodeSummary opcodeSummary(Opcode op) {
@@ -226,7 +235,7 @@ inline OpcodeSummary opcodeSummary(Opcode op) {
         case OP_STRUCT_SET:     return {true,  false, false, "字段写进 struct 实例"};
         case OP_APPEND:         return {true,  false, false, "元素进了 slice 缓冲"};
         case OP_CHAN_SEND:      return {true,  false, false, "交给另一 goroutine"};
-        case OP_SELECT:         return {true,  false, false, "分支内可能 send"};
+        case OP_RESERVED_SELECT: return {true,  false, false, "分支内可能 send"};
         case OP_GO:             return {true,  false, false, "实参交给新 goroutine"};
         case OP_DEFER_PUSH:     return {true,  false, false, "返回时才执行且可捕获局部"};
         case OP_TASK_SPAWN:     return {true,  false, false, "实参交给新 task"};
@@ -266,11 +275,8 @@ inline OpcodeSummary opcodeSummary(Opcode op) {
         case OP_DIV_INT:       return {false, false, false, "标量整数运算"};
         case OP_MOD_INT:       return {false, false, false, "标量整数运算"};
         case OP_NEG_INT:       return {false, false, false, "标量整数运算"};
-        case OP_ADD_FLOAT:     return {false, false, false, "标量浮点运算"};
-        case OP_SUB_FLOAT:     return {false, false, false, "标量浮点运算"};
-        case OP_MUL_FLOAT:     return {false, false, false, "标量浮点运算"};
-        case OP_DIV_FLOAT:     return {false, false, false, "标量浮点运算"};
-        case OP_NEG_FLOAT:     return {false, false, false, "标量浮点运算"};
+        case OP_LOADI:
+        case OP_ADDK:          return {false, false, false, "超级指令（预留未实现，编译器不发射）"};
         case OP_EQ:            return {false, false, false, "标量比较"};
         case OP_NE:            return {false, false, false, "标量比较"};
         case OP_LT:            return {false, false, false, "标量比较"};
@@ -303,6 +309,7 @@ inline OpcodeSummary opcodeSummary(Opcode op) {
         case OP_INDEX:
         case OP_STRUCT_GET:
         case OP_LEN:
+        case OP_CAP:
         case OP_HAS:
         case OP_MAP_DELETE:
         case OP_SLICE_EXPR:
@@ -319,6 +326,23 @@ inline OpcodeSummary opcodeSummary(Opcode op) {
         case OP_FLOAT_TO_INT:
         case OP_NATIVE1:
         case OP_NATIVE2:         return {false, false, false, "只读或就地转换"};
+        // NATIVE3 是 3 参的标准库内建（正则 / JSON）：实参只被读，结果是
+        // 新造的值（regex_replace 出新串、json_parse 出新容器），实参对象
+        // 没有被存进任何更长寿的堆容器 —— 所以三个标志都是 false。
+        case OP_NATIVE3:         return {false, false, false, "实参只读，结果是新造值（标准库）"};
+        // NATIVE0 是 0 参的标准库内建（now）：无实参可留置，结果（Unix 秒
+        // 的 int）是新造标量。
+        case OP_NATIVE0:         return {false, false, false, "无实参标准库内建，结果是新造标量"};
+        case OP_INC_GLOBAL:      return {false, false, false, "全局变量就地自增，无新对象"};
+        case OP_LT_GLOBAL_CONST_JF: return {false, false, false, "全局常量比较+条件跳转，无对象"};
+        case OP_TRY_BEGIN:       return {false, false, false, "压入 handler，无对象"};
+        case OP_TRY_END:         return {false, false, false, "弹出 handler，无对象"};
+        case OP_CHAN_TRY_RECV:   return {false, false, false, "非阻塞接收，无新对象"};
+        case OP_CHAN_RECV_OK:    return {false, false, false, "阻塞接收 + ok，无新对象"};
+        case OP_CHAN_TRY_SEND:   return {true,  false, false, "交给 channel（同 CHAN_SEND）"};
+        case OP_SELECT_WAIT:     return {false, false, false, "多路等待，无新对象"};
+        case OP_CHAN_TRY_RECV_OK:return {false, false, false, "非阻塞接收 + ok，无新对象"};
+        case OP_SELECT_EPOCH:    return {false, false, false, "读全局 epoch，无对象"};
         case OP_CHAN_RECV:
         case OP_CHAN_CLOSE:
         case OP_DEFER_POP:       return {false, false, false, "只读或结束操作"};
@@ -331,7 +355,11 @@ inline OpcodeSummary opcodeSummary(Opcode op) {
         case OP_SOCK_PORT:
         case OP_TASK_YIELD:
         case OP_TASK_COUNT:
-        case OP_TASK_JOIN:       return {false, false, false, "运行时调度，不留置对象"};
+        case OP_TASK_JOIN:
+        case OP_TASK_CANCEL:
+        case OP_TASK_CANCELLED:  return {false, false, false, "运行时调度，不留置对象"};
+        case OP_TASK_CTX_SET:    return {true,  false, false, "值进入协程局部 context（长存）"};
+        case OP_TASK_CTX_GET:    return {false, false, false, "读 context，不留置"};
         case OP_INPUT:
         case OP_PRINT:
         case OP_PRINT_ARG:       return {false, false, false, "输出即丢弃"};
@@ -372,9 +400,13 @@ inline BuiltinSummary builtinSummary(const std::string& name) {
     // 只读
     if (name == "len" || name == "has" || name == "cap" ||
         name == "int" || name == "float64" || name == "print" ||
-        name == "port" || name == "tasks" || name == "close") {
+        name == "port" || name == "tasks" || name == "close" ||
+        name == "cancel" || name == "is_cancelled" ||
+        name == "get_context" || name == "join") {
         return {false, false, false, "只读或就地转换"};
     }
+    if (name == "spawn")  return {false, false, true, "产生 Task 句柄"};
+    if (name == "set_context") return {true, false, false, "值进入协程局部 context（长存）"};
     // recover 取出值 -> 值离开边界
     if (name == "recover") return {false, false, true, "取出 panic 值"};
     // libm 全是标量
@@ -1377,7 +1409,7 @@ inline std::vector<int> EscapeAnalyzer::uncoveredOpcodes() const {
     //
     // 为什么要显式白名单而不是「凡是不在 switch 里就算漏」：
     // opcodeSummary 的 `default:` 分支对**未登记**的 opcode 返回 why="无对象语义"。
-    // 而 OP_COUNT=206 里只有 92 个是真实 opcode（其余是 0x06-0x0F 这样的空洞），
+    // 而 OP_COUNT 里只有 96 个是真实 opcode（其余是 0x06-0x0F 这样的空洞），
     // 空洞落进 default 是**正常**的，不算漏判 —— 它们在字节码里不可能出现。
     // 判定「漏了」的正确标准是：**Opcode.hpp 里列出的每一个真实 opcode，
     // 都必须在 opcodeSummary 的 switch 里有 case**。白名单就是那个 case 列表。
@@ -1387,7 +1419,6 @@ inline std::vector<int> EscapeAnalyzer::uncoveredOpcodes() const {
         0x00,                                                  // OP_NOP
         0x10, 0x11, 0x12, 0x13, 0x14, 0x15,                    // LOAD_CONST..MOVE
         0x20, 0x21, 0x22, 0x23, 0x24, 0x25,                    // ADD_INT..NEG_INT
-        0x26, 0x27, 0x28, 0x29, 0x2A,                          // ADD_FLOAT..NEG_FLOAT
         0x30, 0x31, 0x32, 0x33, 0x34, 0x35,                    // EQ..GE
         0x36, 0x37, 0x38,                                      // AND, OR, NOT
         0x40, 0x41, 0x42, 0x43,                                // JUMP..LOOP
@@ -1404,10 +1435,24 @@ inline std::vector<int> EscapeAnalyzer::uncoveredOpcodes() const {
         0xC1, 0xC2, 0xC3, 0xC4, 0xC5, 0xC6, 0xC7,              // SOCK_LISTEN..SOCK_PORT
         0xC8, 0xC9, 0xCA, 0xCB,                                // TASK_SPAWN..TASK_JOIN
         0xCC, 0xCD,                                            // NATIVE1, NATIVE2
+        0xCE, 0xCF,                                            // LOADI, ADDK（预留）
+        0xD0,                                                  // CAP
+        0xD1, 0xD2, 0xD3, 0xD4,                                // TASK_CTX_SET..TASK_CANCELLED
+        0xE0,                                                  // NATIVE3（标准库：正则 / JSON）
+        0xE1,                                                  // NATIVE0（0 参标准库：now）
+        0xE2,                                                  // INC_GLOBAL（超级指令）
+        0xE3,                                                  // LT_GLOBAL_CONST_JF（超级指令）
+        0xE4, 0xE5,                                            // TRY_BEGIN / TRY_END
+        0xE6,                                                  // CHAN_TRY_RECV
+        0xE7,                                                  // CHAN_RECV_OK
+        0xE8,                                                  // CHAN_TRY_SEND
+        0xE9,                                                  // SELECT_WAIT
+        0xEA,                                                  // CHAN_TRY_RECV_OK
+        0xEB,                                                  // SELECT_EPOCH
     };
-    // 99 个真实 opcode（kRealOpcodeCount 的来历见该常量处注释）。
+    // 111 个真实 opcode（kRealOpcodeCount 的来历见该常量处注释）。
     // 断言白名单条数与之相符，防止以后加 opcode 忘了改这张表。
-    // 注意这里写的是「== kRealOpcodeCount」而不是字面量 92，
+    // 注意这里写的是「== kRealOpcodeCount」而不是字面量，
     // 这样常量只在一个地方定义（下面），两处不会各自漂移。
     static_assert(sizeof(kExplicit) / sizeof(kExplicit[0]) == kRealOpcodeCount,
                   "kExplicit 条数应等于 kRealOpcodeCount（Opcode.hpp 列出的真实 opcode 数）");

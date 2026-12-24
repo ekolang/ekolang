@@ -29,6 +29,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <algorithm>
 
 namespace eko_prelude {
 
@@ -99,6 +100,29 @@ inline bool userDefines(const std::string& src, const char* name) {
     return false;
 }
 
+// 用户源码里是否**引用**了 func <name>（以独立标识符出现即可）。
+//
+// 与 userDefines 的区别：那个回答「用户自己定义了吗」，这个回答「用户用到
+// 了吗」。前置函数全部是叶子、互不调用（见文件头），所以「没被引用」就一定
+// 是死代码。不注入它的收益是**启动**：native 侧每个前置函数都返回 EkoValue，
+// 只要发射一个就会把 libstdc++-6.dll / libgcc_s_seh-1.dll 拉进导入表，
+// 实测让 fib(30) 这种 ~7ms 的程序多花 ~1.4ms。
+//
+// 粗粒度是安全的：注释 / 字符串里恰好出现同名标识符只会多注入一个没人调用
+// 的函数（与改动前一样），不会少注入。
+inline bool userReferences(const std::string& src, const char* name) {
+    const std::string n(name);
+    size_t pos = 0;
+    while ((pos = src.find(n, pos)) != std::string::npos) {
+        const bool leftOk = (pos == 0) || !isIdentifierChar(src[pos - 1]);
+        const size_t after = pos + n.size();
+        const bool rightOk = (after >= src.size()) || !isIdentifierChar(src[after]);
+        if (leftOk && rightOk) return true;
+        pos = after;
+    }
+    return false;
+}
+
 // 注入后需要从 token 行号里减掉的量。
 //
 // 0 表示没有注入任何函数（用户把内建全覆盖了，或源本来就没有 math 调用），
@@ -119,6 +143,7 @@ inline std::string inject(const std::string& userSource) {
     std::string out;
     for (const auto& f : funcs()) {
         if (userDefines(userSource, f.first)) continue;
+        if (!userReferences(userSource, f.first)) continue;
         if (!out.empty()) out += ' ';
         out += f.second;
     }
@@ -127,7 +152,9 @@ inline std::string inject(const std::string& userSource) {
         return userSource;
     }
     out += '\n';
-    lineOffsetRef() = 1;   // 整段 prelude 恰好占 1 行
+    // 动态计算 prelude 实际占用的行数，而不是硬编码为 1。
+    // 如果 prelude 被格式化成多行（如每个函数定义后加换行），这个值会正确反映。
+    lineOffsetRef() = static_cast<int>(std::count(out.begin(), out.end(), '\n'));
     out += userSource;
     return out;
 }

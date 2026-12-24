@@ -5,6 +5,8 @@
 #include <vector>
 #include <iostream>
 #include <sstream>
+#include <variant>
+#include <cstdint>
 
 namespace ast {
 
@@ -20,6 +22,13 @@ struct Node {
     virtual void accept(AstVisitor&) const = 0;
     // 序列化为可读 JSON（2.5 AST 序列化）
     virtual void toJson(std::ostream& os, int indent = 0) const = 0;
+
+    // ── 语法细节（用于代码格式化工具，如 gofmt）──────────────────
+    // 这些字段保留源码中的语法细节，AST 本身不依赖它们。
+    // 解析器可以选择填充这些字段，格式化工具可以读取它们来保留原始语法。
+    bool hasParens = false;           // 是否被括号包裹，如 (a + b)
+    std::string leadingComment;       // 前导注释，如 // comment
+    std::string trailingComment;      // 尾随注释，如 a + b // comment
 };
 
 // 表达式 / 语句的公共基类
@@ -56,8 +65,115 @@ inline void kv(std::ostream& os, int indent, const std::string& key, const std::
 
 struct LiteralExpr : Expr {
     enum class Type { INT, FLOAT, STRING, BOOL, NONE } type;
-    std::string value; // 原始文本（语义分析阶段再求值）
-    LiteralExpr(Type t, std::string v) : type(t), value(std::move(v)) {}
+    std::string value; // 原始文本（保留用于序列化/调试）
+
+    // ── 预计算值 ────────────────────────────────────────────────────
+    // 解析阶段即完成求值，避免每次求值重复解析字符串。
+    // variant 按类型存储；NONE 用 monostate 占位。
+    using PrecomputedValue = std::variant<std::monostate, int64_t, double, std::string, bool>;
+    PrecomputedValue precomputed;
+
+    LiteralExpr(Type t, std::string v) : type(t), value(std::move(v)) {
+        precompute();
+    }
+
+    // ── 静态工厂（常量折叠结果构造用）────────────────────────────
+    static std::unique_ptr<LiteralExpr> fromInt(int64_t v) {
+        auto e = std::make_unique<LiteralExpr>(Type::INT, std::to_string(v));
+        e->precomputed = v;
+        return e;
+    }
+    static std::unique_ptr<LiteralExpr> fromFloat(double v) {
+        auto e = std::make_unique<LiteralExpr>(Type::FLOAT, std::to_string(v));
+        e->precomputed = v;
+        return e;
+    }
+    static std::unique_ptr<LiteralExpr> fromBool(bool v) {
+        auto e = std::make_unique<LiteralExpr>(Type::BOOL, v ? "true" : "false");
+        e->precomputed = v;
+        return e;
+    }
+    static std::unique_ptr<LiteralExpr> fromNone() {
+        return std::make_unique<LiteralExpr>(Type::NONE, "none");
+    }
+
+    // ── 类型安全的取值辅助 ────────────────────────────────────────
+    double asDouble() const {
+        if (auto* p = std::get_if<int64_t>(&precomputed)) return static_cast<double>(*p);
+        if (auto* p = std::get_if<double>(&precomputed)) return *p;
+        return 0.0;
+    }
+    int64_t asInt() const {
+        if (auto* p = std::get_if<int64_t>(&precomputed)) return *p;
+        if (auto* p = std::get_if<double>(&precomputed)) return static_cast<int64_t>(*p);
+        return 0;
+    }
+    bool asBool() const {
+        if (auto* p = std::get_if<bool>(&precomputed)) return *p;
+        return false;
+    }
+    const std::string& asString() const {
+        static const std::string empty;
+        if (auto* p = std::get_if<std::string>(&precomputed)) return *p;
+        return empty;
+    }
+
+    // ── 常量折叠 ──────────────────────────────────────────────────
+    // 尝试将 a op b 在编译期求值，返回折叠后的 LiteralExpr。
+    // 无法折叠时返回 nullptr（调用方应保留原 BinaryExpr）。
+    static std::unique_ptr<LiteralExpr> fold(const LiteralExpr& a,
+                                              const std::string& op,
+                                              const LiteralExpr& b) {
+        auto isNumeric = [](const LiteralExpr& e) {
+            return e.type == Type::INT || e.type == Type::FLOAT;
+        };
+
+        // 数值算术与比较
+        if (isNumeric(a) && isNumeric(b)) {
+            double av = a.asDouble();
+            double bv = b.asDouble();
+
+            if (op == "+") return fromFloat(av + bv);
+            if (op == "-") return fromFloat(av - bv);
+            if (op == "*") return fromFloat(av * bv);
+            if (op == "/") {
+                if (bv == 0.0) return nullptr; // 除零不折叠
+                return fromFloat(av / bv);
+            }
+            if (op == "%") {
+                if (bv == 0.0) return nullptr;
+                if (a.type == Type::INT && b.type == Type::INT)
+                    return fromInt(a.asInt() % b.asInt());
+                return nullptr;
+            }
+            // 比较运算 → BOOL
+            if (op == "<")  return fromBool(av < bv);
+            if (op == ">")  return fromBool(av > bv);
+            if (op == "<=") return fromBool(av <= bv);
+            if (op == ">=") return fromBool(av >= bv);
+            if (op == "==") return fromBool(av == bv);
+            if (op == "!=") return fromBool(av != bv);
+        }
+
+        // BOOL 逻辑运算
+        if (a.type == Type::BOOL && b.type == Type::BOOL) {
+            bool av = a.asBool();
+            bool bv = b.asBool();
+            if (op == "and") return fromBool(av && bv);
+            if (op == "or")  return fromBool(av || bv);
+            if (op == "==") return fromBool(av == bv);
+            if (op == "!=") return fromBool(av != bv);
+        }
+
+        // 字符串拼接
+        if (a.type == Type::STRING && b.type == Type::STRING && op == "+") {
+            return std::make_unique<LiteralExpr>(Type::STRING,
+                a.asString() + b.asString());
+        }
+
+        return nullptr; // 无法折叠
+    }
+
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
@@ -71,7 +187,37 @@ struct LiteralExpr : Expr {
         }
         os << "\", \"value\": \"" << jsonEscape(value) << "\"}";
     }
-    std::unique_ptr<Expr> clone() const override { return std::make_unique<LiteralExpr>(type, value); }
+    std::unique_ptr<Expr> clone() const override {
+        auto e = std::make_unique<LiteralExpr>(type, value);
+        e->precomputed = precomputed;
+        return e;
+    }
+
+private:
+    // 构造时根据 type 解析 value 填充 precomputed
+    void precompute() {
+        switch (type) {
+            case Type::INT: {
+                try { precomputed = static_cast<int64_t>(std::stoll(value)); }
+                catch (...) { /* 解析失败保持 monostate */ }
+                break;
+            }
+            case Type::FLOAT: {
+                try { precomputed = std::stod(value); }
+                catch (...) { /* 解析失败保持 monostate */ }
+                break;
+            }
+            case Type::BOOL:
+                precomputed = (value == "true");
+                break;
+            case Type::STRING:
+                precomputed = value;
+                break;
+            case Type::NONE:
+            default:
+                break; // monostate
+        }
+    }
 };
 
 struct VariableExpr : Expr {
@@ -462,6 +608,63 @@ struct BlockStmt : Stmt {
     }
 };
 
+// ── M1 / G1：匿名函数字面量 `func(a, b) { ... }` ──────────────────
+//
+// **为什么排在 BlockStmt 之后**（而其他 Expr 都排在 ExprStmt 之前）：
+// 它有一个 `std::unique_ptr<BlockStmt> body` 成员，toJson() 与析构都要在
+// BlockStmt **完整定义**之后才能实例化。放在 ExprStmt 之前只有两条路：
+// 前向声明 + 把 toJson 挪出类体（多一处声明/定义分离的样板），
+// 或者挪到这里。选后者，与文件里既有的「定义顺序 = 依赖顺序」惯例一致。
+//
+// 为什么必须是**独立的 Expr 节点**而不能复用 FuncStmt：FuncStmt 是语句，
+// 一旦在语句里复用，`f := func(...) {...}` 就得先建语句再拆出来，而 AST
+// 里没有「取语句里的那个函数」这条路（unique_ptr 是单向所有权）。
+//
+// 为什么 params / body 直接存而不指回 FuncStmt：LambdaExpr 要能出现在
+// 表达式里的任何位置（map 的值、列表元素、实参、赋值右值），存一份
+// 自己的形参表与函数体最省事，也不会因为 FuncStmt 被复用/移动而失效。
+struct LambdaExpr : Expr {
+    std::vector<std::string> params;
+    std::unique_ptr<BlockStmt> body;
+    LambdaExpr() = default;
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Lambda\", \"params\": [";
+        for (size_t i = 0; i < params.size(); ++i) {
+            if (i) os << ", ";
+            os << "\"" << params[i] << "\"";
+        }
+        os << "], \"body\": ";
+        if (body) body->toJson(os, indent); else os << "null";
+        os << "}";
+    }
+    std::unique_ptr<Expr> clone() const override {
+        auto l = std::make_unique<LambdaExpr>();
+        l->params = params;
+        // 函数体**深拷贝**才能保证两个 lambda 不共享一份可改的 AST，而 AST
+        // 的所有权是 unique_ptr —— 之后对函数体的任何改写（复合赋值降格就是
+        // 改写）会同时打到两个 lambda 上。
+        //
+        // BlockStmt::statements 里装的是 Stm，而 **Stmt 没有 clone 方法**
+        // （只有 Expr 有，见 Expr::clone 的注释「复合赋值降格用」）。所以这里
+        // 做不到深拷贝，只能明确失败，而不是静默共享。
+        //
+        // 触发条件说明白：`clone()` 目前只有复合赋值降格在用
+        // （parser.hpp:925 makeCompoundAssign），而那里 clone 的是
+        // MemberExpr / IndexExpr / VariableExpr 三种目标。lambda 出现在赋值
+        // 目标位置是语法错误，所以**这条路径对 lambda 不可达**。万一将来有人
+        // 让它可达，会立刻撞上这个 throw，而不是静默共享 AST。
+        if (body) {
+            throw std::logic_error(
+                "LambdaExpr::clone 尚未实现（lambda 函数体的深拷贝需要 "
+                "Stmt 层的 clone 能力）。当前唯一调用者是复合赋值降格，"
+                "它不会把 lambda 当作赋值目标，所以这是不可达路径。");
+        }
+        return l;
+    }
+};
+
 struct VarStmt : Stmt {
     std::string name;
     bool isConst;
@@ -645,8 +848,12 @@ struct ShortVarDeclStmt : Stmt {
 };
 
 // `for k, v := range coll`。keyVar/valueVar 为空表示该位置未命名。
-// 注意语义与 Go 相反：本语言的 for-range 默认产出**值**，只有写了 key 变量
-// 才产出 (下标, 值) —— 见 Compiler.hpp 的 parseRange。
+// 语义**与 Go 一致**（06 号报告 L2 已修）：单变量形式（keyVar 为空）绑定的是
+// **键** —— map 的键、序列的下标、字符串各码点起点的字节下标。
+// 注意这是**解析器记下的名字位置**，不是最终绑定：单变量时那个名字在名字位置上
+// 是 valueVar，但后端把它绑到键位上。要值必须写两变量。
+// 见 backends/NativeBackend.hpp 的 RangeStmt 分支与 vm/VMOptimized.hpp 的
+// op_range_next。
 struct RangeStmt : Stmt {
     std::string keyVar, valueVar;
     std::unique_ptr<Expr> collection;
@@ -816,23 +1023,62 @@ struct ConsoleStmt : Stmt {
 
 struct TryStmt : Stmt {
     std::unique_ptr<BlockStmt> tryBlock;
-    std::unique_ptr<BlockStmt> catchBlock; // 骨架；异常绑定在语义阶段
-    TryStmt(std::unique_ptr<BlockStmt> t, std::unique_ptr<BlockStmt> c)
-        : tryBlock(std::move(t)), catchBlock(std::move(c)) {}
+    std::unique_ptr<BlockStmt> catchBlock;
+    // `catch e { ... }` 的绑定名（空 = `catch { ... }`）。catch 块里 e 是
+    // 一个普通局部变量，值为错误消息字符串。
+    std::string catchVar;
+    TryStmt(std::unique_ptr<BlockStmt> t, std::unique_ptr<BlockStmt> c,
+            std::string cv = {})
+        : tryBlock(std::move(t)), catchBlock(std::move(c)),
+          catchVar(std::move(cv)) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
-        os << "{\"kind\": \"Try\", \"try\": ";
+        os << "{\"kind\": \"Try\", \"catchVar\": \"" << jsonEscape(catchVar)
+           << "\", \"try\": ";
         tryBlock->toJson(os, indent);
         os << ", \"catch\": ";
         catchBlock->toJson(os, indent);
         os << "}";
     }
 };
-// 注：catch 的**异常绑定没有被保存** —— parser.hpp 的 tryStatement() 里
-//     `if (check(TokenKind::IDENTIFIER)) advance();` 直接把绑定名吃掉了，
-//     所以 `catch e { print(e) }` 会生成 C++ "'e' was not declared"。
-//     这是 2026-09-29 实测发现的，见 docs/tech/13 第 10 节。
+// （catch 绑定名现在保存在 `TryStmt::catchVar`，上面那条「绑定没有被保存」的
+//   旧注释已过时，2026-11-04 删除。）
+
+struct SelectCase {
+    // channel == nullptr 表示 default。
+    std::unique_ptr<Expr> channel;   // recv: `<-ch` 的 ch；send: `ch <- v` 的 ch
+    // 非空 = 发送分支 `case ch <- v:`（与 channel 成对）
+    std::unique_ptr<Expr> sendValue;
+    std::string var;                 // `case v := <-ch` 的 v（可空）
+    // `case v, ok := <-ch` 的 ok（空 = 不绑定）
+    std::string okVar;
+    std::unique_ptr<BlockStmt> body;
+    bool isSend() const { return sendValue != nullptr; }
+};
+struct SelectStmt : Stmt {
+    std::vector<SelectCase> cases;
+    void accept(AstVisitor&) const override {}
+    void toJson(std::ostream& os, int indent = 0) const override {
+        indentTo(os, indent);
+        os << "{\"kind\": \"Select\", \"cases\": [";
+        for (size_t i = 0; i < cases.size(); ++i) {
+            if (i) os << ", ";
+            os << "{\"var\": \"" << jsonEscape(cases[i].var)
+               << "\", \"okVar\": \"" << jsonEscape(cases[i].okVar)
+               << "\", \"channel\": ";
+            if (cases[i].channel) cases[i].channel->toJson(os, indent);
+            else os << "null";
+            os << ", \"sendValue\": ";
+            if (cases[i].sendValue) cases[i].sendValue->toJson(os, indent);
+            else os << "null";
+            os << ", \"body\": ";
+            cases[i].body->toJson(os, indent);
+            os << "}";
+        }
+        os << "]}";
+    }
+};
 
 struct Program {
     std::vector<std::unique_ptr<Stmt>> statements;

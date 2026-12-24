@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <filesystem>
+#include <cstdlib>
 #ifdef _WIN32
 #  include <process.h>
 #  define eko_getpid _getpid
@@ -30,9 +31,10 @@ namespace Driver {
     // 返回 false 表示失败，errMsg 含原因。不触碰任何 VM 寄存器逻辑。
     // srcDir 是源文件所在目录，native 后端靠它解析 `import "m"`。
     bool emitNativeCpp(const std::string& source, const std::string& cppPath,
-                       std::string& errMsg, const std::string& srcDir) {
+                       std::string& errMsg, const std::string& srcDir,
+                       const std::string& srcFileName) {
         errMsg.clear();
-        return backends::NativeBackend::generate(source, cppPath, errMsg, srcDir);
+        return backends::NativeBackend::generate(source, cppPath, errMsg, srcDir, srcFileName);
     }
 }
 
@@ -186,6 +188,38 @@ static void reportNativeGxxAsEkoErrors(const std::string& gxxOut) {
             continue;
         }
     }
+}
+
+// 原生后端的 include 目录：优先按**可执行文件所在位置**解析。
+//
+// 以前这里写死 `-Iinterpreter/backends`（相对 cwd），于是只有从仓库根目录
+// 运行 `ekoc` 时 native 才能编译；`cd examples && ekoc foo.eko --target=native`
+// 会直接报 `#include "eko_runtime.h"` 找不到。用户装完不会永远待在仓库根目录，
+// 所以必须按 exe 位置找 runtime，并保留 cwd 兜底。
+static std::string nativeBackendIncludeDir(const char* argv0) {
+    namespace fs = std::filesystem;
+    fs::path exeDir;
+#ifdef _WIN32
+    if (_pgmptr && *_pgmptr) exeDir = fs::path(_pgmptr).parent_path();
+#endif
+    if (exeDir.empty() && argv0 && *argv0) {
+        std::error_code ec;
+        exeDir = fs::absolute(fs::path(argv0), ec).parent_path();
+    }
+    std::vector<fs::path> candidates;
+    if (!exeDir.empty()) {
+        candidates.push_back(exeDir / "backends");                    // <root>/interpreter/ekoc.exe
+        candidates.push_back(exeDir / "interpreter" / "backends");    // <root>/ekoc.exe
+        candidates.push_back(exeDir.parent_path() / "interpreter" / "backends");
+        candidates.push_back(exeDir / "runtime");                     // 将来安装布局
+    }
+    std::error_code ec;
+    candidates.push_back(fs::current_path(ec) / "interpreter" / "backends");
+    for (const auto& c : candidates) {
+        std::error_code e;
+        if (fs::exists(c / "eko_runtime.h", e)) return c.string();
+    }
+    return "interpreter/backends";   // 兜底：保持旧的相对路径行为
 }
 
 int main(int argc, char* argv[]) {
@@ -468,7 +502,7 @@ int main(int argc, char* argv[]) {
             errFile = base + ".native.err." + std::to_string(eko_getpid()) + ".txt";
         }
         std::string errMsg;
-        if (!Driver::emitNativeCpp(source, cppPath, errMsg, srcDir)) {
+        if (!Driver::emitNativeCpp(source, cppPath, errMsg, srcDir, sourceFile)) {
             std::cerr << "原生编译错误: " << errMsg << "\n";
             return 1;
         }
@@ -502,7 +536,18 @@ int main(int argc, char* argv[]) {
         // 忽略，于是链接期报 undefined reference to `__imp_socket'。
         // 代价是无条件多链一个库（不改输出，不影响不含 socket 的程序），
         // 比在 C++ 里做条件链接判断简单可靠。
-        std::string cmd = "g++ -std=c++17 -O2 -Iinterpreter/backends -o \""
+        // 纯 native 路线的前置：编译后端参数做成「高性能默认 + 可覆盖」。
+        // 默认 -O3 -march=native（性能优先；产物绑定本机 CPU —— native 路线
+        // 通常就是本机编译后立刻运行，所以这是合理默认）。
+        // 需要可移植产物 / 复现构建时，设 EKO_NATIVE_CXXFLAGS 覆盖，例如：
+        //     EKO_NATIVE_CXXFLAGS="-O2"              （可移植）
+        //     EKO_NATIVE_CXXFLAGS="-O3 -flto"        （自定义）
+        const char* envFlags = std::getenv("EKO_NATIVE_CXXFLAGS");
+        std::string cxxflags = envFlags ? std::string(envFlags)
+                                        : std::string("-O3 -march=native");
+        std::string cmd = "g++ -std=c++17 " + cxxflags
+                        + " -DNDEBUG -I\"" + nativeBackendIncludeDir(
+                              argc > 0 ? argv[0] : nullptr) + "\" -o \""
                         + exePath + "\" \"" + cppPath
                         + "\" -lws2_32 > \"" + errFile + "\" 2>&1";
         int rc = std::system(cmd.c_str());

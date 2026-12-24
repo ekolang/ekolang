@@ -126,6 +126,20 @@ public:
     // 语义是**建议性**的：实现可以什么都不做（没有垃圾可回收时）。
     // 调用方**不得**依赖它一定回收过任何东西。
     virtual void collectIfNeeded() {}
+
+    // 析构钩子：在分配器释放底层内存之前调用，给实现一个执行逐对象
+    // 析构的机会。默认空实现 —— ArenaAllocator 的块里当前全是平凡可析构
+    // 的 Object 子类，不需要做任何事。
+    //
+    // 为什么需要这个钩子：ArenaAllocator 析构时直接 ::operator delete 整块
+    // 内存，不调用块内对象的析构函数。当前安全是因为所有 Object 子类都是
+    // 平凡可析构的，但这是前提而非保证。将来若某个子类加了 std::string /
+    // std::vector 成员，就需要在此钩子里遍历释放。
+    //
+    // 与 IGC::collect() 的区别：IGC::collect() 是标记-清扫 GC 周期；本方法
+    // 是内存释放前的析构通知。两者同名但语义不同 —— IGC 的纯虚声明会隐藏
+    // 本方法，HeapGC/NoneGC 的 collect() override 同时覆盖两者。
+    virtual void collect() {}
 };
 
 #endif

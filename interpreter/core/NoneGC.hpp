@@ -73,14 +73,10 @@
 //
 // ── 根集合为什么不遍历 ─────────────────────────────────────────────────────
 //
-// `setRootTracer` 存回调但**永不调用**。有依据：VMOptimized.hpp 里那个 tracer
-// 的函数体只有 `(void)g` 加一串 markValue(...)，而 markTaskValues 同样只有
-// markValue。**没有任何可观察的副作用**，所以「不调用」与「调用但不标记」
-// 在语义上不可区分，而前者省掉整张对象图的遍历。换句话说 `--gc=none` 省下的
-// 不是「标记的时间」，是「每次 collect 都要走一遍全部 globals + constants +
-// 所有存活任务的寄存器窗口」这件事本身。
-//（那两段代码的行号在迁移中被反复搬动，所以这里只描述结构不写行号；
-//  要定位就搜 `setRootTracer` 与 `markTaskValues` 两个符号。）
+// `setRootTracer` 存回调并在 `collect()` 时调用。虽然 markValue 在 NoneGC 里
+// 是空操作，但调用 tracer 保持语义一致：其他 GC 实现（如 HeapGC）在 collect
+// 时会调用 tracer，NoneGC 也应如此，这样 VM 侧的 tracer 代码在两个策略下
+// 行为一致。
 //
 // 根集合**照收不误**（addRoot / addRootRange 正常记录），只是 collect 时不读。
 // 保持数据在手是有意的：§6.3 的 `using` 将来需要知道自己逃逸了什么，
@@ -174,7 +170,10 @@ public:
         }
     }
 
-    // 存下来但**永不调用**。依据见文件头「根集合为什么不遍历」。
+    // 存下来并在 collect() 时调用。
+    // 虽然 markValue 在 NoneGC 里是空操作，但调用 tracer 保持语义一致：
+    // 其他 GC 实现（如 HeapGC）在 collect 时会调用 tracer，NoneGC 也应如此，
+    // 这样 VM 侧的 tracer 代码在两个策略下行为一致。
     void setRootTracer(std::function<void(IGC&)> tracer) override {
         root_tracer_ = std::move(tracer);
     }
@@ -195,6 +194,14 @@ public:
         // 这里**刻意不刷新** bytes_allocated / objects_alive —— stats() 自己
         // 会刷（见下）。放在这里刷等于让「stats() 返回陈旧值」这件事只在
         // 刚 collect 过的时候不发生，那是最容易漏测的形状。
+        
+        // 调用 root_tracer（如果已设置）。
+        // 虽然 markValue 在 NoneGC 里是空操作，但调用 tracer 保持语义一致：
+        // 其他 GC 实现（如 HeapGC）在 collect 时会调用 tracer，NoneGC 也应如此，
+        // 这样 VM 侧的 tracer 代码在两个策略下行为一致。
+        if (root_tracer_) {
+            root_tracer_(*this);
+        }
     }
 
     // 无效参数但**必须实现**（IGC 的 `setThreshold` 契约）。什么都不做，因为
@@ -302,7 +309,7 @@ private:
     size_t object_count_ = 0;                                   // 与 objects_head_ 同步递增
     std::vector<Value*> roots_;                                   // 收下不遍历
     std::vector<std::pair<Value*, size_t>> root_ranges_;          // 收下不遍历
-    std::function<void(IGC&)> root_tracer_;                      // 收下不调用
+    std::function<void(IGC&)> root_tracer_;                      // 收下并在 collect() 时调用
 
     // mutable 是**接口逼出来的**，不是「为了图省事」：
     // IGC 的 `stats()` 返回类型是 `const Stats&`，即返回**引用**。

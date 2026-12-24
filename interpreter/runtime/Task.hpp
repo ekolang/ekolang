@@ -32,6 +32,7 @@
 #include <string>
 #include <cstdint>
 #include <atomic>
+#include <unordered_map>
 
 namespace eko {
 
@@ -67,7 +68,9 @@ struct EkoFrame {
     // 而 f 要等到函数返回时才被调用。两者之间 a、b 指向的变量可能已被改写。
     // 只存函数索引（原来的做法）就必然在执行时丢掉全部实参。
     struct DeferredCall {
-        uint8_t fn_idx = 0;
+        // 函数表下标：uint16_t（VERSION 7，字节码里是双字节）。从
+        // op_defer_push 的 readShort() 直接搬过来，不在这里再收窄。
+        uint16_t fn_idx = 0;
         std::vector<Value> args;
     };
     std::vector<DeferredCall> deferred_fns;
@@ -155,6 +158,9 @@ struct EkoTask {
     // 阻塞在 channel 上（收发）。用指针是因为 ChannelObject 由 GC 拥有。
     ChannelObject* wait_chan = nullptr;
     bool wait_chan_recv = false;    // true=等待接收 false=等待发送
+    // select 的多路等待（非空表示在等这一组 channel 里任意一个可读/可写）。
+    // 与 wait_chan 互斥使用：select 用这个，单路 <- / <- 用上面那个。
+    std::vector<ChannelObject*> wait_chans;
 
     // 本次 park 是因为超时而非 fd 就绪（由 Scheduler 的定时器置位）
     bool timed_out = false;
@@ -169,6 +175,43 @@ struct EkoTask {
     Value panic_value;
     bool has_panic = false;
 
+    // ---- 协程局部存储（06 号报告 L9）----
+    //
+    // context：协程局部键值表，`set_context(k, v)` / `get_context(k)` 建立在
+    // 这上。之前语言里只有全局变量（Program::globals 全体协程共享），
+    // 没有「随某个协程生命周期存亡」的存储，请求级别的上下文传递
+    // （请求 ID、取消信号）做不了。放开到 EkoTask 上正好补缺。
+    //
+    // 生命周期随任务：EkoTask 活多久，表里的键值就活多久（值可能持有
+    // GC 对象，VMOptimized::markTaskValues 会把表里的值一起标活）。
+    //
+    // 不用锁：本表只在**持有执行权的那个线程**上读写 —— 一个任务同一
+    // 时刻只会在一个 worker 上跑（Scheduler::makeRunnable 的 RUNNING 守卫
+    // 保证不会并发同跑），gc tracer 跨任务读它属于既有「标记阶段读容器」
+    // 的同类豁免（与 loc_stack 同等待遇）。
+    std::unordered_map<std::string, Value> context;
+
+    // ---- 协作式取消（06 号报告 L10）----
+    //
+    // cancel 标志。`cancel(t)` 只**置位**；目标协程到 `is_cancelled()` 自查
+    // （轮询式协作取消，与 Go 的 context.Done() 同一轮廓）。
+    //
+    // 已明示的不做：阻塞挂起中的目标不会因 cancel 而提前醒。要打破
+    // channel / fd 等待，得给每条等待路径塞「取消即是事件」的结果语义
+    // （动 CHAN_SEND/RECV 的唤醒协议与 finalizePark 的票据判定），
+    // 超出本次收敛范围，见 06 号报告回复说明。
+    //
+    // atomic：置位来自别的线程（cancel 内建所在的协程），读取来自目标
+    // 自己的 worker 线程，两边受的锁不同（mu_ 不是可靠的同步机制 ——
+    // is_cancelled 的读路径根本不持锁）。
+    std::atomic<bool> cancel_requested{false};
+
+    // 置位。从任意线程调用都安全。
+    void requestCancel() { cancel_requested.store(true, std::memory_order_release); }
+
+    // 自查。目标协程自己的执行线程读。
+    bool isCancelled() const { return cancel_requested.load(std::memory_order_acquire); }
+
     // defer 跨函数返回时挂起的返回记录。**每层一个**：defer 本身也可以有 defer，
     // 于是 A 的 defer 里 return 时会再挂一层，栈而不是单个槽。
     //
@@ -177,6 +220,19 @@ struct EkoTask {
     // VM 上就会是全 VM 共享的一个值：两个协程各自 defer 会互相覆盖对方，
     // 表现为「A 的 defer 在 B 的函数返回时被执行」，且只在并发时偶发。
     std::vector<PendingDeferReturn> defer_pending;
+
+    // try/catch 的 handler 栈。每进入一层 try 压一个，正常离开 try 弹一个。
+    // 运行期错误发生时从栈顶找最近 handler：按帧展开到注册它的那一帧，
+    // 把错误消息写进 err_slot，然后跳到 catch 块。
+    //
+    // 与 defer_pending 同理放在任务上：协程各自独立，不能让 A 的 catch
+    // 接住 B 的错误。
+    struct TryHandler {
+        uint8_t* catch_ip = nullptr;   // catch 块首地址
+        uint8_t  err_slot = 0;         // 错误消息写入的局部槽号
+        size_t   frame_depth = 0;      // 注册时的 frames.size()
+    };
+    std::vector<TryHandler> try_handlers;
 
     // 「正在补跑 defer」的重入深度标记。op_return 用它区分
     // 「这是 defer 调用自己的返回」与「源码里真正的 return」——

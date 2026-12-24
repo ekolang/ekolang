@@ -127,6 +127,24 @@ inline StringObject* StringObject::create(const char* str, IGC* gc) {
     return create(str, static_cast<uint32_t>(std::strlen(str)), gc);
 }
 
+inline StringObject* StringObject::createConcat(const char* a, uint32_t la,
+                                                const char* b, uint32_t lb, IGC* gc) {
+    const uint32_t len = la + lb;
+    size_t total = sizeof(StringObject) + len + 1;
+    char* mem = static_cast<char*>(gc->alloc(total));
+    StringObject* obj = reinterpret_cast<StringObject*>(mem);
+    obj->type = ObjectType::STRING;
+    obj->marked = 0;
+    obj->size = static_cast<uint32_t>(total);
+    obj->next = nullptr;
+    obj->length = len;
+    if (la) std::memcpy(obj->chars, a, la);
+    if (lb) std::memcpy(obj->chars + la, b, lb);
+    obj->chars[len] = '\0';
+    eko::detail::ObjectRegistrar::registerOnce(*gc, obj);
+    return obj;
+}
+
 inline ArrayObject* ArrayObject::create(uint32_t cap, IGC* gc) {
     // 与 Object.hpp 里非 GC 版保持一致：按 length 预分配 capacity 个槽位
     uint32_t alloc = slotsFor(cap);
@@ -158,6 +176,7 @@ inline MapObject* MapObject::create(uint32_t bucket_cap, IGC* gc) {
     obj->bucket_count = bucket_cap;
     obj->entry_count = 0;
     obj->hidden_count = 0;
+    obj->index_ptr = nullptr;
     for (uint32_t i = 0; i < bucket_cap; ++i) {
         obj->buckets[i] = nullptr;
     }

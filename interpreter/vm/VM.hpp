@@ -24,23 +24,58 @@
 #include <sstream>
 #include <cmath>
 
+// ── trace 诊断输出统一宏（05 号报告 #18）─────────────────────────────────
+// 以前每条错误/调试诊断都各自写一遍 `if (trace_) std::cerr << ...`，
+// 解释循环里 11 处重复的 runtime 分支检查。现在收进这个宏，并在分支上加
+// [[unlikely]]：trace_ 默认 false（仅 setTrace(true) 打开），提示分支预测
+// 器这条路径几乎不走。msg 原样展开成 std::cerr << msg << std::endl，
+// 各调用点的消息内容/格式一个字节都不变。
+// 注意：只收纯输出型调用点；块状 `if (trace_) { ... }` 里还包着
+// error_message / running=false 等**错误处理逻辑**的（OP_CALL 未知函数、
+// arity 不匹配、OP_CALL 栈溢出、default 未知 opcode 共 4 处）保持原样。
+// ──────────────────────────────────────────────────────────────────────────
+#define EKO_TRACE(msg) do { if (trace_) [[unlikely]] { std::cerr << msg << std::endl; } } while(0)
+
 class VM : public VMBase {
 public:
+    // 调用帧。**不含 savedRegs**：寄存器改成「单一 vector + 每帧开窗 + 基址
+    // 偏移寻址」（与 VMOptimized / runtime/Task.hpp 的 EkoFrame 同构），
+    // 进帧/出帧只改 reg_base 一个整数，O(1)，不再把 256 个 Value 拷进堆再拷回。
     struct CallFrame {
         uint8_t* return_ip;
         size_t frame_pointer;  // 参数在栈中的基地址（绝对索引，避免调用栈增长导致错位）
         uint8_t dst_reg;       // 调用点指定的返回值目标寄存器
         uint8_t nlocals;       // 该函数占用的局部槽数量
+        size_t reg_base;       // 本帧自己的寄存器窗口基址
+        // 调用者的窗口基址，进帧时在切换窗口「之前」记录。
+        // 用显式记录而不是「reg_base/WINDOW - 1」算术：主程序没有根帧
+        // （首层调用拿窗口 1、回退到 0），与 VMOptimized 的协程根帧布局不同，
+        // 算式没法统一。见 runtime/Task.hpp 的 EkoFrame 同处注释。
+        size_t caller_reg_base;
         struct ClosureObject* closure;
-        std::vector<Value> savedRegs; // 调用者寄存器窗口快照（per-frame 寄存器，避免重入覆盖）
     };
 
-    static constexpr int MAX_REGISTERS = 256;
+    static constexpr int MAX_REGISTERS = 256;  // 保留：与 VMOptimized 同名同值
+    // 每帧寄存器窗口大小（= runtime/Task.hpp 的 EkoTask::WINDOW）。
+    // 编译器把寄存器号编成 0..255 的绝对下标，因此窗口不能小于 256。
+    static constexpr int WINDOW = 256;
     static constexpr int MAX_FRAMES = 64;
     static constexpr int MAX_STACK = 256;
 
 private:
-    Value registers[MAX_REGISTERS];
+    // ── 寄存器堆：单一 vector + 每帧开窗 + 基址偏移寻址 ──────────────────
+    // 与 VMOptimized（runtime/Task.hpp 的 EkoTask）同构：所有帧的窗口首尾相接，
+    // reg_base 指向当前帧窗口起点，`registers[i]` 即堆内绝对下标 reg_base+i。
+    // 进帧/出帧只改 reg_base 一个整数（O(1)），不再把 256 个 Value 拷进堆再拷回。
+    //
+    // `registers` 是指向 reg_window.data()+reg_base 的**非拥有指针**：
+    // 解释循环里 300+ 处 `registers[i]` 因此一行不用改。
+    // ⚠ 不变式：reg_window 扩容（resize）会搬移数据、使本指针失效，
+    //   因此任何 resize 之后必须重新计算 registers —— ensureWindow 负责这件事。
+    std::vector<Value> reg_window;
+    size_t reg_base = 0;         // 当前帧窗口基址
+    Value* registers = nullptr;  // = reg_window.data() + reg_base
+
     uint8_t* ip;
     uint8_t* bytecode;
     size_t bytecode_size;
@@ -52,7 +87,8 @@ private:
     // 函数表与调用栈（5.2 / 5.3）
     std::vector<VMBase::FunctionEntry> function_table;
     // 方法分派表：`ClassName::method` -> 函数表下标。见 VMBase::setMethodTable。
-    std::unordered_map<std::string, uint8_t> method_table;
+    // 值是 uint16_t（VERSION 7）：查表结果直接当函数表下标用。
+    std::unordered_map<std::string, uint16_t> method_table;
     std::vector<Value> call_stack; // 实参 + 局部变量按槽存放
 
     // GC 持有方式与 VMOptimized.hpp **完全同构**（技术债 #2 的教训：
@@ -93,7 +129,21 @@ private:
         if ((x.isInt() || x.isFloat()) && (y.isInt() || y.isFloat())) {
             return toFloat(x) == toFloat(y);
         }
-        if (x.type == ValueType::OBJECT && y.type == ValueType::OBJECT) {
+        // 7.2 类型系统扩展：字符串按内容比较
+        if (x.isString() && y.isString()) {
+            const Object* sx = static_cast<const Object*>(x.getObject());
+            const Object* sy = static_cast<const Object*>(y.getObject());
+            if (sx && sy && sx->type == ObjectType::STRING &&
+                sy->type == ObjectType::STRING) {
+                return static_cast<const StringObject*>(sx)->str() ==
+                       static_cast<const StringObject*>(sy)->str();
+            }
+        }
+        // 向后兼容：两边都是「带对象指针的值」就按对象内容比。
+        // ⚠ 判据必须用 isObject()，理由同 VMOptimized.hpp 的同名函数：
+        //   字面量常量是 ValueType::STRING、运行期拼接出来的是 ValueType::OBJECT，
+        //   只认 OBJECT 会让 `"ab" == ("a"+"b")` 掉到指针比较、恒为 false。
+        if (x.isObject() && y.isObject()) {
             const Object* sx = static_cast<const Object*>(x.getObject());
             const Object* sy = static_cast<const Object*>(y.getObject());
             if (sx && sy && sx->type == ObjectType::STRING &&
@@ -125,7 +175,44 @@ private:
     // 从已 PUSH 好实参的调用栈上建帧并跳进函数体，返回新的 ip。
     // 定义在类外（switch 的 case 之间放不了成员函数定义）。
     // 与 VMOptimized::enterFunction 同一套逻辑 —— 影子实现必须同步。
-    uint8_t* enterFunction(uint8_t fnIdx, uint8_t argc, uint8_t dst);
+    // fnIdx 是 uint16_t（VERSION 7：字节码里的函数表下标是双字节）。
+    uint8_t* enterFunction(uint16_t fnIdx, uint8_t argc, uint8_t dst);
+
+    // ── 寄存器开窗（取代 savedRegs 全量快照）──────────────────────────────
+    // 确保第 k 个窗口（0-based）存在；resize 会搬移数据，故重新定位 registers。
+    void ensureWindow(size_t k) {
+        size_t need = (k + 1) * static_cast<size_t>(WINDOW);
+        if (reg_window.size() < need) {
+            reg_window.resize(need, Value::fromNil());
+            registers = reg_window.data() + reg_base;  // 扩容后必须重定位
+        }
+    }
+
+    // 进帧：把已填好字段的 CallFrame 推入调用栈并切到本帧寄存器窗口。O(1)。
+    // 与 VMOptimized::enterFrame 同构：只切窗口、不清拷贝。
+    // 深度按「调用深度」算：主程序根占窗口 0，第一层调用占窗口 1
+    // （VMOptimized 里 `frames.size()+1`，理由见 EkoFrame 注释）。
+    void pushFrame(CallFrame& frame) {
+        size_t depth = frames.size() + 1;
+        frame.reg_base = depth * static_cast<size_t>(WINDOW);
+        frame.caller_reg_base = reg_base;   // 切换前记录调用者窗口
+        ensureWindow(depth);
+        reg_base = frame.reg_base;
+        registers = reg_window.data() + reg_base;
+        // 新帧窗口清零：语义与旧 `std::fill(registers, ..., nil)` 完全一致。
+        Value nil = Value::fromNil();
+        std::fill(reg_window.begin() + reg_base,
+                  reg_window.begin() + reg_base + WINDOW, nil);
+        frames.push_back(frame);
+    }
+
+    // 出帧：切回调用者窗口基址。O(1)，与 VMOptimized::leaveFrameBase 同构。
+    void leaveFrame(size_t base) {
+        ensureWindow(base / static_cast<size_t>(WINDOW));
+        reg_base = base;
+        registers = reg_window.data() + reg_base;
+    }
+
     uint16_t readShort() {
         uint16_t val = *ip++;
         val |= (*ip++) << 8;
@@ -156,7 +243,7 @@ public:
 
     void addConstant(const Value& val);
     void setFunctions(const std::vector<VMBase::FunctionEntry>& fns) override { function_table = fns; }
-    void setMethodTable(const std::unordered_map<std::string, uint8_t>& t) override { method_table = t; }
+    void setMethodTable(const std::unordered_map<std::string, uint16_t>& t) override { method_table = t; }
     size_t addFunctions(const std::vector<VMBase::FunctionEntry>& fns) override;
     void setGlobal(const std::string& name, const Value& val);
     Value getGlobal(const std::string& name);
@@ -188,11 +275,12 @@ inline VM::VM(std::unique_ptr<IGC> g)
     , bytecode_size(0)
     , running(false) {
     if (!gc_) throw std::invalid_argument("VM: GC 实例为 nullptr");
-    for (int i = 0; i < MAX_REGISTERS; ++i) {
-        registers[i] = Value::fromNil();
-    }
-    // 8.1 将寄存器/调用栈/常量表注册为 GC 根，保证存活对象不被误回收。
-    gc_->addRootRange(registers, MAX_REGISTERS);
+    // 根窗口（主程序窗口 0）先占位并清零，registers 指向它。
+    // 不再用 addRootRange 注册「固定寄存器数组」：reg_window 是 std::vector，
+    // 进帧/出帧会扩容搬移，固定注册会指向旧内存（见 core/IGC.hpp 的根注册说明）。
+    // 改为在下方 root tracer 里遍历 reg_window 标记，与 VMOptimized 同构。
+    reg_window.assign(WINDOW, Value::fromNil());
+    registers = reg_window.data();
     //
     // ── 本回调依赖的 GC 契约（规格书 §5.3 耦合 1）────────────
     //
@@ -229,15 +317,13 @@ inline VM::VM(std::unique_ptr<IGC> g)
         for (auto& kv : globals) g.markValue(kv.second);
         for (Value& v : call_stack) g.markValue(v);
         for (Value& v : constants) g.markValue(v);
-        // 8.3 修复：每个调用帧的 savedRegs 保存了调用者的活动寄存器快照（含对象引用），
-        // 但 OP_CALL 会清零当前寄存器窗口，所以调用期间这些对象只存活于 savedRegs。
-        // 若不扫描 frames，调用方对象会被误回收（返回后 use-after-free 崩溃）。
+        // 寄存器堆：所有活跃帧的窗口都在 reg_window 里（含主程序窗口 0）。
+        // 取代旧实现逐个扫描 frames[].savedRegs —— 开窗后调用者的值一直在
+        // reg_window 里没被动过，整窗标记即可覆盖（inactive 窗口多标无害）。
         //
         // 约束：只调 markValue，不调 drainMark/collect、不读 marked 标记位，
         // 且本循环内不得触发 GC 分配（漏标 -> use-after-free，见上方说明）。
-        for (auto& fr : frames) {
-            for (Value& v : fr.savedRegs) g.markValue(v);
-        }
+        for (Value& v : reg_window) g.markValue(v);
     });
 }
 
@@ -387,14 +473,14 @@ inline int VM::run() {
 
             case OP_LOAD_CONST: {
                 uint8_t dst = readByte();
-                uint8_t idx = readByte();
+                uint16_t idx = readShort();
                 registers[dst] = constants[idx];
                 break;
             }
 
             case OP_LOAD_GLOBAL: {
                 uint8_t dst = readByte();
-                uint8_t nameIdx = readByte();
+                uint16_t nameIdx = readShort();
                 StringObject* name = static_cast<StringObject*>(
                     constants[nameIdx].getObject());
                 registers[dst] = globals[name->str()];
@@ -403,7 +489,7 @@ inline int VM::run() {
 
             case OP_STORE_GLOBAL: {
                 uint8_t src = readByte();
-                uint8_t nameIdx = readByte();
+                uint16_t nameIdx = readShort();
                 StringObject* name = static_cast<StringObject*>(
                     constants[nameIdx].getObject());
                 globals[name->str()] = registers[src];
@@ -479,47 +565,6 @@ inline int VM::run() {
                 break;
             }
 
-            case OP_ADD_FLOAT: {
-                uint8_t dst = readByte();
-                uint8_t a = readByte();
-                uint8_t b = readByte();
-                registers[dst] = Value::fromFloat(
-                    toFloat(registers[a]) + toFloat(registers[b]));
-                break;
-            }
-
-            case OP_SUB_FLOAT: {
-                uint8_t dst = readByte();
-                uint8_t a = readByte();
-                uint8_t b = readByte();
-                registers[dst] = Value::fromFloat(
-                    toFloat(registers[a]) - toFloat(registers[b]));
-                break;
-            }
-
-            case OP_MUL_FLOAT: {
-                uint8_t dst = readByte();
-                uint8_t a = readByte();
-                uint8_t b = readByte();
-                registers[dst] = Value::fromFloat(
-                    toFloat(registers[a]) * toFloat(registers[b]));
-                break;
-            }
-
-            case OP_DIV_FLOAT: {
-                uint8_t dst = readByte();
-                uint8_t a = readByte();
-                uint8_t b = readByte();
-                double divisor = toFloat(registers[b]);
-                if (divisor != 0.0) {
-                    registers[dst] = Value::fromFloat(
-                        toFloat(registers[a]) / divisor);
-                } else {
-                    registers[dst] = Value::fromFloat(0.0);
-                }
-                break;
-            }
-
             case OP_NEG_INT: {
                 uint8_t dst = readByte();
                 uint8_t src = readByte();
@@ -530,13 +575,6 @@ inline int VM::run() {
                 } else {
                     registers[dst] = Value::fromInt(-registers[src].getInt());
                 }
-                break;
-            }
-
-            case OP_NEG_FLOAT: {
-                uint8_t dst = readByte();
-                uint8_t src = readByte();
-                registers[dst] = Value::fromFloat(-toFloat(registers[src]));
                 break;
             }
 
@@ -711,14 +749,16 @@ inline int VM::run() {
 
             case OP_CALL: {
                 uint8_t dst = readByte();
-                uint8_t fnIdx = readByte();
+                // VERSION 7：函数表下标是**双字节**（发射端
+                // Compiler::emitFnIdx，小端）。这里必须与 VMOptimized 的
+                // op_call 逐字同步 —— 影子实现漏改一处，两条路径会给出
+                // 不同的答案，且只在切 VM 时才暴露。
+                uint16_t fnIdx = readShort();
                 uint8_t argc = readByte();
 
                 if (fnIdx >= function_table.size()) {
-        if (trace_) {
-                    std::cerr << "OP_CALL: unknown function #" << (int)fnIdx << std::endl;
+        error_message = "运行期错误: 要调用的函数不存在（函数索引 " + std::to_string(fnIdx) + "）";
                     running = false;
-        }
                     break;
                 }
                 const VMBase::FunctionEntry& fn = function_table[fnIdx];
@@ -728,11 +768,7 @@ inline int VM::run() {
                         static_cast<uintptr_t>(fnIdx) + 1))) {
                     // 单态热路径：仅做 arity 一致性确认
                     if (call_cache.cached_arity != argc) {
-        if (trace_) {
-                        std::cerr << "OP_CALL: arity mismatch (expected "
-                                  << (int)call_cache.cached_arity << ", got "
-                                  << (int)argc << ")" << std::endl;
-        }
+                        error_message = "运行期错误: 传给函数的实参个数不对：需要 " + std::to_string((int)call_cache.cached_arity) + "，实际 " + std::to_string((int)argc) + "。";
                         running = false;
                         break;
                     }
@@ -754,15 +790,13 @@ inline int VM::run() {
                     call_stack.push_back(Value::fromNil());
                 }
 
-                // per-frame 寄存器窗口：保存调用者活动寄存器，清零本帧，
-                // 避免递归/嵌套调用重入时覆盖调用者的临时寄存器（修复函数调用结果错乱）
-                frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
-                std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
-
-                frames.push_back(frame);
+                // 进帧：切到本帧自己的寄存器窗口（O(1)，无 256 值拷贝）。
+                // 调用者的窗口原样留在 reg_window 里，返回时只切回指针，
+                // 因此不再需要 savedRegs 全量快照/恢复（修复 #7）。
+                pushFrame(frame);
                 if (frames.size() > MAX_FRAMES) {
         if (trace_) {
-                    std::cerr << "Call stack overflow" << std::endl;
+                    error_message = "运行期错误: 调用栈溢出";
                     running = false;
         }
                     break;
@@ -795,8 +829,9 @@ inline int VM::run() {
                     call_stack.clear();
                 }
 
-                // 先恢复调用者寄存器窗口，再把返回值写入目标寄存器
-                std::copy(frame.savedRegs.begin(), frame.savedRegs.end(), registers);
+                // 出帧：切回调用者窗口（O(1)；调用者的值一直在寄存器堆里没被动过），
+                // 再把返回值写入目标寄存器。取代旧版 256 值 copy-back（修复 #7）。
+                leaveFrame(frame.caller_reg_base);
                 registers[frame.dst_reg] = ret;
                 ip = frame.return_ip;
                 break;
@@ -808,17 +843,22 @@ inline int VM::run() {
                 uint8_t argc = readByte();
 
                 // 从寄存器读取 function_table 索引（整数值）
-                uint8_t fnIdx = 0;
+                // 与 VMOptimized::op_call_value 同：按 uint16_t 取，并显式挡掉
+                // 越界整数（直接 cast 会让负数绕成 65535）。
+                uint16_t fnIdx = 0;
                 if (registers[funcReg].isInt()) {
-                    fnIdx = static_cast<uint8_t>(registers[funcReg].getInt());
+                    const int64_t raw = registers[funcReg].getInt();
+                    fnIdx = (raw >= 0 && raw <= 0xFFFF)
+                                ? static_cast<uint16_t>(raw)
+                                : static_cast<uint16_t>(-1);
                 } else {
-                    if (trace_) std::cerr << "OP_CALL_VALUE: non-integer function index" << std::endl;
+                    error_message = "运行期错误: 试图调用一个不是函数的值";
                     running = false;
                     break;
                 }
 
                 if (fnIdx >= function_table.size()) {
-                    if (trace_) std::cerr << "OP_CALL_VALUE: unknown function #" << (int)fnIdx << std::endl;
+                    error_message = "运行期错误: 函数索引 " + std::to_string((int)fnIdx);
                     running = false;
                     break;
                 }
@@ -834,12 +874,10 @@ inline int VM::run() {
                     call_stack.push_back(Value::fromNil());
                 }
 
-                frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
-                std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
-
-                frames.push_back(frame);
+                // 进帧：切到本帧自己的寄存器窗口（O(1），见 pushFrame）。
+                pushFrame(frame);
                 if (frames.size() > MAX_FRAMES) {
-                    if (trace_) std::cerr << "Call stack overflow" << std::endl;
+                    error_message = "运行期错误: 调用栈溢出";
                     running = false;
                     break;
                 }
@@ -874,7 +912,7 @@ inline int VM::run() {
             case OP_GET_FIELD: {
                 uint8_t dst = readByte();
                 uint8_t objReg = readByte();
-                uint8_t nameIdx = readByte();
+                uint16_t nameIdx = readShort();
                 Value val = registers[objReg];
                 if (val.isObject()) {
                     Object* obj = static_cast<Object*>(val.getObject());
@@ -893,7 +931,7 @@ inline int VM::run() {
 
             case OP_SET_FIELD: {
                 uint8_t objReg = readByte();
-                uint8_t nameIdx = readByte();
+                uint16_t nameIdx = readShort();
                 uint8_t valReg = readByte();
                 Value val = registers[objReg];
                 if (val.isObject()) {
@@ -1036,6 +1074,32 @@ inline int VM::run() {
                 break;
             }
 
+            case OP_CAP: {
+                // 与 VMOptimized 的 op_cap / native 的 eko_cap 同一套口径：
+                // ARRAY 返回已分配槽位数（capacity），STRING 返回 length，
+                // 其他（MAP/CHANNEL/非容器/nil）返回 0。
+                uint8_t dst = readByte();
+                uint8_t objReg = readByte();
+                Value val = registers[objReg];
+                if (val.isObject()) {
+                    Object* obj = static_cast<Object*>(val.getObject());
+                    if (obj->type == ObjectType::ARRAY) {
+                        registers[dst] = Value::fromInt(
+                            static_cast<int64_t>(
+                                static_cast<ArrayObject*>(obj)->capacity));
+                    } else if (obj->type == ObjectType::STRING) {
+                        registers[dst] = Value::fromInt(
+                            static_cast<int64_t>(
+                                static_cast<StringObject*>(obj)->length));
+                    } else {
+                        registers[dst] = Value::fromInt(0);
+                    }
+                } else {
+                    registers[dst] = Value::fromInt(0);
+                }
+                break;
+            }
+
             case OP_INPUT: {
                 uint8_t dst = readByte();
                 std::string line;
@@ -1111,7 +1175,7 @@ inline int VM::run() {
 
             case OP_MAKE_TYPE: { // 造 class 实例：空 map + 保留键 `__type`
                 uint8_t dst = readByte();
-                uint8_t nameIdx = readByte();
+                uint16_t nameIdx = readShort();
                 MapObject* obj = MapObject::create(4, gc_.get());
                 obj->set("__type", constants[nameIdx]);
                 registers[dst] = Value::fromObject(static_cast<void*>(obj));
@@ -1121,7 +1185,7 @@ inline int VM::run() {
             case OP_METHOD_CALL: { // 运行期按接收者类型分派（见 VMOptimized::op_method_call）
                 uint8_t dst = readByte();
                 uint8_t recvReg = readByte();
-                uint8_t nameIdx = readByte();
+                uint16_t nameIdx = readShort();
                 uint8_t argc = readByte();
 
                 std::string tag = dispatchTypeTag(registers[recvReg]);
@@ -1159,30 +1223,21 @@ inline int VM::run() {
                         }
                     }
                     if (handled) break;
-                    if (trace_) {
-                        std::cerr << "no method '" << methodName << "' on type '"
-                                  << tag << "'" << std::endl;
-                    }
+                    error_message = "运行期错误: 方法 '" + methodName + "'（类型 " + tag + "）未找到";
                     running = false;
                     break;
                 }
-                uint8_t fnIdx = mit->second;
+                // 函数下标来自 method_table，位宽与表一致（uint16_t，VERSION 7）。
+                // 与 VMOptimized::op_method_call 同步。
+                uint16_t fnIdx = mit->second;
                 if (fnIdx >= function_table.size()) {
-                    if (trace_) {
-                        std::cerr << "OP_METHOD_CALL: bad function index #" << (int)fnIdx
-                                  << std::endl;
-                    }
+                    error_message = "运行期错误: 方法索引无效（函数索引 " + std::to_string((int)fnIdx) + "）";
                     running = false;
                     break;
                 }
                 const VMBase::FunctionEntry& fn = function_table[fnIdx];
                 if (fn.arity != argc + 1) {
-                    if (trace_) {
-                        std::cerr << "method " << tag << "::" << methodName
-                                  << " expects " << (int)fn.arity
-                                  << " args (incl. receiver), got "
-                                  << (int)(argc + 1) << std::endl;
-                    }
+                    error_message = "运行期错误: 方法 '" + methodName + "'（类型 " + tag + "）参数个数不对：需要 " + std::to_string((int)fn.arity) + "，实际 " + std::to_string((int)(argc + 1)) + "。";
                     running = false;
                     break;
                 }
@@ -1198,7 +1253,7 @@ inline int VM::run() {
 
             default:
         if (trace_) {
-                std::cerr << "Unknown opcode: " << static_cast<int>(op) << std::endl;
+                error_message = "运行期错误: 未知操作码 " + std::to_string((int)op);
                 running = false;
         }
                 break;
@@ -1219,7 +1274,7 @@ inline int VM::run() {
 }
 
 // 建帧并跳转。与 VMOptimized::enterFunction 同一套逻辑（影子实现要同步）。
-inline uint8_t* VM::enterFunction(uint8_t fnIdx, uint8_t argc, uint8_t dst) {
+inline uint8_t* VM::enterFunction(uint16_t fnIdx, uint8_t argc, uint8_t dst) {
     const VMBase::FunctionEntry& fn = function_table[fnIdx];
 
     CallFrame frame;
@@ -1232,12 +1287,10 @@ inline uint8_t* VM::enterFunction(uint8_t fnIdx, uint8_t argc, uint8_t dst) {
         call_stack.push_back(Value::fromNil());
     }
 
-    frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
-    std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
-
-    frames.push_back(frame);
+    // 进帧：切到本帧自己的寄存器窗口（O(1），见 pushFrame）。
+    pushFrame(frame);
     if (frames.size() > MAX_FRAMES) {
-        if (trace_) std::cerr << "Call stack overflow" << std::endl;
+        error_message = "运行期错误: 调用栈溢出";
         running = false;
         return 0;
     }

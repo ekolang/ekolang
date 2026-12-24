@@ -4,6 +4,7 @@
 #include "ir.hpp"
 #include <unordered_set>
 #include <unordered_map>
+#include <vector>
 #include <sstream>
 #include <string>
 
@@ -30,11 +31,15 @@ public:
 
         auto labelPos = module.resolveLabels();
 
-        // 预扫描：收集每条指令对应的结果寄存器（定义点）
-        std::unordered_map<int, int> defAt; // reg -> 指令下标
+        // 预扫描：收集每条指令对应的结果寄存器（定义点）+ def-use 链
+        std::unordered_map<int, int> defAt;           // reg -> 定义指令下标
+        std::unordered_map<int, std::vector<int>> users; // reg -> 使用该寄存器的指令下标列表
         for (size_t i = 0; i < module.instructions.size(); i++) {
             const IRInstruction& ins = module.instructions[i];
             if (ins.dest >= 0) defAt[ins.dest] = (int)i;
+            // 构建 def-use 链：收集该指令读取的所有寄存器
+            for (int r : getReadRegs(ins))
+                users[r].push_back((int)i);
         }
 
         // 检查每条指令
@@ -45,13 +50,10 @@ public:
             checkControlFlow(ins, i, labelPos);
         }
 
-        // 悬空标签：定义了但从未被任何 JUMP 引用
-        std::unordered_set<int> usedLabels;
-        for (const auto& ins : module.instructions) {
-            if (ins.op == IROpcode::JUMP || ins.op == IROpcode::JUMP_IF_TRUE ||
-                ins.op == IROpcode::JUMP_IF_FALSE || ins.op == IROpcode::LOOP)
-                if (ins.aux >= 0) usedLabels.insert(ins.aux);
-        }
+        // 死代码检测：定义了但从未使用的寄存器
+        checkDeadCode(defAt, users);
+
+        // 检查标签是否有落点（标签锚点必须存在）
         for (int li = 0; li < (int)labelPos.size(); li++) {
             if (labelPos[li] < 0)
                 err("标签 L" + std::to_string(li) + " 无落点", -1);
@@ -147,13 +149,89 @@ private:
         bool isJump = (ins.op == IROpcode::JUMP ||
                        ins.op == IROpcode::JUMP_IF_TRUE ||
                        ins.op == IROpcode::JUMP_IF_FALSE ||
-                       ins.op == IROpcode::LOOP);
+                       ins.op == IROpcode::LOOP ||
+                       ins.op == IROpcode::TRY_BEGIN);
         if (isJump) {
             if (ins.aux < 0)
                 err(std::string(opName(ins.op)) + " 缺少目标标签", ins.line);
             else if (ins.aux >= (int)labelPos.size() || labelPos[ins.aux] < 0)
                 err(std::string(opName(ins.op)) + " 跳转至不存在的标签 L" +
                     std::to_string(ins.aux), ins.line);
+        }
+    }
+
+    // 4. 死代码检测：定义了但从未使用的寄存器
+    void checkDeadCode(const std::unordered_map<int, int>& defAt,
+                       const std::unordered_map<int, std::vector<int>>& users) {
+        for (const auto& [reg, defIdx] : defAt) {
+            auto it = users.find(reg);
+            if (it == users.end() || it->second.empty()) {
+                // 跳过有副作用的指令（存储、打印、调用等）
+                if (hasSideEffect(m->instructions[defIdx].op))
+                    continue;
+                err("寄存器 r" + std::to_string(reg) +
+                    " 定义后从未使用（死代码）", m->instructions[defIdx].line);
+            }
+        }
+    }
+
+    // 收集指令读取的所有寄存器（用于构建 def-use 链）
+    static std::vector<int> getReadRegs(const IRInstruction& ins) {
+        std::vector<int> regs;
+        auto add = [&](int r) { if (r >= 0) regs.push_back(r); };
+
+        switch (ins.op) {
+            // 仅读取 a
+            case IROpcode::STORE_GLOBAL:
+            case IROpcode::STORE_LOCAL:
+            case IROpcode::NEG:
+            case IROpcode::NOT:
+            case IROpcode::JUMP_IF_TRUE:
+            case IROpcode::JUMP_IF_FALSE:
+            case IROpcode::PRINT:
+            case IROpcode::RETURN:
+            case IROpcode::PUSH:
+            case IROpcode::GET_FIELD:
+            case IROpcode::LEN:
+            case IROpcode::MOVE:
+                add(ins.a);
+                break;
+            // 读取 a, b
+            case IROpcode::ADD: case IROpcode::SUB: case IROpcode::MUL:
+            case IROpcode::DIV: case IROpcode::MOD:
+            case IROpcode::EQ: case IROpcode::NE: case IROpcode::LT:
+            case IROpcode::LE: case IROpcode::GT: case IROpcode::GE:
+            case IROpcode::AND: case IROpcode::OR:
+            case IROpcode::CONCAT:
+            case IROpcode::GET_ELEM:
+            case IROpcode::INDEX:
+            case IROpcode::SET_FIELD:
+                add(ins.a); add(ins.b);
+                break;
+            // 读取 a, b, c
+            case IROpcode::SET_ELEM:
+                add(ins.a); add(ins.b); add(ins.c);
+                break;
+            default:
+                break;
+        }
+        return regs;
+    }
+
+    // 判断指令是否有副作用（有副作用的指令即使 dest 未被使用也不算死代码）
+    static bool hasSideEffect(IROpcode op) {
+        switch (op) {
+            case IROpcode::STORE_GLOBAL:
+            case IROpcode::STORE_LOCAL:
+            case IROpcode::SET_FIELD:
+            case IROpcode::SET_ELEM:
+            case IROpcode::PUSH:
+            case IROpcode::CALL:
+            case IROpcode::RETURN:
+            case IROpcode::PRINT:
+                return true;
+            default:
+                return false;
         }
     }
 

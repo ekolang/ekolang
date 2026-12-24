@@ -26,9 +26,11 @@
 #include <condition_variable>
 #include <deque>
 #include <functional>
+#include <algorithm>
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 namespace eko {
@@ -116,8 +118,9 @@ public:
     // ---- 任务创建与调度 ----
 
     // 创建一个新协程，入口是函数表里的 entry 号，实参放在 call_stack 底部。
+    // fn_index 是 uint16_t（VERSION 7，与 op_go / op_task_spawn 读出的位宽一致）。
     std::shared_ptr<EkoTask> spawn(const std::string& name,
-                                   uint8_t fn_index,
+                                   uint16_t fn_index,
                                    std::vector<Value> args,
                                    uint8_t dst_reg) {
         auto task = std::make_shared<EkoTask>();
@@ -193,6 +196,68 @@ public:
         t->state = TaskState::RUNNABLE;
         runq_.push_back(t);
         cv_.notify_one();
+    }
+
+    // ---- select 的多路 channel 等待（原子登记）----
+    //
+    // 为什么放调度器：登记「等哪些 channel」必须和「唤醒方扫描等待表」用
+    // 同一把锁。否则会出现「尝试分支失败 → 尚未登记 → 发送方 wake → 我们
+    // 登记后永久睡」的丢唤醒窗口。epoch 票据在锁内校验，覆盖登记前的所有变化。
+    bool parkOnChannels(EkoTask* t, uint32_t expectedEpoch) {
+        if (!t) return false;
+        std::lock_guard<std::mutex> lk(mu_);
+        if (eko_chan_epoch_ticket() != expectedEpoch) return false;
+        for (ChannelObject* c : t->wait_chans) wait_map_[c].push_back(t);
+        t->state = TaskState::BLOCKED;
+        return true;
+    }
+
+    // 把 t 从所有等待表里摘掉（调用方必须已持有 mu_）。
+    void removeChannelWaitLocked(EkoTask* t) {
+        for (auto it = wait_map_.begin(); it != wait_map_.end(); ) {
+            std::vector<EkoTask*>& v = it->second;
+            v.erase(std::remove(v.begin(), v.end(), t), v.end());
+            if (v.empty()) it = wait_map_.erase(it);
+            else ++it;
+        }
+    }
+
+    void cancelChannelWait(EkoTask* t) {
+        std::lock_guard<std::mutex> lk(mu_);
+        removeChannelWaitLocked(t);
+        t->wait_chans.clear();
+        if (t->state == TaskState::BLOCKED) {
+            t->state = TaskState::RUNNABLE;
+            runq_.push_back(t);
+            cv_.notify_one();
+        }
+    }
+
+    // channel 状态变化：唤醒所有等它的任务（一个任务可能同时等多个 channel）。
+    bool wakeChannelWaiters(ChannelObject* c) {
+        std::vector<EkoTask*> wake;
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            auto it = wait_map_.find(c);
+            if (it == wait_map_.end() || it->second.empty()) return false;
+            wake.swap(it->second);
+            wait_map_.erase(it);
+            for (EkoTask* t : wake) {
+                removeChannelWaitLocked(t);   // 还登记在别的 channel 上
+                if (t->state == TaskState::BLOCKED) {
+                    t->state = TaskState::RUNNABLE;
+                    runq_.push_back(t);
+                }
+            }
+        }
+        cv_.notify_all();
+        return true;
+    }
+
+    bool hasChannelWaiter(ChannelObject* c) {
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = wait_map_.find(c);
+        return it != wait_map_.end() && !it->second.empty();
     }
 
     // ---- 阻塞原语（由 VM 的阻塞 opcode 调用）----
@@ -477,6 +542,8 @@ private:
     std::condition_variable cv_;
     std::deque<EkoTask*> runq_;
     std::vector<std::thread> workers_;
+    // select 的多路等待表：channel → 等它的任务。与 mu_ 同一把锁。
+    std::unordered_map<ChannelObject*, std::vector<EkoTask*>> wait_map_;
     std::vector<TimerEntry> timers_;
     std::vector<EkoTask*> all_tasks_;
     std::unordered_map<EkoTask*, std::shared_ptr<EkoTask>> owners_;

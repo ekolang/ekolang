@@ -3,6 +3,7 @@
 
 #include "../core/Value.hpp"
 #include "../core/Object.hpp"
+#include "LineRun.hpp"
 #include <vector>
 #include <string>
 #include <cstdint>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <functional>
 #include <unordered_map>
+#include <cstdlib>   // std::getenv（EKO_CACHE_DIR 缓存目录重定向）
 
 // 字节码文件格式（5.5）：带源码哈希，命中校验可跳过编译。
 // 布局：MAGIC(4) | VERSION(1) | HASH_LEN(2) | HASH(HASH_LEN) | FUNCS(1)
@@ -27,6 +29,29 @@
 // VERSION 4：OP_DEFER_PUSH / OP_CLOSURE 的操作数不兼容（详见 VERSION 常量处）。
 // 这一条尤其重要：改的是**操作数**而不是指令编码，改编译器时最容易忘记升版本，
 // 而旧缓存被误读的表现是随机崩在堆上，不指向任何具体改动。
+//
+// VERSION 7：**函数表下标**从单字节扩展为双字节。携带函数下标的 5 条指令
+// 操作数宽度 +1：
+//   OP_CALL        dst fnIdx(2) argc
+//   OP_DEFER_PUSH  fnIdx(2) argc
+//   OP_GO          fnIdx(2) argc
+//   OP_CLOSURE     dst fnIdx(2) uvCount [uvSlot...]
+//   OP_TASK_SPAWN  dst fnIdx(2) argc（当前无 emit 点）
+// OP_METHOD_CALL 不在此列 —— 它的函数下标来自 method_table（见
+// deriveMethodTable），操作数里只有方法名的常量下标，VERSION 6 已改过。
+//
+// 与 VERSION 6 同源、常量池那条是姊妹改动：常量下标和函数下标是两个独立的
+// 索引空间，但都受「单字节操作数 = 最多 256 项」这个上限约束。
+//
+// 为什么必须作废旧缓存（而不是就地兼容）：**解码即错位**。OP_CALL 少读一个
+// 字节之后，argc 读到的其实是下标高字节，指令指针停在操作数中间 —— 后面每一
+// 条指令的边界都错，症状是随机崩在任意一条指令上，不指向任何具体改动。
+// 实测形态与 VERSION 4 那条（堆损坏 0xC0000374）是同一类。
+//
+// 顺带说明 arity / nlocals **没有**跟着拓宽：它们是单函数自身的规模，
+// 而局部槽号在字节码里本来就是单字节（OP_LOAD_LOCAL / OP_STORE_LOCAL /
+// OP_CLOSURE 的 uv 列表），单函数的天花板是 255 个局部槽，不是 255 个形参。
+// 详见 VMBase::FunctionEntry::arity 的注释。
 //
 // VERSION 5：常量池与函数表的若干字段位宽不足，缓存往返会**静默改变程序语义**。
 // 本条不是「改了语义」，是「之前的写法根本没存下完整的信息」，实测证据：
@@ -71,7 +96,18 @@ private:
     //
     // VERSION 5：字段位宽修正。详见文件头 VERSION 5 段落——这一条必须作废旧缓存，
     // 因为旧缓存里的 int64 常量**存的时候就只剩低 32 位**，位宽补不回来。
-    static const uint8_t VERSION = 5;
+    //
+    // VERSION 6：常量池下标从单字节扩展为双字节。所有含常量下标的指令操作数
+    // 宽度 +1（LOAD_CONST / LOAD_GLOBAL / STORE_GLOBAL / GET_FIELD / SET_FIELD /
+    // MAKE_TYPE / METHOD_CALL / STRUCT_GET / STRUCT_SET / NATIVE1 / NATIVE2），
+    // STRUCT_NEW 的每个字段名从 1 字节变 2 字节。旧缓存的字节码是按 1 字节
+    // 常量下标编码的，与新编译器不兼容，必须作废旧缓存。
+    //
+    // VERSION 7：函数表下标同样从单字节扩展为双字节（OP_CALL / OP_DEFER_PUSH /
+    // OP_GO / OP_CLOSURE / OP_TASK_SPAWN 的 fnIdx 操作数 +1 字节）。
+    // 与 VERSION 6 一样是「解码即错位」，旧缓存必须整个作废。
+    // 详见文件头 VERSION 7 段落。
+    static const uint8_t VERSION = 18;
 
     // VERSION 5：字符串常量长度的合理上限（字节）。
     // 只用于**读**侧挡掉损坏/截断的文件，不限制真实程序 —— 64MB 的字面量
@@ -139,9 +175,38 @@ public:
     std::vector<Value> constants;
     std::vector<FunctionInfo> functions;
     std::string source_hash;
+    // 运行期行号表：(start_pc, line, column)，按 start_pc 升序。pc 落在
+    // [start_pc, 下一条) 的指令都算这一位置。只记「位置发生变化」的点。
+    std::vector<LineRun> line_runs;
 
+    // 缓存文件默认路径（5.5）：`.lgg_cache_<源码哈希>.bc`。
+    //
+    // 默认写在**当前工作目录**（历史行为，保持不变）。可用环境变量
+    // EKO_CACHE_DIR 把缓存重定向到别的目录，避免污染工作区、或让多个
+    // 项目共享同一份缓存：
+    //
+    //   cmd         : set EKO_CACHE_DIR=D:\ekolang-cache
+    //   PowerShell  : $env:EKO_CACHE_DIR = "D:\ekolang-cache"
+    //   bash        : export EKO_CACHE_DIR=...
+    //
+    // 设置后缓存写到 <EKO_CACHE_DIR>/.lgg_cache_<hash>.bc。
+    //
+    // 规则：
+    //   - 未设置或值为空串：回退到当前目录，与旧版本行为完全一致（向后兼容）；
+    //   - 值尾部多余的 '/' '\\' 会被去掉，避免拼出 `dir//file`；
+    //   - 这里**不创建也不检查目录**：目录不存在时 ofstream/ifstream 打开失败，
+    //     上层（Interpreter）把写失败当静默跳过、读失败当缓存未命中，程序照常
+    //     重新编译，不影响正确性；
+    //   - 拼接统一用 '/'：Windows 的文件 API 同样接受 '/'，不需要按平台切换。
     static std::string defaultCachePath(const std::string& source) {
-        return ".lgg_cache_" + hashSource(source) + ".bc";
+        const char* dir = std::getenv("EKO_CACHE_DIR");
+        std::string filename = ".lgg_cache_" + hashSource(source) + ".bc";
+        if (dir && *dir) {
+            std::string d(dir);
+            while (d.size() > 1 && (d.back() == '/' || d.back() == '\\')) d.pop_back();
+            return d + "/" + filename;
+        }
+        return filename;
     }
 
     // 9.5 字节码格式版本（缓存文件头写入，加载时校验，不匹配即视为失效）
@@ -156,16 +221,21 @@ public:
     //
     // 前提：下标必须和最终 VM 函数表里的下标一致。缓存命中路径按
     // cached.functions 的原序构造 function_table，所以这里用循环下标就对得上。
-    static std::unordered_map<std::string, uint8_t> deriveMethodTable(
+    //
+    // 值类型 uint16_t：函数表下标在字节码里是双字节操作数（见 VERSION 7）。
+    // 这里如果仍用 uint8_t，缓存命中路径下第 256 个方法会被登记成下标 0 ——
+    // 而这条路径**不经过字节码**，所以不会有取指错位来暴露它，只会在运行期
+    // 「调到别的函数上」且无任何报错。
+    static std::unordered_map<std::string, uint16_t> deriveMethodTable(
             const std::vector<FunctionInfo>& fns) {
-        std::unordered_map<std::string, uint8_t> t;
+        std::unordered_map<std::string, uint16_t> t;
         for (size_t i = 0; i < fns.size(); ++i) {
             const std::string& n = fns[i].name;
             size_t dot = n.find('.');
             if (dot == std::string::npos || dot == 0 || dot + 1 >= n.size()) continue;
             if (n.find('.', dot + 1) != std::string::npos) continue; // 两个点，不是方法
-            if (i > 0xFF) continue; // 函数下标是 uint8_t，超了本来也调不到
-            t[n.substr(0, dot) + "::" + n.substr(dot + 1)] = static_cast<uint8_t>(i);
+            if (i > 0xFFFF) continue; // 函数下标是 uint16_t，超了本来也调不到
+            t[n.substr(0, dot) + "::" + n.substr(dot + 1)] = static_cast<uint16_t>(i);
         }
         return t;
     }
@@ -212,11 +282,19 @@ public:
                     writeU32(ofs, bits & 0xFFFFFFFF);
                     break;
                 }
-                case ValueType::OBJECT: {
+                case ValueType::STRING: {
                     auto* so = static_cast<StringObject*>(c.as_object);
                     // VERSION 5: 原为 uint8_t 长度 —— StringObject::length 是
                     // uint32_t，长度 283 的字面量读回来只剩 27（= 283 mod 256）。
                     // 字符串被从中间切断，多字节 UTF-8 还会被劈在字符边界上。
+                    uint32_t len = static_cast<uint32_t>(so ? so->length : 0);
+                    writeU32(ofs, len);
+                    if (so && len) ofs.write(so->c_str(), len);
+                    break;
+                }
+                case ValueType::OBJECT: {
+                    // 向后兼容：处理可能存在的旧 OBJECT 类型字符串
+                    auto* so = static_cast<StringObject*>(c.as_object);
                     uint32_t len = static_cast<uint32_t>(so ? so->length : 0);
                     writeU32(ofs, len);
                     if (so && len) ofs.write(so->c_str(), len);
@@ -229,6 +307,14 @@ public:
 
         writeU32(ofs, static_cast<uint32_t>(bytecode.size()));
         ofs.write(reinterpret_cast<const char*>(bytecode.data()), bytecode.size());
+
+        // VERSION 13：运行期行号表（pc / line / column）
+        writeU32(ofs, static_cast<uint32_t>(line_runs.size()));
+        for (const auto& r : line_runs) {
+            writeU32(ofs, r.pc);
+            writeU32(ofs, r.line);
+            writeU32(ofs, r.column);
+        }
 
         return static_cast<bool>(ofs);
     }
@@ -293,7 +379,7 @@ private:
                     v = Value::fromFloat(d);
                     break;
                 }
-                case ValueType::OBJECT: {
+                case ValueType::STRING: {
                     uint32_t len = readU32(ifs);       // VERSION 5: 原为 uint8_t
                     // 位宽从 1 字节放宽到 4 字节，就必须自己兜住「文件被截断 /
                     // 被损坏」这一侧：以前 len 最大 255，std::string s(len,'\0')
@@ -303,7 +389,22 @@ private:
                     std::string s(len, '\0');
                     if (len) ifs.read(&s[0], len);
                     if (ifs.gcount() != static_cast<std::streamsize>(len)) return false;
-                    v.type = ValueType::OBJECT;
+                    v.type = ValueType::STRING;
+                    // 从缓存读回的字符串常量：暂用非 GC 版本创建。
+                    // 调用者（Interpreter）在加载常量后会通过 vm->addConstant()
+                    // 自动调用 adoptOnce 注册到 GC。
+                    v.as_object = StringObject::create(s.c_str());
+                    break;
+                }
+                case ValueType::OBJECT: {
+                    // 向后兼容：处理可能存在的旧文件格式
+                    uint32_t len = readU32(ifs);
+                    if (len > MAX_STRING_LEN) return false;
+                    std::string s(len, '\0');
+                    if (len) ifs.read(&s[0], len);
+                    if (ifs.gcount() != static_cast<std::streamsize>(len)) return false;
+                    v.type = ValueType::STRING;
+                    // 同上：旧格式字符串常量，调用者会通过 addConstant 注册
                     v.as_object = StringObject::create(s.c_str());
                     break;
                 }
@@ -318,6 +419,19 @@ private:
         bytecode.resize(bcLen);
         if (bcLen) ifs.read(reinterpret_cast<char*>(bytecode.data()), bcLen);
         if (ifs.gcount() != static_cast<std::streamsize>(bcLen)) return false;
+
+        // VERSION 13：运行期行号表
+        uint32_t runCount = readU32(ifs);
+        if (runCount > 10u * 1000u * 1000u) return false;  // 损坏文件兜底
+        line_runs.clear();
+        line_runs.reserve(runCount);
+        for (uint32_t i = 0; i < runCount; ++i) {
+            LineRun r;
+            r.pc = readU32(ifs);
+            r.line = readU32(ifs);
+            r.column = readU32(ifs);
+            line_runs.push_back(r);
+        }
 
         return true;
     }

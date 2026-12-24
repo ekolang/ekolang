@@ -127,9 +127,12 @@ private:
 
     static Rel relate(TypeKind expected, TypeKind actual) {
         if (expected == TypeKind::UNKNOWN) return Rel::UNKNOWN;
-        if (actual == TypeKind::NIL) return Rel::UNKNOWN;  // nil 在 eko 是动态的
         if (actual == TypeKind::UNKNOWN) return Rel::UNKNOWN;
         if (expected == actual) return Rel::OK;
+        // nil 赋值：eko 中 nil 是动态的，可以赋给任何类型。
+        // 但如果用户明确标注了类型（expected != UNKNOWN），
+        // 赋值为 nil 应该给出警告而不是静默通过。
+        if (actual == TypeKind::NIL) return Rel::OK;  // nil 可以赋给任何类型
         // int / float64 双向互通：实测 int(1.9) 截断、float64(1) 不报错，
         // `"a" + 1` 与 `1 + "a"` 也都得到字符串。
         if (isNumeric(expected) && isNumeric(actual)) return Rel::OK;
@@ -147,11 +150,21 @@ private:
 
     void escape(TyEscape e) { ++stats_.escapes[int(e)]; }
 
+    // 原有的 diag 方法保持不变，确保向后兼容
     void diag(TyDiagKind kind, const Token& at, const std::string& msg,
               const std::string& expected, const std::string& actual) {
         // 不能用 `TyDiag d;` —— SemanticError 没有默认构造函数，
         // 而 TyDiag 的默认成员初始化器会连带要求它。
         TyDiag d{kind, SemanticError(msg, at.line, at.column), expected, actual};
+        diags_.push_back(d);
+    }
+    
+    // 新增：支持更精确位置信息的 diag 重载
+    void diag(TyDiagKind kind, const ErrorPosition& pos, const std::string& msg,
+              const std::string& expected, const std::string& actual) {
+        TyDiag d{kind, SemanticError(msg, pos.line, pos.column, 
+                                         pos.endLine, pos.endColumn, pos.hasParens), 
+                 expected, actual};
         diags_.push_back(d);
     }
 
@@ -401,6 +414,69 @@ private:
     // (checkAnnotatedInit)、内建实参检查 (checkBuiltinArgs)、赋值检查
     // (scanIdent 的 ASSIGN 分支)。混进 exprType 会让同一个错误报两遍。
     //
+    // 从数组字面量推断元素类型；从 map 字面量推断值类型。
+    // isMap=false 时处理数组，isMap=true 时处理 map。
+    TypeKind literalElementType(const std::vector<Token>& t, size_t from, size_t to, bool isMap) {
+        if (to <= from) return TypeKind::UNKNOWN;
+        TypeKind acc = TypeKind::UNKNOWN;
+        int depth = 0;
+        size_t elemFrom = from;
+        for (size_t i = from; i <= to; ++i) {
+            if (i == to) {
+                if (elemFrom < to) {
+                    if (isMap) {
+                        for (size_t j = elemFrom; j < to; ++j) {
+                            if (t[j].kind == TokenKind::COLON) {
+                                size_t valEnd = 0;
+                                TypeKind vt = exprType(t, j + 1, valEnd);
+                                if (vt == TypeKind::UNKNOWN || vt == TypeKind::NIL) return TypeKind::UNKNOWN;
+                                if (acc == TypeKind::UNKNOWN) acc = vt;
+                                else if (relate(acc, vt) != Rel::OK) return TypeKind::UNKNOWN;
+                                break;
+                            }
+                        }
+                    } else {
+                        size_t elemEnd = 0;
+                        TypeKind et = exprType(t, elemFrom, elemEnd);
+                        if (et == TypeKind::UNKNOWN || et == TypeKind::NIL) return TypeKind::UNKNOWN;
+                        if (acc == TypeKind::UNKNOWN) acc = et;
+                        else if (relate(acc, et) != Rel::OK) return TypeKind::UNKNOWN;
+                    }
+                }
+                break;
+            }
+            TokenKind k = t[i].kind;
+            if (k == TokenKind::LBRACKET || k == TokenKind::LBRACE ||
+                k == TokenKind::LPAREN) {
+                ++depth;
+            } else if (k == TokenKind::RBRACKET || k == TokenKind::RBRACE ||
+                       k == TokenKind::RPAREN) {
+                if (--depth < 0) break;
+            } else if (depth == 0 && k == TokenKind::COMMA) {
+                if (isMap) {
+                    for (size_t j = elemFrom; j < i; ++j) {
+                        if (t[j].kind == TokenKind::COLON) {
+                            size_t valEnd = 0;
+                            TypeKind vt = exprType(t, j + 1, valEnd);
+                            if (vt == TypeKind::UNKNOWN || vt == TypeKind::NIL) return TypeKind::UNKNOWN;
+                            if (acc == TypeKind::UNKNOWN) acc = vt;
+                            else if (relate(acc, vt) != Rel::OK) return TypeKind::UNKNOWN;
+                            break;
+                        }
+                    }
+                } else {
+                    size_t elemEnd = 0;
+                    TypeKind et = exprType(t, elemFrom, elemEnd);
+                    if (et == TypeKind::UNKNOWN || et == TypeKind::NIL) return TypeKind::UNKNOWN;
+                    if (acc == TypeKind::UNKNOWN) acc = et;
+                    else if (relate(acc, et) != Rel::OK) return TypeKind::UNKNOWN;
+                }
+                elemFrom = i + 1;
+            }
+        }
+        return acc;
+    }
+
     // `operandType` 负责**单个操作数**，`exprType` 在此之上叠二元运算。
     // 两者必须分开 —— 若 exprType 的二元分支回头调 exprType 求左值，
     // `a + b` 会无限递归。
@@ -422,8 +498,11 @@ private:
         }
         const Token& head = t[from];
         const Token& tail = t[to - 1];
-        if (head.kind == TokenKind::LPAREN && tail.kind == TokenKind::RPAREN)
-            return operandType(t, from + 1, to - 1);
+        if (head.kind == TokenKind::LPAREN && tail.kind == TokenKind::RPAREN) {
+            // 括号内可能是复合表达式（如 (a + b)），用 exprType 递归推断
+            size_t subEnd = 0;
+            return exprType(t, from + 1, subEnd);
+        }
         if (head.kind == TokenKind::LBRACKET && tail.kind == TokenKind::RBRACKET)
             return TypeKind::ARRAY;
         if (head.kind == TokenKind::LBRACE && tail.kind == TokenKind::RBRACE)
@@ -432,6 +511,32 @@ private:
             t[from + 1].kind == TokenKind::LPAREN &&
             tail.kind == TokenKind::RPAREN) {
             return callReturnType(t, head.text, from + 2, to - 1);
+        }
+        // 一元运算符：-x / +x -> 保持数值类型
+        if (head.kind == TokenKind::MINUS || head.kind == TokenKind::PLUS) {
+            TypeKind operand = operandType(t, from + 1, to);
+            if (isNumeric(operand)) return operand;
+            return TypeKind::UNKNOWN;
+        }
+        // 下标访问 a[i] / m["key"]
+        if (tail.kind == TokenKind::RBRACKET) {
+            int depth = 0;
+            for (size_t i = to - 1; i > from; --i) {
+                TokenKind k = t[i].kind;
+                if (k == TokenKind::RBRACKET) ++depth;
+                else if (k == TokenKind::LBRACKET) {
+                    if (--depth < 0) {
+                        // i 是 LBRACKET 的位置
+                        if (i > from + 1) {
+                            // 字面量下标：[1,2,3][0] / {"a":1}["a"]
+                            TypeKind container = operandType(t, from, i);
+                            if (container == TypeKind::ARRAY || container == TypeKind::MAP)
+                                return literalElementType(t, from + 1, i - 1, container == TypeKind::MAP);
+                        }
+                        break;
+                    }
+                }
+            }
         }
         // 下标 / 成员：元素类型取决于容器元素类型，推不出来（M5+）
         return TypeKind::UNKNOWN;
@@ -445,12 +550,25 @@ private:
         if (opAt >= end) return operandType(t, pos, end);
 
         // 一元前缀：`-x` / `!x` / `-x + 1`
-        if (pos + 1 >= opAt) return operandType(t, pos, end);
+        if (pos + 1 >= opAt) {
+            // `!x` 是逻辑取反，结果一定是 BOOL
+            if (t[pos].kind == TokenKind::NOT) return TypeKind::BOOL;
+            // `-x` 是算术取负，尝试递归推断操作数类型
+            // 数值取负仍是数值，非数值返回 UNKNOWN（由调用方处理）
+            if (t[pos].kind == TokenKind::MINUS && pos + 2 <= end) {
+                size_t subEnd = 0;
+                TypeKind operand = exprType(t, pos + 1, subEnd);
+                if (isNumeric(operand)) return operand;
+            }
+            return operandType(t, pos, end);
+        }
 
         TypeKind a = operandType(t, pos, opAt);
         TokenKind op = t[opAt].kind;
         size_t rhsEnd = 0;
-        TypeKind b = operandType(t, opAt + 1, exprEnd(t, opAt + 1));
+        // 右操作数用 exprType 而非 operandType：后者对复合表达式（如 b * c）
+        // 返回 UNKNOWN，导致 a + b * c 整体逃逸。exprType 能递归推断右操作数。
+        TypeKind b = exprType(t, opAt + 1, rhsEnd);
 
         switch (op) {
             case TokenKind::PLUS:
@@ -473,6 +591,13 @@ private:
             case TokenKind::EQ: case TokenKind::NE:
             case TokenKind::AND: case TokenKind::OR:
                 return TypeKind::BOOL;
+            // 位运算：PIPE(|) CARET(^) TILDE(~) LSHIFT(<<) RSHIFT(>>) AMP_CARET(&^)
+            // 在 Go 系语言中都是整数运算，结果类型为 INT
+            case TokenKind::PIPE: case TokenKind::CARET: case TokenKind::TILDE:
+            case TokenKind::LSHIFT: case TokenKind::RSHIFT: case TokenKind::AMP_CARET:
+                if (isNumeric(a) && isNumeric(b))
+                    return TypeKind::INT;
+                return TypeKind::UNKNOWN;
             default:
                 (void)rhsEnd;
                 return TypeKind::UNKNOWN;
@@ -627,12 +752,31 @@ private:
         if (r == Rel::MISMATCH) {
             diag(TyDiagKind::ANNOT_MISMATCH, nameTok,
                  "类型标注与初值不符：'" + nameTok.text + "' 标注为 " +
-                     typeName(declared) + "，初值是 " + typeName(actual),
+                     typeName(declared) + "，初值是 " + typeName(actual) +
+                     "\n建议修复：\n"
+                     "  方案 1（改初值）：确保初值类型与标注一致\n"
+                     "    var " + nameTok.text + " = " + 
+                     (declared == TypeKind::STRING ? "\"hello\"" : 
+                      declared == TypeKind::FLOAT ? "3.14" : "42") +
+                     "\n"
+                     "  方案 2（改标注）：将标注改为初值的实际类型\n"
+                     "    var " + nameTok.text + ": " + typeName(actual) + 
+                     " = <expr>\n"
+                     "  方案 3（去标注）：让编译器自动推断\n"
+                     "    var " + nameTok.text + " := <expr>",
                  typeName(declared), typeName(actual));
         } else if (r == Rel::UNKNOWN) {
             if (declared == TypeKind::UNKNOWN) escape(why);
-            else if (actual == TypeKind::NIL) escape(TyEscape::NIL);
             else escape(TyEscape::DYNAMIC_EXPR);
+        } else if (r == Rel::OK && actual == TypeKind::NIL && declared != TypeKind::NIL) {
+            // nil 赋值给明确标注的类型：虽然类型上合法（eko 中 nil 是动态的），
+            // 但用户明确标注了类型，赋值为 nil 可能是错误。
+            // 给出警告而不是错误，因为 eko 允许这种写法。
+            diag(TyDiagKind::ANNOT_MISMATCH, nameTok,
+                 "警告：'" + nameTok.text + "' 标注为 " + typeName(declared) +
+                     "，但初值是 nil。nil 在 eko 中是动态的，可以赋给任何类型，"
+                     "但这可能不是您的意图。如果想允许 nil，请使用 'any' 类型。",
+                 typeName(declared), "nil");
         }
 
         // EKO-TY002：初值被丢弃。与类型匹不匹配无关 ——
@@ -655,7 +799,10 @@ private:
                      "' 的初值会被编译器丢弃：Compiler::parseVar 读到 ':' 就"
                      "收工，整条声明不发射字节码，'" + nameTok.text +
                      "' 的运行期值是 nil 而不是初值（实测确认）。"
-                     "这是编译器缺陷不是类型问题，修法见 docs/语言技术文档.md §13",
+                     "这是编译器缺陷不是类型问题，修法见 docs/语言技术文档.md §13\n"
+                     "临时解决方案（拆成两步）：\n"
+                     "  var " + nameTok.text + ": " + typeName(declared) +
+                     "\n  " + nameTok.text + " = <初值>",
                  typeName(declared), "nil");
         }
     }
@@ -730,7 +877,6 @@ private:
                 pendingPoison_.push_back({name, end > i + 2 ? end : i + 2});
             } else if (r == Rel::UNKNOWN) {
                 if (lhs == TypeKind::UNKNOWN) escape(TyEscape::NO_ANNOTATION);
-                else if (rhs == TypeKind::NIL) escape(TyEscape::NIL);
                 else escape(TyEscape::DYNAMIC_EXPR);
                 noteAssign(name, rhs);
             } else {
