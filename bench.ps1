@@ -32,7 +32,7 @@ Write-Host $header
 Write-Host ("-" * $header.Length)
 
 foreach ($k in $map.Keys) {
-    $ekoFile = "test\probe_speed_$k.eko"
+    $ekoFile = "test\manual\probe_speed_$k.eko"
     $cppArg  = $map[$k]
     # 产物不再落在 test/ 旁边，而是 <系统临时目录>/eko-native-<pid>/（见 main.cpp
     # 的 --artifacts）。默认的临时目录带 pid、每次都不同，所以「exe 已存在就跳过

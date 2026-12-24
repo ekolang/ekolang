@@ -16,7 +16,10 @@ Write-Host "=== 编译 ekoc (C++ 单一可执行文件) ==="
 # -lws2_32: interpreter/runtime/ 里的 NetPoller / Syscall / Hook 用了 winsock2
 # (WSAPoll、socket、bind、listen、accept、connect)。Linux 上不需要，MinGW 下必须显式链。
 $netLink = if ($IsWindows -or $env:OS -eq "Windows_NT") { "-lws2_32" } else { "" }
-g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter `
+# -static: 单文件发布用（否则依赖 libgcc_s_seh-1 / libstdc++-6 / libwinpthread-1）。
+# 工具链不支持时设 $env:EKO_NO_STATIC=1。
+$static = if ($env:EKO_NO_STATIC) { "" } else { "-static" }
+g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter $static `
     -DEKO_VERSION_MAJOR=0 -DEKO_VERSION_MINOR=1 -DEKO_VERSION_PATCH=0 `
     -o interpreter\ekoc.exe `
     interpreter\main.cpp `

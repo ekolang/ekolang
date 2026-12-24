@@ -105,7 +105,17 @@ echo === compile ekoc (C++ single exe^) -^> "!OUT!"
 set "NETLINK="
 if exist "%SystemRoot%\System32\ws2_32.dll" set "NETLINK=-lws2_32"
 
-g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter ^
+rem --- -static: single-file release binary ---------------------------------
+rem  Without it ekoc.exe depends on libgcc_s_seh-1.dll / libstdc++-6.dll /
+rem  libwinpthread-1.dll (measured with objdump). Copying just ekoc.exe to a
+rem  clean Windows machine then fails at startup with a missing-DLL dialog.
+rem  -static links the MinGW runtime in; the exe grows ~2.0MB -> ~5.3MB but only
+rem  depends on Windows system DLLs (KERNEL32 / api-ms-win-crt-* / WS2_32).
+rem  If your toolchain cannot link statically, set EKO_NO_STATIC=1.
+set "STATIC=-static"
+if defined EKO_NO_STATIC set "STATIC="
+
+g++ -std=c++17 -Wall -Wextra -O2 -Iinterpreter !STATIC! ^
     -DEKO_VERSION_MAJOR=0 -DEKO_VERSION_MINOR=1 -DEKO_VERSION_PATCH=0 ^
     -o "!OUT!" ^
     interpreter\main.cpp ^
@@ -142,6 +152,17 @@ set "RC=1"
 :ekoc_done
 
 if not "!RC!"=="0" goto :done
+
+rem --- precompiled runtime headers (pure speedup, never fatal) -------------
+rem  Native backend compiles a fresh g++ TU per program; eko_runtime.h costs
+rem  ~2.66s of that. The four pch\*.h variants exist so the PCH actually hits
+rem  (macros must match at the include point). Failure here only means native
+rem  compiles fall back to parsing the header -- still correct, just slower.
+if not exist "tools\build_native_pch.py" goto :skip_pch
+echo === precompile native runtime headers ===
+python tools\build_native_pch.py
+goto :skip_pch
+:skip_pch
 
 rem --- test_runner (10.1 unit tests) ----------------------------------------
 if not exist "test\test_runner.cpp" goto :skip_runner

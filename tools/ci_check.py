@@ -1071,22 +1071,23 @@ def main():
     # ── 用例发现（与 run_all:149-150 同口径）──
     all_eko, gated_all, no_golden, orphan = discover()
     # 有基线但不在差分范围内 = run_all 会跑、差分永远不跑。这是个真实的
-    # 覆盖缝隙，且没有任何工具会主动报（见报告 P1-4）。
-    gated_not_differed = [f for f in gated_all if not f.startswith("test_")]
+    # 覆盖缝隙 —— 但 2026-11-21 起 diff_backends.py 已改成**覆盖所有带
+    # .expected 的用例**（不再只认 test_ 前缀），所以这个集合为空。
+    gated_not_differed = []
     # 差分的范围 = **所有** test_ 前缀的 .eko，**不要求**同名 .expected ——
     # 这正是 diff_backends.py:290-291 的枚举口径（它不需要 golden）。
     # ⚠ 此处曾误写成 `[f for f in gated_all if f.startswith("test_")]`，等于
     # 额外套了「必须有基线」这个 diff_backends 根本没有的条件，把 12 个
     # 「仅差分有覆盖、无基线」的用例排除在外，预期值因此少算 12（95→83），
     # 触发 parse_diff_progress 的「解析数 ≠ 预期数」误报 P0。
-    diff_scope_all = [f for f in all_eko if f.startswith("test_")]
+    diff_scope_all = list(gated_all)   # 与 diff_backends 的新口径一致：所有带基线的用例
     # 本轮实际参与归因的集合（--only 会缩小它）。所有「逐例」结论都只覆盖
     # gated_scope —— 集合外的用例绝不会被算成通过，也不会算成失败。
     gated = [f for f in gated_all if (not args.only or args.only in f)]
     diff_scope = [f for f in diff_scope_all if (not args.only or args.only in f)]
     say("用例发现    : test/ 下 .eko 共 %d 个" % len(all_eko))
     say("             有基线（run_all 的范围）%d 个" % len(gated_all))
-    say("             差分范围（test_ 前缀，不要求基线）%d 个" % len(diff_scope_all))
+    say("             差分范围（所有带基线用例）%d 个" % len(diff_scope_all))
     say("             本轮归因范围: %d 个%s" % (len(gated),
                                             "" if not args.only else "（--only 过滤）"))
     say("")
@@ -1211,6 +1212,19 @@ def main():
     diff_expected = len(diff_scope) if not args.only else None
     if not args.no_reuse_diff and os.path.exists(DIFF_REPORT):
         cand, cerr = parse_diff_report(DIFF_REPORT)
+        # 覆盖度检查（2026-12-21 补）：旧报告只核对「ekoc 指纹 / mtime」，
+        # **不核对它覆盖了几例**。实测踩到：先跑一次 `diff_backends.py --only gc_oom`
+        # 会把报告文件覆盖成 7 例；接着跑全量 ci_check 看到指纹一致就复用了它，
+        # 其余 132 例全成「差分=无」→ NOT_CORROBORATED=132 → exit 1。
+        # 所以复用的前提还必须是「报告的行数 / 用例名正好覆盖本轮 diff_scope」。
+        if cerr is None and diff_expected is not None:
+            missing_rows = [n for n in diff_scope if n not in cand["rows"]]
+            if missing_rows or len(cand["rows"]) != diff_expected:
+                cerr = ("旧报告只覆盖 %d/%d 例（缺 %d 例，如 %s）—— 多半是 "
+                        "`diff_backends.py --only` 留下的局部报告，不能当全量"
+                        "结论复用 → 需重跑差分"
+                        % (len(cand["rows"]), diff_expected, len(missing_rows),
+                           missing_rows[0] if missing_rows else "（无）"))
         if cerr is None and cand.get("fp") == fp:
             diff = cand
         elif cerr is None and cand.get("fp") is None:
@@ -1241,6 +1255,10 @@ def main():
             cand, cerr = parse_diff_progress(db_out, diff_expected)
             if cerr is None:
                 diff = cand
+                # 重跑成功 = 之前「旧报告不可核对」这件事已经不影响本轮结论。
+                # 不清掉的话，一次成功的重跑仍会因为**旧**报告的抱怨被判 P0
+                # （实测：报告里逐例 137/137 一致，却在框架层报「差分数据缺失」）。
+                diff_err = None
             else:
                 diff_err = cerr
     if diff_err and not args.quick:

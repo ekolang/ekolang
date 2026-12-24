@@ -26,6 +26,11 @@ cmake_install.cmake
 Makefile
 compile_commands.json
 .lgg_cache_*
+# native 后端的预编译头（tools/build_native_pch.py 生成；纯加速，可随时删）
+interpreter/backends/pch/*.gch
+interpreter/backends/pch/*.gch.tmp
+# 性能基线的 native 产物（tools/perf_baseline.py，不进版本库）
+test/perf/_art/
 
 # Python 字节码缓存（test/ 下的 harness 脚本 import 后自动生成）
 __pycache__/
