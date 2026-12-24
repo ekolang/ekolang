@@ -20,7 +20,7 @@
 - `Opcode.hpp`：采用**分组编码**（`0x00`/`0x10`/`0x20`/…/`0x90` 字节块），共 **48 条**指令（`OP_COUNT` 为 `VMOptimized` computed-goto 分发表的哨兵，非真实指令）。实际定义（按编码块）：
   - `0x00`：`OP_NOP`
   - `0x10`：`OP_LOAD_CONST`/`OP_LOAD_GLOBAL`/`OP_STORE_GLOBAL`/`OP_LOAD_LOCAL`/`OP_STORE_LOCAL`/`OP_MOVE`
-  - `0x20`：`OP_ADD_INT`/`OP_SUB_INT`/`OP_MUL_INT`/`OP_DIV_INT`/`OP_MOD_INT`/`OP_NEG_INT` 及 `OP_ADD_FLOAT`/`OP_SUB_FLOAT`/`OP_MUL_FLOAT`/`OP_DIV_FLOAT`/`OP_NEG_FLOAT`
+  - `0x20`：`OP_ADD_INT`/`OP_SUB_INT`/`OP_MUL_INT`/`OP_DIV_INT`/`OP_MOD_INT`/`OP_NEG_INT`（曾经的 `OP_ADD_FLOAT..OP_NEG_FLOAT` 死代码组已于 2026-10 删除，05 号报告 #16；`0xCE`/`0xCF` 预留超级指令 `OP_LOADI`/`OP_ADDK`）
   - `0x30`：`OP_EQ`/`OP_NE`/`OP_LT`/`OP_LE`/`OP_GT`/`OP_GE` 及 `OP_AND`/`OP_OR`/`OP_NOT`
   - `0x40`：`OP_JUMP`/`OP_JUMP_IF_TRUE`/`OP_JUMP_IF_FALSE`/`OP_LOOP`
   - `0x50`：`OP_CALL`/`OP_RETURN`/`OP_PUSH`/`OP_POP`
@@ -28,6 +28,8 @@
   - `0x70`：`OP_PRINT`/`OP_INPUT`/`OP_HALT`
   - `0x80`：`OP_CONCAT`/`OP_INDEX`
   - `0x90`：`OP_HAS`（7.4 容器区分）
+  - `0xD0`：`OP_CAP`（2026-10-17，06 报告 L1：`cap(x)` 读 `ArrayObject::capacity` 已分配槽位数，不再编成 `OP_LEN`；STRING 返回 length、map/chan/非容器返回 0。native 侧对应 `eko_runtime.h` 的 `eko_cap`，两边必须同步改。分发表 `VMOptimized` 的 `op_cap`，`VM.hpp` 也有同名 case）
+  - `0xE0`：`OP_NATIVE3`（2026-10-17，06 报告 L14/L15：`OP_NATIVE1`/`OP_NATIVE2` 的三实参同族版，形状恒 6 字节 `op dst arg0 arg1 arg2 nameIdx(2)`。目前只有 `regex_replace` 走这档；VM 侧 `op_native3` 直接进 `stdlibCall`（数学表没有 3 参档），native 侧编译成 `eko_regex_replace`。名字清单的唯一来源是 `Builtins.hpp` 的 `ekoStdlibArity`。`VMOptimized` 的 `op_native1/2` 在 libm 表未命中时也转 `stdlibCall`（1 参 `json_parse`/`json_stringify`，2 参 `regex_match`/`regex_search`/`regex_find`））
   注：早期文档提及的 `OP_IMPORT`/`OP_CONST`/`OP_READ`/`OP_WRITE`/`OP_CLEAR`/`OP_PROMPT`/`OP_LOG` **均不存在**；`console` 命令（read/write/clear/prompt/log）由语义/编译阶段展开，不对应独立 opcode。
 - `VMBase.hpp`：抽象接口 `load/run/stop/setGlobal/getGlobal`。
 - `VM.hpp`：256 寄存器、`globals`、`CallFrame` 调用栈；`run()` 大 `switch` 解释；接入 `GC`、`InlineCache`、`PropertyCache`；已实现 `GET_FIELD`/`SET_FIELD`/`NEW_OBJECT`/`NEW_ARRAY`/`GET_ELEM`/`SET_ELEM`/`LEN`/`CONCAT`/`MOD_INT`/`INPUT`/`INDEX` 等指令及 `valueToString` 辅助。
