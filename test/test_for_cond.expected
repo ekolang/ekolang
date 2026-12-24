@@ -1,0 +1,9 @@
+cond 0
+cond 1
+cond 2
+paren 0
+paren 1
+inf 2
+sum 8
+call 0
+call 1

@@ -1,0 +1,46 @@
+// ============================================================================
+// cap() 在「写回自己」形状下与 VM 逐字节一致（2026-11 性能改动后的守卫）
+// ============================================================================
+//
+// 背景：native 后端给 `x = append(x, e)` / `s = s + e` 加了**唯一所有权原地
+// 复用**（引用计数 == 1 才复用，有别名时退回复制语义）。数组这边有一条容易
+// 漏掉的契约：VM 的 op_append 每次都造一个 slotsFor(len+1) 的新数组，所以
+// **append 之后 cap 跟着长度走**。原地复用如果让 cap 停在旧值，
+//     a := [1, 2]
+//     a = append(a, 3)
+//     print(cap(a))
+// 两个后端会打出不同数字。test_cap_semantics 第 2 节虽然也是 `g = append(g, …)`，
+// 但它只断言 cap != len，不钉具体值；这个用例把具体值钉住。
+//
+// 字符串那边 cap(str) == len(str)，原地追加天然满足，这里一并钉住。
+// ============================================================================
+
+print("--- 1. 自赋值 append：cap 跟着新长度走（slotsFor(n) = 2n+4）---")
+var a = [1, 2]
+print("cap0=", cap(a), " len0=", len(a))
+a = append(a, 3)
+print("cap1=", cap(a), " len1=", len(a))
+a = append(a, 4)
+print("cap2=", cap(a), " len2=", len(a))
+
+print("--- 2. 从空数组连续自赋值 ---")
+var b = []
+var i = 0
+while (i < 5) { b = append(b, i); i = i + 1 }
+print("cap=", cap(b), " len=", len(b))
+
+print("--- 3. 有别名时仍是复制语义：别名看不到新元素 ---")
+var c = [1]
+var d = c
+c = append(c, 2)
+print("c=", c, " d=", d)
+
+print("--- 4. 字符串自拼接：cap == len ---")
+var s = "ab"
+s = s + "cd"
+print("s=", s, " len=", len(s), " cap=", cap(s))
+
+print("--- 5. 余量内下标写：cap 不变（与 op_set 一致）---")
+var e = []
+e[0] = 7
+print("cap=", cap(e), " len=", len(e))

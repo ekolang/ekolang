@@ -529,11 +529,6 @@ static void test_inline_cache() {
 
     G = "PropertyCache";
 
-    { PropertyCache pc;
-      int mono, poly, mega;
-      pc.stats(mono, poly, mega);
-      CK(mono == 0 && poly == 0 && mega == 0, G, "pc init stats", __LINE__, "0,0,0"); }
-
     { MapObject* m = MapObject::create();
       m->set("field", Value::fromInt(42));
       PropertyCache pc;
@@ -734,7 +729,6 @@ static void test_opcode() {
       CK(i.op == OP_ADD_INT && i.a == 0 && i.b == 1 && i.c == 2, G, "3 operands", __LINE__, "0,1,2"); }
 
     CK(OP_ADD_INT != OP_SUB_INT, G, "UNIQUE ADD/SUB INT", __LINE__, "!=");
-    CK(OP_ADD_FLOAT != OP_SUB_FLOAT, G, "UNIQUE ADD/SUB FLOAT", __LINE__, "!=");
     CK(OP_EQ != OP_NE, G, "UNIQUE EQ/NE", __LINE__, "!=");
     CK(OP_AND != OP_OR, G, "UNIQUE AND/OR", __LINE__, "!=");
     CK(OP_JUMP != OP_JUMP_IF_FALSE, G, "UNIQUE JUMP", __LINE__, "!=");

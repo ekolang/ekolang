@@ -1,0 +1,85 @@
+== split ==
+[a, b, c]
+[a, , c]
+[abc]
+[]
+[]
+[h, é, l, l, o]
+[日, 常, 用, 语]
+== join ==
+a-b-c
+1+2+3
+[]
+[]
+x
+5
+== replace ==
+b@n@n@
+ba
+abc
+unchanged
+== trim ==
+[hi]
+[]
+x
+[]
+[ab cd]
+== contains ==
+true
+false
+true
+true
+== indexOf ==
+2
+-1
+0
+2
+-1
+== toUpper / toLower ==
+MIXED 4 TEXT!
+mixed é tëxt
+
+abc012
+== startsWith / endsWith ==
+true
+true
+false
+true
+true
+true
+false
+true
+== parseInt ==
+42
+-17
+42
+0
+0
+3
+== parseFloat ==
+3.5
+100
+0
+0
+7
+-2.25
+== substring ==
+bcd
+abcdef
+ef
+
+
+
+��
+== 宽容：非字符串实参按值转文本 ==
+[1, 2, 3, 4, 5]
+true
+2
+123
+1
+true
+== 结果参与后续运算 ==
+k1=v1|k2=v2
+k1=v1 k2=v2
+zzz!
+13

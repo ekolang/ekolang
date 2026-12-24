@@ -1,0 +1,4 @@
+m := {}
+var i = 0
+while (i < 200000) { m = { "a": i, "b": i, "c": i, "d": i, "e": i }; i = i + 1 }
+print(len(m))

@@ -1,0 +1,41 @@
+// test_float_mod.eko —— `%` 在浮点上走 fmod，在整数上走向零截断取余
+//
+// 2026-11-23 修：之前 `%` 无条件「两侧各自向零截断成整数再取余」，
+// 于是 `7.5 % 2` 得 1（C / Go 都是 1.5），`fmod(7.5, 0)` 得 0（C 是 NaN）。
+// 现在：
+//   · 任一侧是 float  → std::fmod，结果是 float（VM 与 native 同一口径）
+//   · 两侧都是整数    → 向零截断取余，结果是 int
+//   · 除数为 0        → `%` 仍然 panic（编译期字面量 / 运行期守卫两层）
+//   · fmod(x, 0)      → NaN（不是 panic），打印 `nan`
+//
+// 本文件是**新语义**的钉子：任何一侧退回整数截断都会在这里变色。
+
+print("=== 1. 浮点：% 与 fmod 等价 ===")
+print(7.5 % 2)
+print(-7.5 % 2)
+print(7.5 % 2.0)
+print(7.5 % -2)
+print(fmod(7.5, 2))
+
+print("=== 2. 整数：向零截断（与 C 的整数 % 一致）===")
+print(7 % 2)
+print(-7 % 2)
+print(7 % -2)
+print(-7 % -2)
+
+print("=== 3. 混合：任一侧 float 就变成浮点取余 ===")
+print(7 % 2.0)
+print(-7 % 2.0)
+print(7.0 % 2)
+
+print("=== 4. 浮点结果是 float，不是 int ===")
+print(7.5 % 2 == 1.5)
+print(7 % 2 == 1)
+print(7.0 % 2 == 1.0)
+print(int(7.5 % 2))
+
+print("=== 5. fmod(x, 0) = NaN（不 panic，与 C 一致）===")
+print(fmod(7.5, 0))
+z := fmod(7.5, 0)
+print(z == z)          // NaN 不等于自己
+print("done")

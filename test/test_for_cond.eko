@@ -1,0 +1,49 @@
+// test_for_cond.eko —— for 的四种形状
+//
+//   1. for cond { }          （等价 while）
+//   2. for (cond) { }        （带括号）
+//   3. for { }               （无限循环，靠 break）
+//   4. for init; cond; upd { }（三段式，含空白段）
+//
+// 2026-11-14 之前 1/2/3 都解析失败：parseFor 无条件把第一段当 init 语句，
+// 遇到没有 ';' 的写法会一路错位。判据改成「到循环体 '{' 之前有没有 ';'」。
+
+i := 0
+for i < 3 {
+    print("cond", i)
+    i = i + 1
+}
+
+j := 0
+for (j < 2) {
+    print("paren", j)
+    j = j + 1
+}
+
+k := 0
+for {
+    k = k + 1
+    if (k == 2) {
+        break
+    }
+}
+print("inf", k)
+
+sum := 0
+for n := 0; n < 5; n = n + 1 {
+    if (n == 2) {
+        continue
+    }
+    sum = sum + n
+}
+print("sum", sum)
+
+// 条件里调用函数（非融合路径）
+func less(a, b) {
+    return a < b
+}
+m := 0
+for less(m, 2) {
+    print("call", m)
+    m = m + 1
+}

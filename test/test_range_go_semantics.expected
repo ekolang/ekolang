@@ -1,0 +1,72 @@
+[array single] 单变量 = 下标
+   0
+   1
+   2
+[array kv] (下标, 元素)
+   0 10
+   1 20
+   2 30
+[map single] 单变量 = 键
+   a
+   b
+   c
+[map kv] (键, 值)
+   a 1
+   b 2
+   c 3
+[string single] hello
+   0
+   1
+   2
+   3
+   4
+[string kv] hello
+   0 h
+   1 e
+   2 l
+   3 l
+   4 o
+[utf8 single] len = 7
+   0
+   3
+   4
+[utf8 kv] 每个码点与按字节下标取出来的必须相等
+   0 中 true
+   3 a true
+   4 文 true
+[utf8 emoji] len = 6
+   0 a
+   1 😀
+   5 b
+[empty] 下面六行都应什么都没有
+[empty] 确认迭代 0 次
+[nested] 两层都是单变量
+   0 0 a 10
+   0 1 a 20
+   0 2 a 30
+   1 0 b 10
+   1 1 b 20
+   1 2 b 30
+[break/continue] 数组
+   0 1
+   2 3
+[break/continue] map
+   n1 1
+[class] len = 2  单变量（应只列 x/y）
+   x
+   y
+[class] Sum = 7
+[map 来源] 逐条插入后
+   p
+   q
+[map 来源] 函数参数
+  param 单变量键 p
+  param 单变量键 q
+  param p -> 100
+  param q -> 200
+[map 来源] 函数返回值
+  param 单变量键 m1
+  param 单变量键 m2
+  param m1 -> v1
+  param m2 -> v2
+done

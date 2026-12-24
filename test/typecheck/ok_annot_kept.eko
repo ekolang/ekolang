@@ -1,0 +1,12 @@
+// ok_annot_kept.eko — 回归钉子：带标注的声明**不再丢弃初值**
+//
+// 2026-11-04 迁移：这个文件原来叫 bad_annot_drop.eko，钉的是当时的缺陷
+//     var x: int = 1     → print(x) 得到 nil
+// 根因是 VM 的 Compiler::parseVar 不认类型标注，整条声明不发射字节码。
+// 标注语法已经在 Compiler / parser / 语义分析三处补齐，值不再被丢弃，
+// 所以这个用例从「必须失败」转成「必须通过」。
+//
+// 期望：rc=0，输出 `x = 1`。
+
+var x int = 1
+print("x =", x)

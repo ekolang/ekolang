@@ -1,0 +1,5 @@
+print(sort([3, 1, 2]))
+print(sort(["b", "a", "c"]))
+print(sort([2.5, 1.5, 3.0]))
+print(sort([]))
+print(sort(5))

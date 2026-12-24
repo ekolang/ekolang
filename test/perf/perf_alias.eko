@@ -1,0 +1,42 @@
+// 唯一所有权快速路径的语义探针：别名、丢弃返回值、自拼接、自引用
+a := [1, 2]
+b := a
+a = append(a, 3)
+print("alias-append", a, b)          // 期望 a=[1,2,3] b=[1,2]
+
+c := [1, 2]
+append(c, 9)                          // 丢弃返回值：c 不该变
+print("discard-append", c)
+
+d := [1, 2]
+d = append(d, d)
+print("self-append-len", len(d), d[2] == d)
+
+s := "hello world"
+t := s
+s = s + "!"
+print("alias-str", s, t)
+
+u := "abc"
+v := u + "def"                        // 不赋值回 u：u 不该变
+print("discard-str", u, v)
+
+w := "0123456789"
+w = w + w
+print("self-str", w)
+
+x := ""
+var i = 0
+while (i < 1000) { x = x + "ab"; i = i + 1 }
+print("loop-str", len(x))
+
+y := []
+var j = 0
+while (j < 1000) { y = append(y, j); j = j + 1 }
+print("loop-append", len(y), y[0], y[999])
+
+// 闭包捕获后再 append：捕获的是一份拷贝，原变量不该被原地写影响
+z := [7]
+f := func() { return z }
+z = append(z, 8)
+print("closure", f(), z)

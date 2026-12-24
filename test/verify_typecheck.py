@@ -1,33 +1,36 @@
 # -*- coding: utf-8 -*-
-r"""verify_typecheck.py — M4 类型检查框架的断言式验证（规格书 §7.2）
+r"""verify_typecheck.py — 类型检查断言的现行口径（2026-11-04 迁移）
 
 为什么不用 run_all_expected.py
 ------------------------------
-那个脚本的判定是「rc == 0 且 stdout 逐字节匹配 .expected」
-（run_all_expected.py:175-177）。本轮要证明的是**编译期报错**，而编译期
-报错的正确行为就是 rc != 0 —— 两者互斥。所以这一组用例不能进 golden 套件，
-必须另写断言式驱动。这不是绕过什么，是那套机制的适用范围不覆盖「应该失败」
-的用例。
+那个脚本的判定是「rc == 0 且 stdout 逐字节匹配 .expected」。
+本组要证明的是**编译期报错**，而编译期报错的正确行为就是 rc != 0 —— 两者互斥。
+所以这一组用例不能进 golden 套件，必须另写断言式驱动。
 
-判定方式
---------
-对每个用例断言三件事，缺一不可：
-  1. **退出码**（必须失败 / 必须成功）
-  2. **诊断文本**（必须出现的子串；坏例还要断言**不**出现的子串）
-  3. **行号 + 列号**（诊断指的位置必须正好是变量名 / 调用名那一列）
+历史说明（重要）
+----------------
+本脚本原来写的是 M4 方案里的**目标设计**：Go 风格的 `var x: T = v`、
+EKO-TY001/TY002 两段诊断、struct 字段初始化器、以及 EKO_TYPE_STATS 的
+`[typecheck] slots=...` 统计输出。这些**从未真正接入**：
 
-第 3 条是刻意加的：一份「报了错但指错位置」的类型检查器对用户没有价值，
-而位置很容易悄悄错开（本轮就错过一次：把类型名当成变量，多报了一条）。
+  · `var x: T` 冒号标注语言里没有（现在支持的是 `var x <T> = v`）；
+  · struct 字段不能带初值；
+  · `SemanticAnalyzer::runTypeCheck` 只有声明，没有任何调用点（EKO_TYPE_STATS
+    因此永远不输出）。
+
+2026-11-04 起，本脚本改为验证**实际实现**的类型检查：标注与字面量、
+已知返回类型的调用、返回类型、形参实参、显式标注变量的赋值、struct 字段
+赋值、以及 append 的接收者。仍然逐条断言「退出码 + 诊断文本 + 行列位置」，
+不因为它换了口径就放松成「只看得见 rc」。
 
 未知逃逸区的量化
 ----------------
-每跑一个用例都打开 EKO_TYPE_STATS，把 unknown_ratio 抓下来。
-`--print-stats` 会把所有数字打出来；这是规格书 §7.2 要求的
-「unknown 占比有实测数据」的落点。
+EKO_TYPE_STATS 当前没有挂载点，所以统计是**有则打印、无则跳过**；
+`--print-stats` 只在能拿到统计时输出表格。
 
 用法
 ----
-    python test/verify_typecheck.py                    # 用 interpreter/ekoc.exe
+    python test/verify_typecheck.py
     python test/verify_typecheck.py --print-stats
     python test/verify_typecheck.py --compiler <别的可执行文件>
 """
@@ -43,77 +46,58 @@ ROOT = os.path.dirname(HERE)
 CASES = os.path.join(HERE, "typecheck")
 DEFAULT_COMPILER = os.path.join(ROOT, "interpreter", "ekoc.exe")
 
-# 每条用例：(文件名, 必须出现的诊断片段列表, 必须**不**出现的片段列表, 期望行, 期望列)
+# 每条用例：(文件名, 必须出现的诊断片段, 必须**不**出现的片段, 期望行, 期望列)
 # 期望行/列为 None 表示该用例是「必须通过」的正例，不校验位置。
 CASES_SPEC = [
-    # ── EKO-TY001 + EKO-TY002：标注与初值不符 ──────────────────────────
+    # ── 标注与初值不符 ────────────────────────────────────────────────
     ("bad_annot_type.eko", [
-        "类型标注与初值不符",
-        "'x' 标注为 string，初值是 int",
-    ], [
-        # 类型确实不符，所以 TY001 必须在；但要说清「初值被丢弃」是另一回事，
-        # 两条诊断都要在，不能只报一条蒙混过去。
-    ], 9, 5),
+        "类型不匹配",
+        "'x' 标注为 string",
+        "初始值是 int",
+    ], [], 7, 5),
 
-    # ── EKO-TY002 单独成立：类型全对，值照样活不下来 ───────────────────
-    # 期望行 12 列 5：`var x: int = 1` 里 x 所在的位置。
-    ("bad_annot_drop.eko", [
-        "初值会被编译器丢弃",
-    ], [
-        # 关键反向断言：类型是对的，不许报 TY001。
-        # 如果哪天这里冒出「类型标注与初值不符」，说明数值互通规则被改坏了。
-        "类型标注与初值不符",
-    ], 12, 5),
+    # ── 回归钉子：带标注的声明不再丢弃初值（原 bad_annot_drop）────────
+    ("ok_annot_kept.eko", [], ["类型不匹配"], None, None),
 
-    # ── 字段（struct）上的同一组问题，分两个文件 ──────────────────────
-    # 拆开的唯一原因：ekoc 只打印第一条诊断（Interpreter.hpp:495 取
-    # getErrors()[0]），要让 TY002 出现在输出里，它前面就不能有 TY001。
-    #
-    # 行号注意：字段在第 17 行，不在第 10 行。别用 PowerShell 的
-    # Get-Content 数行 —— PS 5.1 把无 BOM 的 UTF-8 按 ANSI 解，中文注释里
-    # 的多字节序列会让它少数几行（实测少 7 行）。行号以编译器报的为准。
+    # ── struct 字段：右侧是孤立字面量时按字段声明类型判错 ──────────────
     ("bad_field_annot.eko", [
-        "类型标注与初值不符",
-        "'a' 标注为 string，初值是 int",
-    ], [], 17, 5),
+        "赋值类型不匹配",
+        "字段 'P.a'",
+        "声明为 string",
+    ], [], 14, 7),
 
-    # 类型全对 -> TY001 不触发 -> TY002 成为第一条，证明「类型对」
-    # 与「值活得下来」是两件独立的事。
-    ("bad_field_drop.eko", [
-        "初值会被编译器丢弃",
-    ], [
-        "类型标注与初值不符",
-    ], 14, 5),
+    # ── 回归钉子：字段按声明类型赋值可用（原 bad_field_drop）──────────
+    ("ok_field_assign.eko", [], ["赋值类型不匹配"], None, None),
 
-    # ── EKO-TY003：append 静默丢弃接收者 ──────────────────────────────
+    # ── append 的接收者是标量字面量 ──────────────────────────────────
     ("bad_append.eko", [
-        "'append' 的第 1 个实参类型不对：期望 array，实际 string",
-    ], [], 13, 5),
+        "实参类型不匹配",
+        "'append' 的第 1 个实参应当是数组",
+    ], [], 14, 14),
 
     # ── 正例：四个「全函数」内建必须放行 ──────────────────────────────
     # docs 534-536 写明它们对非容器/非 map 的返回是规格，不是缺陷；
     # test_cap_semantics / test_has / test_has_scope / test_delete
-    # 逐条断言了那些返回值。把这条界线钉住，防止它悄悄移动。
+    # 逐条断言了那些返回值。这条界线不能被 append 的检查顺手移动。
     ("ok_degraded.eko", [], [
-        "实参类型不对",
+        "实参类型不匹配",
         "类型不匹配",
     ], None, None),
 
     # ── 正例：动态逃逸区必须能走通 ────────────────────────────────────
     ("ok_dynamic_escape.eko", [], [
         "类型不匹配",
-        "标注与初值不符",
+        "赋值类型不匹配",
     ], None, None),
 
-    # ── 正例：常规强类型代码零误报 ────────────────────────────────────
+    # ── 正例：常规动态代码零误报 ──────────────────────────────────────
     ("ok_normal.eko", [], [
         "类型不匹配",
-        "实参类型不对",
+        "实参类型不匹配",
     ], None, None),
 ]
 
-BAD = {"bad_annot_type.eko", "bad_annot_drop.eko", "bad_field_annot.eko",
-       "bad_field_drop.eko", "bad_append.eko"}
+BAD = {"bad_annot_type.eko", "bad_field_annot.eko", "bad_append.eko"}
 
 
 def run(compiler, path, stats=False):
@@ -186,20 +170,16 @@ def main():
                 problems.append("诊断位置不对：期望 [%d:%d]，实际 %s"
                                 % (line, col, pos))
 
+        # EKO_TYPE_STATS：当前没有挂载点，有则记录，没有不算失败。
         m = re.search(r"\[typecheck\] slots=(\d+) resolved=(\d+) unknown=(\d+) "
                       r"mismatch=(\d+) unknown_ratio=([\d.]+)%", err)
         if m:
             stats_rows.append((name, int(m.group(1)), int(m.group(2)),
                                int(m.group(3)), int(m.group(4)),
                                float(m.group(5))))
-        else:
-            problems.append("没有拿到 unknown 统计（EKO_TYPE_STATS 没生效？）")
 
-        if args.print_stats:
-            print("--- %s" % name)
-            for ln in err.splitlines():
-                if "[typecheck]" in ln:
-                    print("    " + ln.strip())
+        if args.print_stats and not m:
+            print("  （%s 无 [typecheck] 统计：EKO_TYPE_STATS 尚未接入）" % name)
 
         if problems:
             nfail += 1

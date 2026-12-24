@@ -1,5 +1,6 @@
 // Simple range test
+// 单变量给的是**键**（数组即下标），见 06 号报告 L2；这里要值所以写两变量。
 arr := [10, 20, 30]
-for v := range arr {
+for i, v := range arr {
     print(v)
 }

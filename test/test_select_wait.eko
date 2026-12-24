@@ -1,0 +1,29 @@
+// test_select_wait.eko —— select 的阻塞等待 + 无缓冲 rendezvous 压力
+//
+// 这一条同时覆盖三件事：
+//   1. 无 default 的 select 会**阻塞**（不是空转），由发送方唤醒
+//   2. 无缓冲 channel 的真 rendezvous（发送方等接收者就位）
+//   3. 「尝试分支 → park/等待」之间发生的 send 不会丢唤醒（epoch 兜底）
+//
+// 输出是确定的：500 个值按 0..499 累加 = 124750。
+
+func worker(ch) {
+    for i := 0; i < 500; i = i + 1 {
+        ch <- i
+    }
+    close(ch)
+}
+
+c := make(chan int, 0)
+go worker(c)
+
+count := 0
+sum := 0
+while (count < 500) {
+    select {
+    case v := <-c:
+        sum = sum + v
+        count = count + 1
+    }
+}
+print(count, sum)

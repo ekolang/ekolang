@@ -1,0 +1,36 @@
+// test_stdlib_regex.eko —— regex_match / regex_search / regex_find / regex_replace
+//
+// 06 号报告 L14（无正则表达式）的落地用例。四个内建的语义：
+//   regex_match(s, pat)        整串匹配 -> bool
+//   regex_search(s, pat)       任意位置存在匹配 -> bool
+//   regex_find(s, pat)         第一个匹配子串，无匹配给 "" -> string
+//   regex_replace(s, pat, rep) 全局替换，rep 支持 $1..$9 / $& 分组引用 -> string
+// 正则是 C++ <regex> 的 ECMAScript 语法（与 JS 同款）。注意：源码字符串里
+// 不写反斜杠转义（\d 之类）—— eko 词法器不认识未知转义；正则元字符一律用
+// [0-9] [a-z] 这类字符类表达。
+
+// ── regex_match（整串）───────────────────────────────────────────────
+print(regex_match("hello123", "[a-z]+[0-9]{3}"))
+print(regex_match("hello12", "[a-z]+[0-9]{3}"))
+print(regex_match("42", "[0-9]+"))
+
+// ── regex_search（任意位置存在匹配）────────────────────────────────
+print(regex_search("abc 123 def", "[0-9]+"))
+print(regex_search("abc def", "[0-9]+"))
+
+// ── regex_find（第一个匹配子串）─────────────────────────────────────
+print(regex_find("price: 42 dollars", "[0-9]+"))
+print(regex_find("no digits here", "[0-9]+"))
+
+// ── regex_replace：全局替换 + 分组引用 ─────────────────────────────
+print(regex_replace("2026-10-17", "([0-9]+)-([0-9]+)-([0-9]+)", "$3/$2/$1"))
+print(regex_replace("a1b2c3", "[0-9]", "#"))
+print(regex_replace("keep intact", "[0-9]+", "0"))
+
+// ── 实参宽容：非字符串按值转文本（与 print / string 同口径）────────
+print(regex_match(12345, "[0-9]{5}"))
+print(regex_find(20261017, "[0-9]{4}"))
+
+// ── 结果参与后续运算（验证寄存器值正确、指令流不错位）─────────────
+ok := regex_search("id=abc123;", "=[a-z0-9]+;")
+print("found:", ok, regex_find("id=abc123;", "=[a-z0-9]+;"))

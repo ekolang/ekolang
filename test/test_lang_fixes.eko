@@ -87,7 +87,8 @@ print(len(d))
 var s = [10, 20, 30, 40]
 print(len(s))
 var k = 0
-for v := range s { k = k + v }
+// 求和要的是值，单变量给的是键（数组即下标），所以写双变量。见 06 号报告 L2。
+for i, v := range s { k = k + v }
 print(k)
 var ap = append(s, 50)
 print(len(ap))

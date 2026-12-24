@@ -1,0 +1,8 @@
+// 测试模块导入和路径限定符
+import "math"
+
+func main() {
+    // 测试模块成员访问
+    var x = math.PI
+    print(x)
+}

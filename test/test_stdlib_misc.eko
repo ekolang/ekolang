@@ -1,0 +1,101 @@
+// test_stdlib_misc.eko —— H10 copy / M11 rand / M10 now（06 号报告本批门禁用例）
+//
+// copy：嵌套数组与嵌套 map 的深拷贝不串值；含 __type 的实例身份保持；环引用
+// 防御（同一路径第二次出现共享原引用，不无限递归）。
+// rand：范围断言（非确定性输出不进 .expected，只打印 boolean）。n<=0 给 0。
+// now：只打量级断言（> 1e9 且 < 2e9 是 2026 年前后的合理 Unix 秒窗）。
+
+print("== copy：嵌套数组不串值 ==")
+var a = [1, 2, [3, 4]]
+var b = copy(a)
+var bInner = b[2]
+bInner[0] = 99
+print(a[2][0])
+print(b[2][0])
+print(len(a), len(b))
+print(a[0], a[1])
+print(b[0], b[1])
+b[0] = 500
+print(a[0])
+print(b[0])
+
+print("== copy：嵌套 map 不串值 ==")
+var m = {"a": 1, "b": [4, 5], "c": {"x": 10}}
+var m2 = copy(m)
+var m2c = m2["c"]
+m2c["x"] = 77
+var m2b = m2["b"]
+m2b[0] = 55
+print(m["c"]["x"])
+print(m2["c"]["x"])
+print(m["b"][0])
+print(m2["b"][0])
+print(m["a"])
+print(m2["a"])
+m2["a"] = 1000
+print(m["a"])
+print(m2["a"])
+
+print("== copy：标量与浅层 ==")
+print(copy(5), copy(2.5), copy("str"), copy(nil), copy(true))
+var scalar = 7
+var scalarCopy = copy(scalar)
+scalarCopy = 8
+print(scalar, scalarCopy)
+
+print("== copy：map 逐键拷贝（键集合不变） ==")
+var m3 = {"p": 1, "q": 2, "r": 3}
+var m4 = copy(m3)
+m4["p"] = 42
+print(len(m4))
+print(m3["p"])
+print(m4["p"])
+print(has(m4, "q"), has(m4, "zz"))
+
+print("== copy：环引用防御（共享原引用，不无限递归） ==")
+var cyc = [0, 0]
+cyc[0] = cyc
+var cycCopy = copy(cyc)
+print(len(cycCopy))
+print(len(cycCopy[0]))
+
+print("== copy：数组整体面积（逐元素都是新的，改拷贝不影响原件） ==")
+var grid = [[1, 2], [3, 4], [5, 6]]
+var gridCopy = copy(grid)
+var g1 = gridCopy[1]
+g1[1] = 999
+print(grid[1][1])
+print(gridCopy[1][1])
+print(join(gridCopy[0], ","))
+
+print("== rand：范围与边界 ==")
+var r = rand(100)
+print(rand(0))
+print(rand(-5))
+print(rand(1) == 0)
+var okRange = true
+var i = 0
+while (i < 200) {
+	var v = rand(7)
+	if (v < 0) { okRange = false }
+	if (v >= 7) { okRange = false }
+	i = i + 1
+}
+print(okRange)
+var okBig = true
+var j = 0
+while (j < 50) {
+	var w = rand(1000000000)
+	if (w < 0) { okBig = false }
+	if (w >= 1000000000) { okBig = false }
+	j = j + 1
+}
+print(okBig)
+print(0 <= rand(100) && rand(100) < 100)
+
+print("== now：量级断言 ==")
+var t = now()
+print(t > 0)
+print(t > 1000000000)
+print(t < 2000000000)
+print(now() >= t)

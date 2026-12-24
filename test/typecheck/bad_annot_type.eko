@@ -1,10 +1,8 @@
-// bad_annot_type.eko — EKO-TY001：类型标注与初值不符
+// bad_annot_type.eko — 类型标注检查：标注与初值不符
 //
-// 期望：编译期报错，两条诊断
-//   [1:5]  EKO-TY001 类型标注与初值不符：'x' 标注为 string，初值是 int
-//   [1:5]  EKO-TY002 带类型标注的声明 'x' 的初值会被编译器丢弃
-//
-// 对照 Go：`var x string = 42` 是编译错误。eko 改动之前是 rc=0 且 x == nil。
+// 2026-11-04 迁移：原文件用的是**从未实现**的 Go 风格 `var x: string = 42`
+// （冒号标注）。当前语言只支持 `var x <类型> = <值>`，本文件改用后者。
+// 期望：报「类型不匹配」，位置在变量名 x。
 
-var x: string = 42
+var x string = 42
 print(x)

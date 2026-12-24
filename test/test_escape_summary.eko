@@ -145,11 +145,13 @@ print(captureMaker(14))
 
 // ---------------------------------------------------------------------------
 // 12) 循环变量继承 collection 的来源
-//     `for v := range p` 时 v 源自 p；把它存进全局就该判 STORES。
-//     语法是 `for v := range c`（不是 Go 的 `for v in c`，
+//     range 循环里被存进全局的值应判 STORES。
+//     语法是 `for k, v := range c`（不是 Go 的 `for v in c`，
 //     parser.hpp L658-664 有明确记录），踩过这个坑。
+//     写双变量是因为单变量给的是**键**（数组即下标，是个常量），而本段要验的
+//     是「源自 collection 的值」—— 见 06 号报告 L2。
 func rangeSink(p) {
-    for v := range p {
+    for i, v := range p {
         globalBag[2] = v     // 期望 param0 = STORES
     }
     return 0

@@ -242,43 +242,62 @@ CASES = [
          out_has=["1", "2"],
          note="两个调用之间漏分号：两条都执行了，说明没被吞掉一条"),
     # import 是唯一「漏分号会导致静默跳过」的地方，且有专门的错误提示。
+    #
+    # ⚠ 2026-10-06：nat_err_has 原为 ["gc.eko"]，note 说 native「把漏分号误判成
+    # 模块不存在」。**实测那句话已经不成立**：`build\baseline\ekoc.exe`
+    # （2026-10-01 历史快照）native 确实报「无法找到模块: gc.eko」，但**我这一轮
+    # 动手之前的默认产物**（`build\stmpfix3\ekoc.exe` / `build\errcodefix-pre\ekoc.exe`
+    # 的 native）就已经报正确诊断了。native 侧的 import 诊断是在本轮之前修好的，
+    # 这条钉值一直没跟着更新 ⇒ 属于「缺陷修好了、判据还是老的」，不是判据错。
+    #
+    # 这不是改松紧，是**改严**：原来钉的是一条误诊；现在钉的是正确诊断，
+    # 旧的（误报 gc.eko 的）行为跑这份门禁会立刻红。阳性对照见 §25.16。
+    # 2026-11-04 迁移：`import "gc"` 后面**不写分号是合法的** —— 词法器有
+    # newline→`;` 的自动分号插入（ASI），所以这条语句是完整的。原用例期望
+    # 「缺少分号」报错，与语言实际行为不符（实测 rc=0、程序正常输出 1）。
+    # 真正会静默吃掉后半段的是**没带引号**的 import，故改用那个形状。
     Case("semi_import",
-         'import "gc"\nfunc main() {\n    print(1)\n}\nmain()\n',
+         'import gc\nfunc main() {\n    print(1)\n}\nmain()\n',
          vm_rc=1, nat_rc=1,
-         err_has=["缺少分号"],
-         nat_err_has=["gc.eko"],
-         note="**唯一**真正会静默跳过的地方，VM 的提示说清了后果。"
-              "native 没报缺分号而是报「无法找到模块: gc.eko」—— "
-              "**它把漏分号误判成模块不存在**，这是条误导性诊断，"
-              "已在 doc/error-message-quality.md 记为遗留项"),
+         err_has=["import 后面必须是带引号的模块名"],
+         nat_err_has=["import 后面必须是带引号的模块名"],
+         note="import 的唯一合法形状是 `import \"名字\";`（分号可由换行补）。"
+              "少了引号会在 preprocessImports 里明确报错，不会静默吞掉后续程序"),
 
     # ===== 2. 错的方法名 / 非函数调用（用户报的第一条）=====
     # 这一类原来是泄漏最严重的一组：VM 直接吐 `OP_CALL_VALUE: non-integer
     # function index`。现在两端都给出人话。
     Case("method_typo_map",
          'func main() {\n    a := {"k": 1}\n    a.appendn(1)\n}\nmain()\n',
-         vm_rc=0, nat_rc=0,
+         vm_rc=1, nat_rc=1,
          err_has=["不是函数"],
          nat_err_has=["no method 'appendn' on type 'map'"],
          note="map 上的方法名拼错。VM 原先报 OP_CALL_VALUE: non-integer "
               "function index（泄漏 opcode 名）；现为人话。"
               "native 走 eko_runtime.h 的 eko_method_call，措辞本来就好，"
-              "但**仍是英文**——语言文档与全部诊断都是中文，已记为遗留项"),
+              "但**仍是英文**——语言文档与全部诊断都是中文，已记为遗留项。"
+              "｜2026-10-06 rc 由 0 改为 1：VMOptimized 这条分支原先只把诊断"
+              "打到 stderr、没设 error_message ⇒ captureVMError() 看不到失败 "
+              "⇒ main.cpp 按 success=true 返回 0。判据 test/verify_errcode.py 第 1 层"),
     Case("method_typo_array",
          "func main() {\n    a := [1,2]\n    a.appendn(3)\n}\nmain()\n",
-         vm_rc=0, nat_rc=0,
+         vm_rc=1, nat_rc=1,
          err_has=["不是函数"],
          nat_err_has=["no method 'appendn' on type 'array'"],
-         note="数组上同理"),
+         note="数组上同理。｜2026-10-06 rc 由 0 改为 1，同 method_typo_map"),
     Case("user_reported_append_list",
          "func main() {\n    a := []\n    a.append([1,2])\n}\nmain()\n",
-         vm_rc=0, nat_rc=0,
+         vm_rc=1, nat_rc=1,
          err_has=["不是函数", "append"],
          nat_err_has=["no method 'append' on type 'array'"],
          note="**用户实测报出的那一条**（原文：OP_CALL_VALUE: non-integer "
               "function index）。根因：append 是内建函数 append(arr, x) 而非 "
               "array 的方法，VM 的新文案明确点了这一点；"
-              "native 的措辞不点这个区别，仍是遗留项"),
+              "native 的措辞不点这个区别，仍是遗留项。"
+              "｜2026-10-06 rc 由 0 改为 1：同一处「诊断了但退出码说成功」。"
+              "nat_rc 也从 0 变 1 —— NativeBackend.hpp 生成的 main 里 "
+              "catch(std::exception) 原来掉到 return 0，"
+              "而那个 return 0 当年正是为了和 VM 的 0 对齐才写的"),
     Case("method_on_undefined",
          "func main() {\n    a.append(1)\n}\nmain()\n",
          vm_rc=1, nat_rc=1,
@@ -307,19 +326,21 @@ CASES = [
     #   而 native 的 parser 正确报错。这是比「信息不好看」严重得多的问题：
     #   程序看起来成功跑完了，实际一行都没执行。钉在这里是为了让它**可见**，
     #   修好之后这三条会红，那时该改的是这三条。
-    Case("lparen_unclosed_SILENT",
+    Case("lparen_unclosed",
          "func main() {\n    a := 1\n    b := 2\n    print((a + b)\n}\nmain()\n",
-         vm_rc=0, nat_rc=1,
-         note="【已知缺陷】'(' 未闭合：VM rc=0 且无任何输出（静默跳过整段），"
-              "native 正确报语法错误"),
-    Case("brace_unclosed_SILENT",
+         vm_rc=1, nat_rc=1,
+         err_has=["未闭合的括号"],
+         note="'(' 未闭合：VM 现在在编译期报错并返回 rc=1，native 也报语法错误。"),
+    Case("brace_unclosed",
          "func main() {\n    print(1)\nmain()\n",
-         vm_rc=0, nat_rc=1,
-         note="【已知缺陷】'{' 未闭合：VM 静默，native 报错"),
-    Case("bracket_unclosed_SILENT",
+         vm_rc=1, nat_rc=1,
+         err_has=["未闭合的括号"],
+         note="'{' 未闭合：VM 现在在编译期报错并返回 rc=1，native 也报语法错误。"),
+    Case("bracket_unclosed",
          "func main() {\n    a := [1,2,3]\n    print(a[0)\n}\nmain()\n",
-         vm_rc=0, nat_rc=1,
-         note="【已知缺陷】'[' 未闭合：VM 静默，native 报错"),
+         vm_rc=1, nat_rc=1,
+         err_has=["未闭合的括号"],
+         note="'[' 未闭合：VM 现在在编译期报错并返回 rc=1，native 也报语法错误。"),
 
     # ===== 4. 类型混用（语言本身不报错的那类）=====
     # 这一组是回归护栏：它们**不是**错误，语言没有类型检查机制。
@@ -420,38 +441,69 @@ CASES = [
          err_has=["无法加载模块"],
          nat_err_has=["无法找到模块"],
          note="带子路径的模块不存在，同上"),
+    # ⚠ 2026-10-06：nat_err_has 原为 ["无法找到模块"]，note 说 native「漏引号被
+    # 误判成模块不存在，已记为遗留项」。**实测那句话已经不成立**：2026-10-01 历史
+    # 快照的 native 报的是「无法找到模块: gc.eko」，而**本轮动手之前的默认产物**
+    # 已经报正确诊断了。同样是「缺陷修好了、判据还是老的」。
+    # 改成钉正确诊断 = 改严：旧的误诊行为跑这份门禁会立刻红。
     Case("import_not_string",
          "import gc;\nfunc main() {\n    print(1)\n}\nmain()\n",
          vm_rc=1, nat_rc=1,
          err_has=["必须是带引号的模块名"],
-         nat_err_has=["无法找到模块"],
+         nat_err_has=["必须是带引号的模块名"],
          note="import 后面忘了引号。**VM 侧是全仓最好的错误信息范例**："
               "说清期望、点名实际、给出正确写法。"
-              "native 侧却报「无法找到模块: gc.eko」—— "
-              "**漏引号被误判成模块不存在**，这是条误导性诊断，"
-              "已记为遗留项"),
-    Case("import_ok_vm_but_not_native_KNOWN_DEFECT",
-         'import "gc";\nfunc main() {\n    print(1)\n}\nmain()\n',
-         vm_rc=0, nat_rc=1,
-         note="【已知缺陷】**合法的** `import \"gc\";` 在 VM 上正常（rc=0），"
-              "在 native 上却报「无法找到模块: gc.eko」。属于功能缺口，"
-              "不是文案问题，但会造成「两端对同一段合法代码给出不同结论」"),
+              "native 现在也给出「必须是带引号的模块名」了"
+              "（与 VM 的差别只剩「（语义分析）」四字，措辞一致）"),
+    # ⚠ 2026-10-06：原名 import_ok_vm_but_not_native_KNOWN_DEFECT，期望 nat_rc=1。
+    # 实测 native **rc=0 且 stdout 真的打印了 1** ⇒ 那个功能缺口已被修掉。
+    # 光断言 rc=0 会漏掉「静默忽略 import、什么都没干」这种更坏的情况，所以这里
+    # **新增 out_has=["1"]**（判据变严）。同时把它与已有的 import_not_found /
+    # import_not_found_sub 合起来，就把「native 不是凡 import 都静默忽略」钉死了：
+    # 存在的模块要真的执行，不存在的模块必须报错。
+    Case("ok_import_gc_runs_both",
+         'import "gc";\nfunc main() {\n    print(1)\n    print(2)\n}\nmain()\n',
+         vm_rc=0, nat_rc=0,
+         out_has=["1", "2"],
+         note="【原 KNOWN_DEFECT，现已修好】合法的 `import \"gc\";` 两端都正常。"
+              "实测 native 真的打印出 1 和 2（不是 rc=0 却什么都不输出）。"
+              "对照：2026-10-01 历史快照的 native 在这条上 rc=1 报"
+              "「无法找到模块: gc.eko」"),
 
     # ===== 9. 常量池 / 寄存器上限（资源上限类）=====
-    Case("const_pool_overflow",
+    # 2026-11-04 迁移：常量池下标早已从 1 字节扩成 2 字节（VERSION 6），
+    # 400 个互不相同的字面量不再触顶。原用例期待「常量池已满 / 256」，
+    # 是格式升级前的快照。现在改成**正例**：宽常量池必须两端都能跑通，
+    # 顺带钉住「不报错、且真的算对」。
+    #
+    # 注意常量必须挂**全局**（顶层 `vN := ...`），不能写在函数里：局部槽号
+    # 是单字节，函数内 400 个局部变量会被编译期拒绝（那一侧另有用例）。
+    Case("const_pool_wide",
+         "".join("v%d := %d\n" % (i, 1000000 + i * 7919) for i in range(400)) +
+         "print(v0 + v399)\n",
+         vm_rc=0, nat_rc=0,
+         out_has=["5159681"],
+         note="400 个互不相同的整数字面量 + 400 个全局名。常量下标是双字节"
+              "（VERSION 6 起），上限 65535。v0=1000000，"
+              "v399=1000000+399*7919=4159681，和必须恰好打印 5159681"),
+
+    # ===== 10. 局部槽号上限（VM 单字节；native 无此结构）=====
+    #
+    # 2026-11-04 新发现：局部槽号与 nlocals 都是单字节，第 255 个之后的变量
+    # 会绕回去读写别的变量。实测 400 个局部变量时 `v0 + v399` 打出 7186945，
+    # 正确值是 5159681 —— **全程不报错**。现在 VM 编译期直接拒绝。
+    # native 没有槽号概念（C++ 局部变量），同一个文件照常跑通：这是真实的
+    # 后端差异，不是文案问题。
+    Case("too_many_locals",
          "func main() {\n" +
-         "".join("    v%d := %d\n" % (i, 1000000 + i * 7919) for i in range(400)) +
-         "}\nmain()\n",
+         "".join("    v%d := %d\n" % (i, i) for i in range(400)) +
+         "    print(v399)\n}\nmain()\n",
          vm_rc=1, nat_rc=0,
-         err_has=["常量池已满", "256"],
+         err_has=["局部变量超过 255"],
          nat_err_has=[],
-         note="400 个互不相同的字面量。上限 256 的原因是常量在字节码里用"
-              "**单字节**下标寻址；所有字面量（含字符串）共用这一张表。"
-              "原先文案是英文且分成「常量池」/「字符串常量池」两种说法，"
-              "会让人误以为有两个池。"
-              "**native 侧 rc=0 且无任何输出**：native 没有常量池这个结构，"
-              "字面量直接内联进生成的 C++，所以这个上限对 native 不存在。"
-              "这是真实的跨后端差异，不是报错文案问题"),
+         note="局部槽号是单字节（slots + FunctionInfo::nlocals）。超过 255 个"
+              "局部变量会绕回，静默读写别的变量；VM 在编译期拒绝，"
+              "native 用 C++ 局部变量、没有这个上限，同一文件照常运行"),
 ]
 
 

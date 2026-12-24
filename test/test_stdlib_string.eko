@@ -1,0 +1,110 @@
+// test_stdlib_string.eko —— H5 字符串库（06 号报告本批门禁用例）
+//
+// 覆盖：split / join / replace / trim / contains / indexOf / toUpper /
+// toLower / startsWith / endsWith / parseInt / parseFloat / substring 的
+// 主语义与边界。语义口径（与两份实现注释一致）：
+//   · 字节处理（UTF-8 原样透传）；唯一例外 split 的空分隔符按码点切。
+//   · toUpper/toLower 只转 ASCII。
+//   · parseInt/parseFloat 与 int(s)/float64(s) 同做法（stoll/stod），
+//     失败给 0 / 0.0，前缀解析（"42abc" = 42）。
+//   · replace 全部替换，old 为空原样返回。
+
+print("== split ==")
+print(split("a,b,c", ","))
+print(split("a,,c", ","))
+print(split("abc", ","))
+print(split("", ","))
+print(split("","")) 
+print(split("héllo", ""))
+print(split("日常用语", ""))
+
+print("== join ==")
+print(join(["a", "b", "c"], "-"))
+print(join([1, 2, 3], "+"))
+joinEmpty := []
+print(joinEmpty)
+print("[" + join(joinEmpty, "-") + "]")
+print(join(["x"], ""))
+print(join(5, "-"))
+
+print("== replace ==")
+print(replace("banana", "a", "@"))
+print(replace("aaa", "aa", "b"))
+print(replace("abc", "", "X"))
+print(replace("unchanged", "zz", "X"))
+
+print("== trim ==")
+print("[" + trim("  hi \t\n") + "]")
+print("[" + trim("\t  ") + "]")
+print(trim("x"))
+print("[" + trim("   ") + "]")
+print("[" + trim("ab cd") + "]")
+
+print("== contains ==")
+print(contains("hello", "ell"))
+print(contains("hello", "loa"))
+print(contains("hello", ""))
+print(contains("中文串", "文"))
+
+print("== indexOf ==")
+print(indexOf("hello", "l"))
+print(indexOf("hello", "z"))
+print(indexOf("hello", ""))
+print(indexOf("banana", "na"))
+print(indexOf("", "a"))
+
+print("== toUpper / toLower ==")
+print(toUpper("mixed 4 text!"))
+print(toLower("MiXeD é Tëxt"))
+print(toUpper(""))
+print(toLower("ABC012"))
+
+print("== startsWith / endsWith ==")
+print(startsWith("hello", "he"))
+print(startsWith("hello", "hello"))
+print(startsWith("hello", "hello!"))
+print(startsWith("hello", ""))
+print(endsWith("line\n", "\n"))
+print(endsWith("a.txt", ".txt"))
+print(endsWith("short", "shorter"))
+print(endsWith("anything", ""))
+
+print("== parseInt ==")
+print(parseInt("42"))
+print(parseInt("-17"))
+print(parseInt("42abc"))
+print(parseInt("abc"))
+print(parseInt(""))
+print(parseInt("3.5"))
+
+print("== parseFloat ==")
+print(parseFloat("3.5"))
+print(parseFloat("1e2"))
+print(parseFloat("abc"))
+print(parseFloat(""))
+print(parseFloat("7"))
+print(parseFloat("-2.25"))
+
+print("== substring ==")
+print(substring("abcdef", 1, 3))
+print(substring("abcdef", 0, 20))
+print(substring("abcdef", 4, 10))
+print(substring("abcdef", 2, 0))
+print(substring("abc", -1, 2))
+print(substring("abc", 5, 1))
+print(substring("中文默认", 2, 2))
+
+print("== 宽容：非字符串实参按值转文本 ==")
+print(split(12345, ""))
+print(contains(123, "2"))
+print(indexOf(12345, "34"))
+print(toUpper(123))
+print(trim(1))
+print(startsWith(321.0, "3"))
+
+print("== 结果参与后续运算 ==")
+var parts = split("k1=v1;k2=v2", ";")
+print(join(parts, "|"))
+print(parts[0], parts[1])
+print(trim("  zzz  ") + "!")
+print(indexOf("value", "u") + 10)

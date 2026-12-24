@@ -1,4 +1,8 @@
 // Test range loop
+//
+// Go 语义（06 号报告 L2 已与 Go 对齐）：**单变量形式给的是「键」** ——
+// 数组给下标、map 给键、字符串给各码点起点的字节下标。
+// 想要值必须写两变量 `for i, v := range c`。
 arr := [10, 20, 30]
 for v := range arr {
     print(v)
@@ -10,9 +14,15 @@ for i, v := range arr {
     print(v)
 }
 
-// Test range on string
+// Test range on string —— 单变量给的是下标，不是字符
 for ch := range "hello" {
     print(ch)
+}
+
+// Test range on string, two variables —— (下标, 字符)
+for i, c := range "hello" {
+    print(i)
+    print(c)
 }
 
 // Test range on map

@@ -25,16 +25,21 @@ func lexerQuote() {
 // ---------------------------------------------------------------------------
 // 缺陷 2/3：range over map 的语义，两后端必须一致
 // ---------------------------------------------------------------------------
-// 语义（与 Go 不同，与 eko 自己的 slice 行为一致）：
-//   单变量 -> 值
+// 语义（2026-10-17 起**与 Go 一致**，06 号报告 L2 已修）：
+//   单变量 -> 键
 //   双变量 -> (键, 值)
-// 切片单变量给的也是「元素」而不是「下标」，所以 map 单变量给「值」是自洽的。
+// 单变量给「键」不是 map 的特例，而是同一条规则在三种容器上的展开：
+// 数组给下标、map 给键、字符串给各码点起点的字节下标。
+//
+// 下面两处「单变量」都写成 `for k, v := range m` 再打印 v —— 因为本文件要
+// 钉的是「两端一致、键对值不错位」，单变量形式改打键反而看不出配对关系。
+// 单变量给键的回归测试在 test_range_go_semantics.eko。
 
 var globalMap = {"a": 1, "b": 2, "c": 3}
 
 func rangeGlobal() {
   print("  全局 map 单变量:")
-  for x := range globalMap { print("    x =", x) }
+  for k, x := range globalMap { print("    x =", x) }
   print("  全局 map 双变量:")
   for k, v := range globalMap { print("   ", k, "->", v) }
 }
@@ -43,7 +48,7 @@ func rangeGlobal() {
 func rangeLocalLiteral() {
   m := {"x": 10, "y": 20}
   print("  局部字面量 单变量:")
-  for v := range m { print("    v =", v) }
+  for k, v := range m { print("    v =", v) }
   print("  局部字面量 双变量:")
   for k, v := range m { print("   ", k, "->", v) }
 }
@@ -92,7 +97,7 @@ func rangeBreak(m) {
 func rangeContinue() {
   s := [1, 2, 3, 4, 5]
   print("  continue 跳过偶数:")
-  for v := range s {
+  for i, v := range s {
     if (v % 2 == 0) { continue }
     print("    v =", v)
   }

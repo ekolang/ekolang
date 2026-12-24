@@ -287,8 +287,13 @@ def main():
 
     os.makedirs(ART, exist_ok=True)
 
+    # 差分覆盖**所有带 .expected 的用例**，不再只认 `test_` 前缀。
+    # 旧口径把 `nogc_*` / `func_full` / `min2` 等 36 条挡在第二根轴之外，
+    # ci_check 会把它们归成 NOT_CORROBORATED 并判失败（exit 1）。
+    # `_*.eko` 与 `probe_*` 已移到 test/manual/，不会被这里扫到。
     cases = sorted(f for f in os.listdir(HERE)
-                   if f.startswith("test_") and f.endswith(".eko"))
+                   if f.endswith(".eko") and
+                   os.path.exists(os.path.join(HERE, f[:-4] + ".expected")))
     if args.only:
         cases = [c for c in cases if args.only in c]
     if args.limit:

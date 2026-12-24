@@ -1,0 +1,69 @@
+{
+  "note": "本机基线；换机器/工具链请 --update",
+  "generated": "2026-12-21 18:22:42",
+  "cases": {
+    "perf_alias.eko": {
+      "vm_s": 0.0399,
+      "vm_peak": 6926336,
+      "native_s": 0.0079,
+      "native_peak": 4296704,
+      "output": "alias-append [1, 2, 3] [1, 2]\r\ndiscard-append [1, 2]\r\nself-append-len 3 false\r\nalias-str hello world! hello world\r\ndisca"
+    },
+    "perf_append20k.eko": {
+      "vm_s": 0.941,
+      "vm_peak": 8175616,
+      "native_s": 0.0136,
+      "native_peak": 4673536,
+      "output": "20000"
+    },
+    "perf_churnrc.eko": {
+      "vm_s": 0.1552,
+      "vm_peak": 6864896,
+      "native_s": 0.1017,
+      "native_peak": 8261632,
+      "output": "5002038890\r\ncycle done"
+    },
+    "perf_field1.eko": {
+      "vm_s": 0.0299,
+      "vm_peak": 5115904,
+      "native_s": 0.0137,
+      "native_peak": 4268032,
+      "output": "100000"
+    },
+    "perf_index20k.eko": {
+      "vm_s": 0.0355,
+      "vm_peak": 5750784,
+      "native_s": 0.0134,
+      "native_peak": 4698112,
+      "output": "20000"
+    },
+    "perf_lenmap.eko": {
+      "vm_s": 0.0342,
+      "vm_peak": 5324800,
+      "native_s": 0.0081,
+      "native_peak": 4321280,
+      "output": "200000000"
+    },
+    "perf_lookup20k.eko": {
+      "vm_s": 0.0927,
+      "vm_peak": 9854976,
+      "native_s": 0.0402,
+      "native_peak": 7319552,
+      "output": "1999900000"
+    },
+    "perf_mapchurn.eko": {
+      "vm_s": 0.1734,
+      "vm_peak": 8417280,
+      "native_s": 0.0766,
+      "native_peak": 4280320,
+      "output": "5"
+    },
+    "perf_strcat20k.eko": {
+      "vm_s": 0.1085,
+      "vm_peak": 6885376,
+      "native_s": 0.0075,
+      "native_peak": 4263936,
+      "output": "20000"
+    }
+  }
+}

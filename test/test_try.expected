@@ -1,0 +1,11 @@
+caught
+运行期错误: 试图调用一个不是函数的值（这里是 5）。函数只能直接以 `f(...)` 调用，或经变量/索引调用一个**确实装进了函数**的位置：`ops["add"](1, 2)` 要求 ops 里真的存了函数值。若这个位置读到的是 nil，多半是那个键没写或名字拼错了。
+after
+ok = 42
+caught-no-var
+inner-ok
+outer caught
+panic caught: panic: boom
+after-panic
+replaced
+done

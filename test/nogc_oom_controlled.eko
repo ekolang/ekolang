@@ -53,8 +53,7 @@
 //   OOM 时**stdout 一行都没有**,所以 OOM 的证据只可能来自 rc + stderr。
 //   而本文件无法自己表达「本用例期望非零退出」,也无法在语言里观测
 //   OOM 的类型:
-//     ✗ 语言**没有 try/catch**,`recover()` 是 Compiler.hpp:1252-1264 明确的
-//       编译期报错(结构性死代码),`panic()` 直接终止程序;
+//     ✗ OOM 不在 `try/catch` 的捕获范围内（panic 已在范围内，见 test_try.eko）；
 //     ✗ `--max-heap` / `--gc-stats` 是 **runner 侧的命令行开关**,
 //       .eko 文件里没有任何内建能设置它们(内建清单见 core/Builtins.hpp,
 //       没有 alloc / sizeof / 任何内存尺寸查询)。

@@ -1,0 +1,28 @@
+// test_unbuffered_rendezvous.eko —— 无缓冲 channel 的真 rendezvous
+//
+// 无缓冲发送必须等到接收者就位才返回：下面 `sender` 在 `ch <- 31` 处阻塞，
+// 直到 `receiver` 真正接收；发送完成后才往 done 写、主程序才打印。
+// 如果实现退化成「直接扔进缓冲区」，本用例仍然会过；但把 receiver 去掉就会
+// 永久阻塞 —— 这正是 test_select 第 11 节与压力用例覆盖的另一半。
+//
+// 输出刻意只由主程序打印，保证逐字节确定（本用例不是 unordered）。
+
+c := make(chan int, 0)
+done := make(chan int, 1)
+
+func sender(ch, d) {
+    ch <- 31
+    d <- 1
+}
+
+func receiver(ch) {
+    v := <-ch
+    if (v < 0) {
+        print("impossible")
+    }
+}
+
+go receiver(c)
+go sender(c, done)
+
+print("send-done", <-done)

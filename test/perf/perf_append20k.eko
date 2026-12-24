@@ -1,0 +1,4 @@
+var a = []
+var i = 0
+while (i < 20000) { a = append(a, i); i = i + 1 }
+print(len(a))

@@ -112,6 +112,39 @@ GATES = [
      "need_gpp": True,
      "why": "B1 逃逸摘要：摘要 vs 实测跨作用域存活，"
             "反向不一致（漏判）出现即 FAIL"},
+
+    # ── 2026-10-06 新增的三条 ──────────────────────────────────────
+    # 为什么必须接进来：这个文件存在的理由就是「6 个 verify_* 全部没有
+    # 任何自动发现者」—— 一个只有手动跑才会红的判据，和没有判据的差别
+    # 只在于「有人记得跑它」。新写的门禁如果不登记进 GATES，
+    # 就立刻掉回它当初要消灭的那个形态。**写门禁不接线 = 没写。**
+    #
+    # 三条都要 g++：它们都断言**两端**（VM 与 native）的 rc，
+    # native 那一侧要调 C++ 编译器。
+    {"id": "stmt_position", "script": "verify_native_stmt_position.py", "argv": [],
+     "need_gpp": True,
+     "why": "native 漏检「字面量出现在语句位置」："
+            "第 1 层漏检集必须全绿、第 2 层 14 例合法程序不许被误伤、"
+            "第 3 层钉住已实测的分歧（89/89）"},
+
+    {"id": "literal_postfix", "script": "verify_literal_postfix.py", "argv": [],
+     "need_gpp": True,
+     "why": "字面量后可直接跟下标/切片：第 1 层 6 形态必须接受且两端 "
+            "stdout 逐字节相同、第 2 层 4 类仍必须被拒（防「见 [ 就跳过」"
+            "的错检查）、第 3 层钉住 9 条已知分歧/既有缺陷（58/58）"},
+
+    {"id": "errcode", "script": "verify_errcode.py", "argv": [],
+     "need_gpp": True,
+     "why": "🔴 运行期诊断了，退出码必须也是失败：第 1 层 10 个可达形态 "
+            "两端 rc 都必须非 0、第 2 层 19 个正常形态两端 rc 必须 0 且 "
+            "stderr 全空（**这一层是安全带**：粗糙地把所有 `running=false` "
+            "标成失败会在这里被抓住）、第 3 层钉住「本来就对」的行为"
+            "（163/163）"},
+
+    {"id": "dispatch_guard", "script": "verify_dispatch_guard.py", "argv": [],
+     "need_gpp": True,
+     "why": "分发表兜底闸 op_bad_opcode：阳性对照证明真会红、"
+            "阴性对照证明尺子不许恒真（16/16）"},
 ]
 
 # timeout。**从目录扫描不到，只能按脚本性质给**，所以这里写死并在注释里
@@ -125,6 +158,16 @@ TIMEOUTS = {
     "panic": 300,
     "typecheck": 300,
     "escape_summary": 3600,
+    # 2026-10-06 新增三条的超时。它们每个用例都要跑 VM + native 两遍，
+    # 而 native 每一遍都要调一次 g++ ⇒ 用例数 × 2 次编译。给 900 s，
+    # 比「跑不完就当 TIMEOUT（非零退出，不算绿）」的口径宽松，
+    # 但不是无限等。
+    "stmt_position": 900,
+    "literal_postfix": 900,
+    "dispatch_guard": 900,
+    # 74 次执行 = 36 个用例 × 2 个 target + 第 0 层探针，每个 native 侧
+    # 都要调一次 g++ ⇒ 实测 100 余秒。给 900 s 与同批一致。
+    "errcode": 900,
 }
 DEFAULT_TIMEOUT = 600
 
@@ -172,11 +215,35 @@ def resolve_ekoc():
 
     「存在性检查是错的答案」：interpreter\\ekoc.exe 存在、能被 stat 到，
     但 DLL 缺失时跑起来是 0xC0000135。判据统一用「真的跑一次 --version」。
+
+    ── 2026-10-06 更正：候选顺序原本把 build/baseline 排在 interpreter 前面 ──
+    原顺序是 [EKO_BIN, build/baseline/ekoc.exe, interpreter/ekoc.exe]。
+    `build/baseline/ekoc.exe` 是 **build.bat 默认产物的历史快照**，实测：
+
+        build\\baseline\\ekoc.exe  1,333,206 字节  sha16=1992e8cc  mtime 2026-10-01
+        interpreter\\ekoc.exe      1,420,580 字节  sha16=5529db38  mtime 2026-10-06
+        比 baseline 新的源文件 = **15 个**
+
+    而且它在本次缺陷形态上确实更旧（只跑 VM，未调 g++）：
+
+        print([1, 2, 3][0])        baseline vm rc=1   interpreter vm rc=0（打印 1）
+        print({"k": 7}["k"])       baseline vm rc=1   interpreter vm rc=0（打印 7）
+        print({"a":{"b":7}}["a"]["b"]) baseline vm rc=1   interpreter vm rc=0（打印 7）
+
+    ⇒ 原顺序让 `python test\\run_gate_all.py` **默认测的是 5 天前的代码**，
+    门禁的每个数字都在描述旧行为。这不是「保守」，是**假**：报告与源码脱钩。
+
+    改成：EKO_BIN（人的显式决定）→ interpreter（build.bat 默认产物，最新鲜）
+    → build/baseline（兜底，且**明确标出它可能是旧的**）。
+    并把**所有候选**的字节数 / sha256 / mtime 一律打出来 ——
+    「测的是哪个二进制」不该靠猜。
     """
-    cands = [os.environ.get("EKO_BIN"),
-             os.path.join(ROOT, "build", "baseline", "ekoc.exe"),
-             os.path.join(ROOT, "interpreter", "ekoc.exe")]
-    for p in cands:
+    cands = [(os.environ.get("EKO_BIN"), "$EKO_BIN（人的显式指定）"),
+             (os.path.join(ROOT, "interpreter", "ekoc.exe"),
+              "build.bat 默认产物"),
+             (os.path.join(ROOT, "build", "baseline", "ekoc.exe"),
+              "历史快照（可能是旧的）")]
+    for p, why in cands:
         if not p or not os.path.isfile(p):
             continue
         try:
@@ -186,8 +253,13 @@ def resolve_ekoc():
         except (OSError, subprocess.SubprocessError):
             continue
         if r.returncode == 0 and (r.stdout or "").startswith("ekoc "):
+            RESOLVED.append((p, why))
             return p
     return None
+
+
+# 记下选中的那个，供 main() 把「候选全景」打出来。
+RESOLVED = []
 
 
 def run_gate(g, ekoc, env, timeout):
@@ -503,11 +575,33 @@ def main():
     print("cwd  = %s   (硬约束: Lexer 用 cwd 相对路径找 keywords.json，"
           "见 E1a 报告 P0-A)" % ROOT)
     ekoc = resolve_ekoc()
-    if ekoc:
-        print("ekoc = %s" % ekoc)
-        print("       sha256 = %s" % sha256_file(ekoc))
-    else:
+    chosen = ekoc and os.path.normcase(os.path.abspath(ekoc))
+    print("ekoc 候选全景（按 resolve_ekoc() 的优先级从上到下）：")
+    for p, why in ((os.environ.get("EKO_BIN"), "$EKO_BIN（人的显式指定）"),
+                   (os.path.join(ROOT, "interpreter", "ekoc.exe"),
+                    "build.bat 默认产物"),
+                   (os.path.join(ROOT, "build", "baseline", "ekoc.exe"),
+                    "历史快照（可能是旧的）")):
+        if not p or not os.path.isfile(p):
+            print("  - %-46s [%s] %s"
+                  % ("$EKO_BIN" if p is None else p, why,
+                     "未设置" if p is None else "不存在"))
+            continue
+        rel = os.path.relpath(p, ROOT)
+        sel = "  <= 选中" if (chosen and
+                              os.path.normcase(os.path.abspath(p)) == chosen) else ""
+        print("  - %-46s [%s]" % (rel, why))
+        print("      %d 字节  sha256=%s  mtime=%s%s"
+              % (os.path.getsize(p), sha256_file(p),
+                 time.strftime("%Y-%m-%d %H:%M:%S",
+                               time.localtime(os.path.getmtime(p))), sel))
+    if not ekoc:
         print("ekoc = **找不到能跑的**（每个子 runner 会各自报缺 DLL 的诊断）")
+    else:
+        print("⇒ 本轮全部子 runner 的 EKO_BIN = %s" % ekoc)
+        print("  （`test/run_all_expected.py` 不设 EKO_BIN 时用的是")
+        print("   interpreter\\ekoc.exe，与此处一致；若两者不一致，以那个为准"
+              "并重跑——两轮数字描述的可能不是同一个二进制。）")
 
     gpp = have_gpp()
     print("g++  = %s" % (shutil.which("g++") or shutil.which("g++.exe")

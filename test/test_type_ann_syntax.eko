@@ -1,0 +1,90 @@
+// test_type_ann_syntax.eko —— 类型标注是**语法**，不是运行期约束
+//
+// 本语言是动态类型：标注只用于编译期检查（见 test/verify_type_ann.py），
+// 运行期仍按初始值决定类型。这里验证带标注的函数/变量能正常解析、
+// 双端输出一致（曾经 `func f(a int)` 会被静默丢弃）。
+
+var total int = 0
+var name string = "eko"
+var ratio float64 = 1.5
+
+func add(a int, b int) int {
+    return a + b
+}
+
+func greet(who string) string {
+    return "hi " + who
+}
+
+func noRet(a int) {
+    print("noRet", a)
+}
+
+func typed(a int, b string) float64 {
+    return a + 0.5
+}
+
+print(add(2, 3))
+print(greet(name))
+noRet(7)
+print(typed(2, "x"))
+print(total, name, ratio)
+
+// 宽度后缀：语义上都是整数
+var small int8 = 1
+var big int64 = 2
+print(small + big)
+
+// 匿名函数也支持标注
+var twice = func(a int) int {
+    return a * 2
+}
+print(twice(21))
+
+// 返回标注与返回字面量一致时才通过
+func alwaysOne() int {
+    return 1
+}
+var one int = alwaysOne()
+print(one)
+
+// 变量实参不猜类型（动态类型，运行期可能变）
+func show(a int) {
+    print("show", a)
+}
+n := 5
+show(n)
+
+// 标注声明的变量可以按声明类型继续赋值（运行期仍是动态的）
+var counter int = 0
+counter = counter + 1
+counter = 10
+print(counter)
+
+// struct 字段标注：合法赋值照常
+struct Pair {
+    left int
+    right string
+}
+pr := Pair()
+pr.left = 7
+pr.right = "ok"
+print(pr.left, pr.right)
+
+// append 在数组上照常
+nums := [1, 2]
+nums = append(nums, 3)
+print(nums)
+
+// 容器标注：[]T / [N]T / map[K]V（只影响编译期检查，运行期仍是动态容器）
+var xs []int = [1, 2, 3]
+var ys [2]int = [8, 9]
+var table map[string]int = {"a": 1, "b": 2}
+print(xs, ys, table)
+xs = [4, 5]
+print(xs)
+
+func sumItems(items []int, n int) int {
+    return items[0] + n
+}
+print(sumItems(xs, 10))

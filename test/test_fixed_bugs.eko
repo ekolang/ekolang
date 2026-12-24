@@ -7,13 +7,15 @@
 // 5) 函数体内给全局变量赋值不生效（被同名局部变量遮蔽）
 
 // ---- 1) range-for 的循环体 ----
+// 这里验的是「循环体被解析了」，不是 range 给键还是给值，所以两种形式都写成
+// 要值的双变量形式（单变量给的是键，见 06 号报告 L2）。
 var arr = [7, 8, 9]
-for v := range arr { print(v) }
+for i, v := range arr { print(v) }
 for k, v := range arr {
     print(k)
     print(v)
 }
-for ch := range "ab" { print(ch) }
+for i, ch := range "ab" { print(ch) }
 
 // ---- 2) for-init 里的 := ----
 for (i := 0; i < 3; i = i + 1) { print(i) }

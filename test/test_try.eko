@@ -1,0 +1,68 @@
+// try/catch：运行期错误可捕获；正常路径不触发；跨函数生效。
+//
+// panic 不在这里测 —— 它仍然终止（panic 的语义是「不可恢复的致命错误」，
+// try/catch 只接运行期错误：调用非函数、方法缺失、JSON/正则错误等）。
+
+var bad = 5
+
+func boom() {
+    return bad()
+}
+
+func ok() {
+    return 42
+}
+
+// 1) 跨函数捕获：boom() 里的运行期错误被 main 的 catch 接住
+try {
+    boom()
+    print("NOT-REACHED")
+} catch e {
+    print("caught")
+    print(e)
+}
+print("after")
+
+// 2) 正常路径：catch 不执行
+try {
+    print("ok =", ok())
+} catch e {
+    print("WONT")
+}
+
+// 3) catch 不带绑定
+try {
+    boom()
+} catch {
+    print("caught-no-var")
+}
+
+// 4) 嵌套 try：内层正常、外层捕获
+try {
+    try {
+        print("inner-ok")
+    } catch e {
+        print("inner-catch")
+    }
+    boom()
+} catch e {
+    print("outer caught")
+}
+
+// 5) panic 也能被捕获（被跳过帧的 defer 不跑 —— 见实现说明）
+try {
+    panic("boom")
+} catch e {
+    print("panic caught:", e)
+}
+print("after-panic")
+
+// 6) catch 变量可赋值
+try {
+    boom()
+} catch e {
+    e = "replaced"
+    print(e)
+}
+
+print("done")

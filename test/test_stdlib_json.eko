@@ -1,0 +1,42 @@
+// test_stdlib_json.eko —— json_parse / json_stringify
+//
+// 06 号报告 L15（无 JSON 序列化）的落地用例。语义：
+//   json_parse(s)     严格 JSON -> eko 值（对象 -> map，数组 -> array；
+//                     非法输入报运行期错误，不静默给 nil）
+//   json_stringify(v) eko 值 -> JSON 文本（map 键按字节序排序让输出确定；
+//                     整值浮点补 .0 让 int/float 往返后类型不漂）
+
+// ── parse：对象 / 数组 / 标量混排 ───────────────────────────────────
+v := json_parse("{\"name\": \"eko\", \"nums\": [1, 2, 3.5], \"ok\": true, \"nothing\": null}")
+print(v["name"])
+print(v["nums"])
+print(v["nums"][0])
+print(v["nums"][2])
+print(v["ok"])
+print(v["nothing"])
+print(len(v["nums"]))
+
+// ── stringify + parse 往返 ─────────────────────────────────────────
+s := json_stringify(v)
+print(s)
+again := json_parse(s)
+print(again["name"], len(again["nums"]), again["ok"])
+print(json_stringify(again))
+
+// ── 手工构造的容器：键排序让输出确定 ───────────────────────────────
+print(json_stringify({"b": 2, "a": 1}))
+print(json_stringify([1, "two", nil, true]))
+
+// ── 标量 ────────────────────────────────────────────────────────────
+print(json_stringify(42))
+print(json_stringify(2.0))
+print(json_stringify(0.1))
+print(json_stringify("quote \" backslash \\ line\nend"))
+print(json_stringify(nil))
+print(json_stringify(true))
+
+// ── 往返数组 + 严格语法（单引号 / 尾逗号 / 注释一概不认）──────────
+u := json_parse("[1, 2.5, \"x\", false, null]")
+print(u[1], u[3], u[4])
+print(json_stringify(u))
+print(len(json_parse("{}")), len(json_parse("[]")))

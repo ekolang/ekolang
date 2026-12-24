@@ -113,9 +113,10 @@ func registerFactory(kind, makerName) {
 }
 
 // 注册表里登记了哪些 kind。
-// 注意：eko 的 range 语义是「单变量 = 值，双变量 = (键, 值)」。
-// 所以想拿键**必须**写两个变量，写一个变量拿到的是 maker 名而不是 kind。
-// 这与 Go 的 `for k := range m`（给键）相反，是踩过才知道的地方。
+// 注意：eko 的 range 语义**与 Go 一致** —— 单变量给的是**键**，双变量给
+// (键, 值)。所以下面写两个变量是「顺手」，不是「必须」：
+// `for k := range registry` 给的同样是 kind。
+// （2026-10-17 前这里写的是「单变量 = 值」，与 Go 相反，见 06 号报告 L2。）
 func registeredKinds() {
   var out = []
   for k, v := range registry {

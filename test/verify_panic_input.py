@@ -36,7 +36,9 @@ import subprocess
 import sys
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EKOC = os.path.join(ROOT, "interpreter", "ekoc.exe")
+# 支持 EKO_BIN 环境变量（与 run_all_expected.py 同一约定）：并行改 VM 时
+# 用私有构建跑本脚本，不去碰共享的 interpreter\ekoc.exe。
+EKOC = os.environ.get("EKO_BIN", os.path.join(ROOT, "interpreter", "ekoc.exe"))
 SCRATCH = os.path.join(ROOT, "test", "_vpi_scratch")
 
 # 诊断信息统一前缀（ekoc 的错误行形如「错误 [1:7]: ...」或
@@ -134,10 +136,39 @@ CASES = [
          'func main() {\n    defer cleanup()\n    boom()\n}\n'
          'main()\n',
          vm_rc=1, nat_rc=1,
-         out_has=["boom body"], out_not=["CLEANUP RAN"],
+         out_has=["boom body"], out_not=["after"],
          err_has=["panic: x"],
-         note="**defer 不执行**。这是与 Go panic 的关键区别，"
-              "文档写「不执行 defer 栈」，此处钉死"),
+         note="**2026-10-17 缺陷 #10 修复，语义翻转**：原断言 out_not="
+              "[\"CLEANUP RAN\"] 钉的是「panic 不执行 defer」——那正是"
+              "缺陷本身。现在 VM 侧 panic 沿调用栈展开、把已注册的 defer 按"
+              " LIFO 跑完（与 Go 一致），所以这里改钉「panic 之后正常"
+              "流程不再继续」（after 不出现）；defer 确实跑了这一点由下面"
+              " panic_defers_lifo_vm 用 out_has 直接钉住。⚠ 两端分叉："
+              "native 侧 panic 仍不执行 defer（eko_panic 抛 C++ 异常，"
+              "eko_runtime.h 没有为 defer 配套展开），本条与其他跨端断言"
+              "只能共同钉住 stdout 中两侧都有的部分。"),
+    Case("panic_defers_lifo_vm",
+         'func c1() { print("D1") }\nfunc c2() { print("D2") }\n'
+         'func deep() {\n    defer c2()\n    print("deep")\n    panic("boom")\n}\n'
+         'func main() {\n    defer c1()\n    deep()\n}\nmain()\n',
+         vm_rc=1, nat_rc=None,
+         out_has=["deep", "D2", "D1"],
+         err_has=["panic: boom"],
+         note="**#10 修复的正面断言（只跑 --target vm）**：panic 逐层展开，"
+              "内层帧（deep 的 D2）先于外层帧（main 的 D1），rc=1。"
+              "nat_rc=None 只约束 VM；native 侧 panic 仍不跑 defer，"
+              "--target native 下这条在 out_has 上红属于预期（分叉提醒）。"
+              "行序无法用「包含片段」直接表达，由 panic_defers_order_vm 补钉。"),
+    Case("panic_defers_order_vm",
+         'func c1() { print("D1") }\nfunc c2() { print("D2") }\n'
+         'func deep() {\n    defer c2()\n    print("deep")\n    panic("boom")\n}\n'
+         'func main() {\n    defer c1()\n    deep()\n}\nmain()\n',
+         vm_rc=1, nat_rc=None,
+         out_has=["deep\nD2\nD1"],
+         err_has=["panic: boom"],
+         note="与上一条同一程序，用整段「deep\\nD2\\nD1」钉死**行序**："
+              "内层帧的 defer 先于外层帧的 defer（2026-10-17 一次实测回归："
+              "循环次序写对之前实测输出 deep/D1/D2，已经翻转过一次）。"),
 
     # ================= panic：空参 = panic(nil) =================
     #
@@ -170,12 +201,16 @@ CASES = [
          'func main() {\n    defer cleanup()\n    print("body")\n'
          '    x := {"a": 1}\n    y := x.NoSuchMethod()\n'
          '    print("unreachable")\n}\nmain()\n',
-         vm_rc=0, nat_rc=0,
+         vm_rc=1, nat_rc=1,
          out_has=["body"], out_not=["CLEANUP RAN", "unreachable"],
          err_has=["no method", "NoSuchMethod"],
          note="方法找不到这类**非 panic** 的运行期错误，defer 同样不跑。"
-              "注意退出码是 0 而不是 1 —— 非 panic 的运行期错误两端都是 0，"
-              "这与 panic 的 1 是两回事"),
+              "｜2026-10-06 rc 由 0 改为 1：原文这里写的是「注意退出码是 0 "
+              "而不是 1 —— 非 panic 的运行期错误两端都是 0，这与 panic 的 1 "
+              "是两回事」。那句话描述的是**同一个缺陷**（诊断打了、退出码说成功），"
+              "本轮两端都修成 1 了。**defer 不跑的行为没变**（out_not 两条"
+              "仍然钉住）—— 那是本用例真正要守的不变量，rc 只是顺带被修正。"
+              "若哪天把 rc 改回 0，本用例仍会在 rc 上红，不会静默。"),
 
     # ================= input：只有一个形态真的可用 =================
     #
@@ -306,8 +341,8 @@ def run_case(case, target):
     try:
         p = subprocess.run(args, capture_output=True, timeout=400, cwd=ROOT,
                            input=(case.stdin or "").encode("utf-8"))
-        out = (p.stdout or b"").decode("utf-8", "replace")
-        err = (p.stderr or b"").decode("utf-8", "replace")
+        out = (p.stdout or b"").decode("utf-8", "replace").replace("\r\n", "\n")
+        err = (p.stderr or b"").decode("utf-8", "replace").replace("\r\n", "\n")
         rc = p.returncode
     except subprocess.TimeoutExpired:
         out, err, rc = "", "", "TIMEOUT"

@@ -182,7 +182,7 @@ def gen_cpp(probe, workdir):
     cpp = os.path.join(workdir, probe + '.gen.cpp')
     r = subprocess.run([EKOC, '--target=native', '--emit-cpp', '--keep-cpp',
                         '--artifacts', workdir, '--no-cache',
-                        os.path.join('test', probe + '.eko')],
+                        os.path.join('test', 'manual', probe + '.eko')],
                        capture_output=True, timeout=600, cwd=ROOT)
     if r.returncode != 0 or not os.path.exists(cpp):
         sys.stdout.buffer.write(('AOT failed for %s:\n' % probe).encode())

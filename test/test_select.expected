@@ -1,0 +1,24 @@
+ch1 1
+empty
+b=7
+got 42
+closed nil
+drain 99 nil
+sent
+c8 7
+full
+c9 1
+recv-first 3
+ok-true 5 true
+ok-false nil false
+ub 11
+ub-empty nil false
+goroutine got 77
+main saw done 1
+sel-ok-true 8 true
+sel-ok-false nil false
+nobrace recv 3
+nobrace send
+nobrace send2
+c17 7
+c19 42

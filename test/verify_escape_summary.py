@@ -105,16 +105,16 @@ B01_REQUIRED = [
      "阶段 2「逐用例跑摘要」与阶段 4「摘要 vs 实测」**全部作废** —— "
      "没有它就没有「摘要」这一侧，阶段 4 的整个比对无从谈起",
      "不能。它是 B1 那条线的产物，本仓库里没有第二份"),
-    ("cover_check.cpp", "阶段 1",
-     "opcode 覆盖自检源码（核对摘要表有没有漏登记 opcode）",
-     "阶段 1 作废。**这一条最危险**：摘要表漏登记 opcode 时，覆盖自检是"
-     "唯一的拦截点，跳过它等于拿着一张可能有漏的表去算一致率",
-     "不能。同上"),
-    ("probe_dump.cpp", "阶段 4",
-     "插桩版 runner 的 main（调用镜像里的 main_probed 并打印 SURVIVED）",
-     "阶段 4 作废，**「插桩没改语义」这条校验也不存在了** —— "
-     "而那正是本脚本判定探针数据可不可信的前提",
-     "不能。同上"),
+    # cover_check.cpp 不再列在这里：2026-11-04 起由本脚本**自己生成**
+    # （见 COVER_CHECK_SRC）。原来那份是 2026-10-01 的手写草稿，里面
+    # 抄死的 opcode 清单会随 Opcode.hpp 演进漂移 —— 实测它引用了早已删除的
+    # OP_ADD_FLOAT / OP_SUB_FLOAT / OP_MUL_FLOAT，直接编译失败。
+    # 现在只调用 EscapeSummary.hpp 自己的 uncoveredOpcodes()，不抄任何清单。
+    # probe_dump.cpp 也不再列在这里：2026-11-04 起由本脚本生成（PROBE_DUMP_SRC）。
+    # 原来那份是 B1 的旧草稿，只打印 3 个数（total/anyAlive/maxDepth），
+    # 而本脚本从「实参判据」改版后需要第 3 列 argOut（4 个数）。
+    # 旧产物与解析器对不上时，run_probe 一律返回 None —— 症状是
+    # 「argOut = 无数据」，看起来像探针坏了，其实是**格式漂移**。
     ("EkoEscapeProbe.hpp", "阶段 4",
      "探针状态单一事实源（noteAlloc / noteEnter / noteExit + 口径段注释）",
      "阶段 4 作废。缺它就**不能重新插桩**；已编好的 probe_dump.exe 仍可用"
@@ -128,6 +128,58 @@ B01_REQUIRED = [
      "这一列上输出完全一样",
      "能。十几行 .eko，见本文件阶段 4a 的注释里描述的三条性质"),
 ]
+
+
+# 阶段 1 的自检源码：**由本脚本生成**，不依赖 build/ 里的历史草稿。
+# 只打印一行 kRealOpcodeCount=<n>（build_cover_check 要读）并调用
+# EscapeSummary.hpp 的 uncoveredOpcodes() 做真正的覆盖判定。
+COVER_CHECK_SRC = r'''// 由 test/verify_escape_summary.py 生成 —— 不要手改。
+// 目的：核对 EscapeSummary 的 opcode 摘要表有没有漏登记。
+// 不抄 opcode 清单：清单漂移过一次（引用了已删除的 OP_ADD_FLOAT 等），
+// 唯一权威是 EscapeSummary.hpp 的 kExplicit + uncoveredOpcodes()。
+#include "compiler/EscapeSummary.hpp"
+#include <cstdio>
+#include <vector>
+
+int main() {
+    eko::escape::EscapeAnalyzer a;
+    std::vector<int> missing = a.uncoveredOpcodes();
+    std::printf("kRealOpcodeCount=%d\n", eko::escape::kRealOpcodeCount);
+    if (!missing.empty()) {
+        std::printf("FAIL: %zu 个真实 opcode 未在摘要表登记:",
+                    missing.size());
+        for (int v : missing) std::printf(" 0x%02X", v);
+        std::printf("\n");
+        return 1;
+    }
+    std::printf("PASS 所有真实 opcode 都有显式摘要\n");
+    return 0;
+}
+'''
+
+# 插桩版 runner 的 main：**由本脚本生成**（原因见 B01_REQUIRED 的注释）。
+# 格式必须与 run_probe 的 SURVIVED_RE 完全一致：
+#   SURVIVED <总分配> <anyAlive> <argOut> <最大分配栈深>
+PROBE_DUMP_SRC = r'''// 由 test/verify_escape_summary.py 生成 —— 不要手改。
+// 跑插桩版 main_probed()，退出前打印一行探针统计。
+// 第 3 个数 argOut 是主判定列（实参被带出被调帧的次数）。
+#include <cstdio>
+
+#include "core/EkoEscapeProbe.hpp"
+
+int main_probed(int argc, char** argv);
+
+int main(int argc, char** argv) {
+    const int rc = main_probed(argc, argv);
+    std::printf("SURVIVED %zu %zu %zu %d\n",
+                eko_probe::allocs().size(),
+                eko_probe::survivedCount(),
+                eko_probe::argOutCount(),
+                eko_probe::maxAllocDepth());
+    std::fflush(stdout);
+    return rc;
+}
+'''
 
 
 # 阶段 -> 该阶段真正需要的文件。**从 B01_REQUIRED 推导，不重复维护一份** ——
@@ -391,7 +443,10 @@ def build_summary_tool():
 def build_cover_check():
     exe = os.path.join(WORK, "cover_check.exe")
     src = os.path.join(WORK, "cover_check.cpp")
-    require_b01(["cover_check.cpp"])
+    os.makedirs(WORK, exist_ok=True)
+    # 每次重建都覆盖：源码由本脚本拥有，不该出现「磁盘上是旧版本」这种情况。
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(COVER_CHECK_SRC)
     r = run([GXX, "-std=c++17", "-O1", "-Iinterpreter", "-o", exe, src], cwd=ROOT)
     if r.returncode != 0:
         fail("cover_check.cpp 编译失败:\n" + r.stderr[:3000])
@@ -614,39 +669,18 @@ def instrument(mirror_interp):
     vh = os.path.join(mirror_interp, "vm", "VMOptimized.hpp")
     vsrc = read(vh)
     if PROBE_MARK not in vsrc:
-        # 三处出帧点靠「缩进 + 实参名」区分（leaveFrameBase 全文共 3 次调用）。
-        #
-        # 必须用 **行锚定** 的正则，不能用 str.count/substr：
-        # 16 空格那行里**包含**12 空格那行作为子串，裸 count 会把 2 当成 2 处命中，
-        # 就会误判「找不到唯一锚点」。踩过。
-        #   12 空格 + f.caller_reg_base     -> 用户函数带 defer 的首次出帧，用 ret
-        #   16 空格 + f.caller_reg_base     -> defer 帧出帧，用 done.ret
-        #    8 空格 + frame.caller_reg_base -> 普通返回，用 ret
-        #
         # globals 是 VM 的成员（`std::unordered_map<std::string, Value>`，
         # VMOptimized.hpp L101），不是 EkoTask 的，所以探针函数收不到它。
         # 在调用现场先把全局表里的对象指针收进一个局部 vector 再传进去。
         # 用 EKOG_ 这个前缀名，避免和插桩文件里的其它标识符撞名。
-        # 末尾的 `}` 不能少：第一版漏了它，插进去的是一个**没闭合**的作用域，
-        # 于是整个 runTask 的大括号配平被破坏，编译器报出一串
-        # "expected '}' at end of input" / "a function-definition is not allowed here"
-        # 之类与真正病因毫无关系的错误（首个真实报错落在 wakeChannelWaiter，
-        # 差点让人去查 channel 代码）。
-        # `globals` 是 VMOptimized 的**非静态**成员（L101），所以要通过 `this->`
-        # 才能在 runTask（另一个成员函数）里指到它；写成裸 `globals` 会被当成
-        # 局部量，报 "'ekog_kv' was not declared in this scope"。
-        # （对照 L59-62：registers / frames / call_stack 是宏，
-        #   展开成 cur->xxx，所以那几处写裸名字反而是对的。）
         #
-        # ## 为什么拆成 OPEN / CLOSE 两半（踩过两次）
-        #
-        # 1) 少了 CLOSE：插进去的是**没闭合**的作用域，整个 runTask 的大括号配平
-        #    被破坏，编译器报出一串 "expected '}' at end of input" /
-        #    "a function-definition is not allowed here"，而首个报错落在
-        #    wakeChannelWaiter（L2094），跟真实病因毫无关系，差点去查 channel 代码。
-        # 2) 分成两行（`{...}` 一行、调用另起一行）：ekog_ 的作用域在调用行之前
-        #    就结束了，报 "'ekog_' was not declared in this scope"。
-        #
+        # 为什么拆成 OPEN / CLOSE 两半（踩过两次）：
+        # 1) 少了 CLOSE：插进去的是**没闭合**的作用域，整个 runTask 的大括号
+        #    配平被破坏，编译器报出一串 "expected '}' at end of input" /
+        #    "a function-definition is not allowed here"，首个报错落在
+        #    wakeChannelWaiter，跟真实病因毫无关系。
+        # 2) 分成两行：ekog_ 的作用域在调用行之前就结束了，报
+        #    "'ekog_' was not declared in this scope"。
         # 所以插桩文本固定是「OPEN + 调用 + CLOSE」同一行，不允许拆开。
         GATHER_OPEN = ("{ std::vector<const void*> ekog_;"
                        " ekog_.reserve(this->globals.size());"
@@ -658,18 +692,40 @@ def instrument(mirror_interp):
         # 顺序反了的话 `}` 会被 `//` 注释吃掉（踩过，编译器报的是
         # "expected '}' at end of input" 指向 class 开头，真病因在这里）。
         GATHER_CLOSE = " }  // EKO_ESCAPE_PROBE_V1"
+        # 三处出帧点靠「缩进 + 实参名 + **上下文标记**」定位。
+        #
+        # 2026-11-04 为什么必须加上下文标记：try/catch 与 panic 展开又引入了
+        # 几个 `leaveFrameBase(f.caller_reg_base)` 调用点（试过 6 处），
+        # 只按缩进匹配会得到 2 个 12 空格命中，直接判「锚点不唯一」。
+        # 现在每处再要求窗口内出现一条**只属于它**的邻近文本。
+        #
+        # must_near 在「该行前后 window 行」里找；window 取 3 时实际是
+        # 「紧邻的下一行」，适合 `from_defer_call = true;` 这种紧跟其后的标记。
         sites = [
-            (12, "f", "ret", "用户函数带 defer 的首次出帧"),
-            (16, "f", "done.ret", "defer 帧出帧"),
-            (8, "frame", "ret", "普通返回"),
+            (12, "f", "ret", "用户函数带 defer 的首次出帧",
+             "from_defer_call = true;", 3),
+            (16, "f", "done.ret", "defer 帧出帧",
+             "eko::PendingDeferReturn done = std::move(pd);", 25),
+            (8, "frame", "ret", "普通返回", None, 0),
         ]
-        for indent, arg, retvar, what in sites:
-            pat = re.compile(r"(?m)^ {%d}cur->leaveFrameBase\(%s\.caller_reg_base\);$"
+        for indent, arg, retvar, what, near, window in sites:
+            pat = re.compile(r"^ {%d}cur->leaveFrameBase\(%s\.caller_reg_base\);$"
                              % (indent, arg))
-            hits = len(pat.findall(vsrc))
-            if hits != 1:
+            lines = vsrc.split("\n")
+            hits = []
+            for i, line in enumerate(lines):
+                if not pat.match(line):
+                    continue
+                if near:
+                    lo = max(0, i - window)
+                    hi = min(len(lines), i + window + 1)
+                    if near not in "\n".join(lines[lo:hi]):
+                        continue
+                hits.append(i)
+            if len(hits) != 1:
                 env_problem("VMOptimized.hpp 里 %d 空格 + %s.caller_reg_base 的出帧点"
-                            "出现 %d 次（预期 1）—— %s" % (indent, arg, hits, what))
+                            "匹配到 %d 处（预期 1）—— %s（定位标记: %r）"
+                            % (indent, arg, len(hits), what, near))
             pad = " " * indent
             # 一律显式拼接，不用 `%` 格式化。`%` 优先级高于 `+`，
             # 整个拼接式会被当成格式串，遇到retvar 之外的 `%` 就报
@@ -680,29 +736,32 @@ def instrument(mirror_interp):
             # class 开头，因为 class 一直没能闭合），而真正病因在这里。
             call = ("cur->eko_noteFrameExit(" + retvar
                     + ", ekog_.data(), ekog_.size());")
-            vsrc = pat.sub(
-                lambda m: (m.group(0) + "\n" + pad
-                           + GATHER_OPEN + " " + call + GATHER_CLOSE),
-                vsrc, count=1)
+            i = hits[0]
+            lines[i] = (lines[i] + "\n" + pad
+                        + GATHER_OPEN + " " + call + GATHER_CLOSE)
+            vsrc = "\n".join(lines)
         _write(vh, vsrc)
         log("  instrumented VMOptimized.hpp (%d frame-exit sites)" % len(sites))
 
-        # ---- 3c. VMOptimized.hpp：4 个 OP_CALL 现场各加一行，实参起点在那里才算得出 ----
+        # ---- 3c. VMOptimized.hpp：每个建帧现场加一行，实参起点在那里才算得出 ----
         vsrc = read(vh)
         if "eko_noteFrameArgs" not in vsrc:
-            # enterFrame 拿不到 argc；实参起点是在 OP_CALL 现场算出来的
+            # enterFrame 拿不到 argc；实参起点是在建帧现场算出来的
             # （`frame.frame_pointer = call_stack.size() - argc`），
-            # 所以必须在这 4 行之后各插一行调用。
+            # 所以必须在这几行之后各插一行调用。
             #
-            # 缩进有 4 种（12/12/20/4），其中 12 空格那两处**文本完全相同**，
-            # 所以用行锚定正则 + 全量替换，而不是「找唯一一处」。
+            # 2026-11-04：方法调用 / 模块调用被重构成了共享的 `enterFunction()`，
+            # 现场从 4 处（缩进 12/12/20/4）减到 3 处（12/12/4）—— 20 空格那处
+            # 已经并进 enterFunction（缩进 4）。3 处覆盖：OP_CALL、OP_CALL_VALUE、
+            # enterFunction（方法 / 模块 / 其余走共享建帧的调用）。
+            # 12 空格那两处**文本完全相同**，所以用行锚定正则 + 全量替换。
             # 少插一处的后果是：该次调用的实参没被记录 -> 探针看不见这次逃逸 ->
             # 又是「漏判看起来像一致」，正是最要避免的方向。所以插入数必须核对。
             pat = re.compile(r"(?m)^([ \t]*)frame\.frame_pointer = call_stack\.size\(\) - argc;$")
             hits = len(pat.findall(vsrc))
-            if hits != 4:
+            if hits != 3:
                 env_problem("VMOptimized.hpp 里 `frame_pointer = call_stack.size() - argc` "
-                            "出现 %d 次（预期 4）—— 实参记录会漏，插桩方案失效" % hits)
+                            "出现 %d 次（预期 3）—— 实参记录会漏，插桩方案失效" % hits)
             # 注意：这里**不能**用 `%` 拼接收到的文本。GATHER 里有 `std::vector`
             # 之类不含 % 的内容还好，但 frame_pointer 那几行一旦带上百分号
             # （比如寄存器名），`%` 格式化就会报
@@ -744,7 +803,11 @@ def build_instrumented_vm(mirror_interp):
     """
     exe = os.path.join(WORK, "probe_dump.exe")
     src = os.path.join(WORK, "probe_dump.cpp")
-    require_b01(["probe_dump.cpp", "EkoEscapeProbe.hpp"])
+    require_b01(["EkoEscapeProbe.hpp"])
+    # 源码由本脚本生成：旧草稿只打印 3 个数，缺少 argOut 列（见 B01_REQUIRED 注释）。
+    os.makedirs(WORK, exist_ok=True)
+    with open(src, "w", encoding="utf-8", newline="\n") as fh:
+        fh.write(PROBE_DUMP_SRC)
     # -lws2_32 不是可选的：interpreter/main.cpp 的 netListen / netDial 直接调
     # winsock2，缺了就是一批 `undefined reference to __imp_WSAStartup`。
     # 依据 doc/build-freshness-report.md L30（记录了 build.bat 缺这个标志的历史问题）

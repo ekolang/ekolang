@@ -1,0 +1,22 @@
+// 引用计数回收的压力探针：容器与字符串反复创建/丢弃，峰值内存应保持平稳。
+// 用来验证 native 的 rc 回收不是「只在短程序里看起来对」。
+var i = 0
+var total = 0
+while (i < 100000) {
+    a := [i, i + 1, i + 2]
+    m := {"k": a, "n": i}
+    s := "prefix-" + string(i) + "-suffix"
+    total = total + len(m) + len(s) + a[0]
+    i = i + 1
+}
+print(total)
+
+// 环：引用计数回收不了，这里只要求不崩、数值正确（泄漏是已知限制）
+var j = 0
+while (j < 20000) {
+    c := []
+    c = append(c, j)
+    c[0] = c
+    j = j + 1
+}
+print("cycle done")

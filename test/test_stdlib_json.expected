@@ -1,0 +1,21 @@
+eko
+[1, 2, 3.5]
+1
+3.5
+true
+nil
+3
+{"name":"eko","nothing":null,"nums":[1,2,3.5],"ok":true}
+eko 3 true
+{"name":"eko","nothing":null,"nums":[1,2,3.5],"ok":true}
+{"a":1,"b":2}
+[1,"two",null,true]
+42
+2.0
+0.1
+"quote \" backslash \\ line\nend"
+null
+true
+2.5 false nil
+[1,2.5,"x",false,null]
+0 0
