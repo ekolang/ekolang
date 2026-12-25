@@ -1,0 +1,5 @@
+// 泛型函数调用 arity 错误必须在编译期报错
+func pair<T, U>(a: T, b: U): T {
+    return a;
+}
+print(pair(1));

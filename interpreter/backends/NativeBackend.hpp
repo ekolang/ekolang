@@ -200,16 +200,19 @@ public:
                 o << nb.nativeType(f->returnType) << " " << nb.cppFuncName(f->name) << "("
                   << nb.paramsCpp(*f, false) << ");\n";
             }
-            // 泛型函数单态化实例前向声明
+            // 泛型函数单态化实例前向声明（支持多类型参数与容器形参）
             for (const auto& gf : nb.genericFuncs) {
                 const std::string& name = gf.first;
                 ast::FuncStmt* f = gf.second;
                 auto bit = nb.genericBindings.find(name);
                 if (bit == nb.genericBindings.end() || f->typeParams.empty()) continue;
-                for (const auto& ty : bit->second) {
-                    std::string mono = name + "__" + monoTag(ty);
-                    nb.genericMonoName[name + "|" + ty] = mono;
-                    nb.activeTypeSubst = {{f->typeParams[0], ty}};
+                for (const auto& types : bit->second) {
+                    std::string mono = name + "__" + monoTag(types[0]);
+                    for (size_t k = 1; k < types.size(); ++k) mono += "_" + monoTag(types[k]);
+                    nb.genericMonoName[name + "|" + joinTypes(types)] = mono;
+                    nb.activeTypeSubst.clear();
+                    for (size_t k = 0; k < f->typeParams.size() && k < types.size(); ++k)
+                        nb.activeTypeSubst[f->typeParams[k]] = types[k];
                     nb.sigParams[mono].clear();
                     for (const auto& pt : f->paramTypes)
                         nb.sigParams[mono].push_back(nb.substType(pt));
@@ -256,13 +259,16 @@ public:
                 ast::FuncStmt* f = gf.second;
                 auto bit = nb.genericBindings.find(name);
                 if (bit == nb.genericBindings.end() || f->typeParams.empty()) continue;
-                for (const auto& ty : bit->second) {
-                    std::string mono = nb.genericMonoName[name + "|" + ty];
-                    nb.activeTypeSubst = {{f->typeParams[0], ty}};
+                for (const auto& types : bit->second) {
+                    std::string mono = nb.genericMonoName[name + "|" + joinTypes(types)];
+                    nb.activeTypeSubst.clear();
+                    for (size_t k = 0; k < f->typeParams.size() && k < types.size(); ++k)
+                        nb.activeTypeSubst[f->typeParams[k]] = types[k];
                     nb.selfClass.clear();
-                nb.localFuncs.clear();
+                    nb.localFuncs.clear();
                     nb.applyVarTypes(nb.inferVarTypes(f->body->statements));
                     nb.seedAnnotVars(f->body->statements);
+                    for (auto& av : nb.annotVars) av.second = nb.substType(av.second);
                     o << nb.emitFuncDef(*f, &mono, false);
                 }
             }
@@ -422,6 +428,92 @@ private:
         }
         return "";
     }
+
+    static std::string joinTypes(const std::vector<std::string>& types) {
+        std::string s;
+        for (size_t i = 0; i < types.size(); ++i) {
+            if (i) s += ",";
+            s += types[i];
+        }
+        return s;
+    }
+    static void bindGenericType(const std::string& tp, const std::string& ty,
+                                std::map<std::string, std::string>& subst) {
+        auto it = subst.find(tp);
+        if (it == subst.end()) subst[tp] = ty;
+        else if (it->second != ty)
+            throw std::runtime_error("generic type parameter '" + tp +
+                                     "' bound to conflicting types '" + it->second +
+                                     "' and '" + ty + "'");
+    }
+    // 按形参类型（支持 T、List<T>、Array<T,N>）推断本次调用的全部类型实参，并做跨实参一致性校验
+    std::vector<std::string> inferGenericBindings(
+            const ast::CallExpr& c, ast::FuncStmt* gf,
+            const std::map<std::string, std::string>& hints) const {
+        std::set<std::string> tps(gf->typeParams.begin(), gf->typeParams.end());
+        std::map<std::string, std::string> subst;
+        for (size_t i = 0; i < c.arguments.size(); ++i) {
+            std::string pt = i < gf->paramTypes.size() ? gf->paramTypes[i] : "";
+            if (pt.empty()) continue;
+            const ast::Expr* arg = c.arguments[i].get();
+            std::string pcKind, pcElem;
+            int pcLen = -1;
+            {
+                auto lt = pt.find('<'), gt = pt.rfind('>');
+                if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+                    pcKind = pt.substr(0, lt);
+                    std::string inner = pt.substr(lt + 1, gt - lt - 1);
+                    auto comma = inner.find(',');
+                    pcElem = comma == std::string::npos ? inner : inner.substr(0, comma);
+                    if (pcKind == "Array" && comma != std::string::npos) {
+                        try { pcLen = std::stoi(inner.substr(comma + 1)); } catch (...) {}
+                    }
+                }
+            }
+            if ((pcKind == "List" || pcKind == "Array") && tps.count(pcElem)) {
+                // 泛型容器形参：List<T> / Array<T,N>
+                std::string elemTy;
+                std::string at = inferArgType(arg, hints);
+                auto ac = eko_layout::parseContainer(at);
+                if (ac.valid && ac.kind == pcKind &&
+                    (pcKind != "Array" || (pcLen > 0 && ac.length == pcLen))) {
+                    elemTy = ac.elem;
+                } else if (auto* li = dynamic_cast<const ast::ListExpr*>(arg)) {
+                    // 列表字面量可直接初始化 List<T> / Array<T,N>
+                    for (auto& el : li->elements) {
+                        std::string t = inferArgType(el.get(), hints);
+                        if (t.empty()) continue;
+                        if (elemTy.empty()) elemTy = t;
+                        else if (elemTy != t)
+                            throw std::runtime_error("generic type parameter '" + pcElem +
+                                "' bound to conflicting types '" + elemTy + "' and '" + t + "'");
+                    }
+                } else {
+                    throw std::runtime_error("native backend: cannot infer generic container '" +
+                                             pt + "' from argument");
+                }
+                if (elemTy.empty())
+                    throw std::runtime_error("native backend: cannot infer element type for '" +
+                                             pt + "'");
+                bindGenericType(pcElem, elemTy, subst);
+            } else if (tps.count(pt)) {
+                std::string at = inferArgType(arg, hints);
+                if (at.empty())
+                    throw std::runtime_error("native backend: cannot infer generic type parameter '" +
+                                             pt + "'");
+                bindGenericType(pt, at, subst);
+            }
+        }
+        std::vector<std::string> order;
+        for (const auto& tp : gf->typeParams) {
+            auto it = subst.find(tp);
+            if (it == subst.end())
+                throw std::runtime_error("native backend: cannot infer generic type parameter '" +
+                                         tp + "'");
+            order.push_back(it->second);
+        }
+        return order;
+    }
     void collectVarTypeHints(const ast::Program* p,
                              std::map<std::string, std::string>& hints) const {
         if (!p) return;
@@ -512,20 +604,14 @@ private:
         if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
             if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
                 if (genericFuncs.count(ve->name) && !c->arguments.empty()) {
-                    ast::FuncStmt* gf = genericFuncs[ve->name];
-                    std::string tp = gf->typeParams.empty() ? "" : gf->typeParams[0];
-                    std::string firstTy;
-                    for (size_t i = 0; i < c->arguments.size(); ++i) {
-                        if (!tp.empty() && i < gf->paramTypes.size() && gf->paramTypes[i] != tp)
-                            continue;
-                        std::string at = inferArgType(c->arguments[i].get(), hints);
-                        if (at.empty()) continue;
-                        if (firstTy.empty()) firstTy = at;
-                        else if (at != firstTy)
-                            throw std::runtime_error("native backend: generic type parameter '" +
-                                tp + "' bound to conflicting types '" + firstTy + "' and '" + at + "'");
+                    try {
+                        auto types = inferGenericBindings(*c, genericFuncs[ve->name], hints);
+                        genericBindings[ve->name].insert(types);
+                    } catch (const std::runtime_error& ex) {
+                        // 实参冲突是确定性错误，必须报出；无法推断（如外层泛型 T）留到调用点单态化
+                        if (std::string(ex.what()).find("conflicting types") != std::string::npos)
+                            throw;
                     }
-                    if (!firstTy.empty()) genericBindings[ve->name].insert(firstTy);
                 }
             }
             for (auto& arg : c->arguments) collectGenericCallsExpr(arg.get(), hints);
@@ -594,7 +680,7 @@ private:
     }
     std::map<std::string, std::string> activeTypeSubst;
     std::map<std::string, ast::FuncStmt*> genericFuncs;
-    std::map<std::string, std::set<std::string>> genericBindings;
+    std::map<std::string, std::set<std::vector<std::string>>> genericBindings;
     std::map<std::string, std::string> genericMonoName;
     std::map<std::string, std::string> genericHints;
 
@@ -619,12 +705,18 @@ private:
         if (activeTypeSubst.empty()) return t;
         auto it = activeTypeSubst.find(t);
         if (it != activeTypeSubst.end()) return it->second;
-        auto c = eko_layout::parseContainer(t);
-        if (c.valid) {
-            auto cit = activeTypeSubst.find(c.elem);
+        // 支持含泛型参数的容器类型：List<T> / Array<T,N>（T 尚未实例化，parseContainer 会判 invalid）
+        auto lt = t.find('<');
+        auto gt = t.rfind('>');
+        if (lt != std::string::npos && gt != std::string::npos && gt > lt) {
+            std::string kind = t.substr(0, lt);
+            std::string inner = t.substr(lt + 1, gt - lt - 1);
+            auto comma = inner.find(',');
+            std::string elem = comma == std::string::npos ? inner : inner.substr(0, comma);
+            std::string tail = comma == std::string::npos ? "" : inner.substr(comma);
+            auto cit = activeTypeSubst.find(elem);
             if (cit != activeTypeSubst.end())
-                return (c.kind == "List" ? "List<" : "Array<") + cit->second +
-                       (c.kind == "Array" ? "," + std::to_string(c.length) : "") + ">";
+                return kind + "<" + cit->second + tail + ">";
         }
         return t;
     }
@@ -1560,8 +1652,8 @@ private:
         if (auto* c = dynamic_cast<const ast::CallExpr*>(&e)) {
             if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
                 if (genericFuncs.count(ve->name) && !c->arguments.empty()) {
-                    std::string ty = inferArgType(c->arguments[0].get(), genericHints);
-                    auto it = genericMonoName.find(ve->name + "|" + ty);
+                    auto types = inferGenericBindings(*c, genericFuncs[ve->name], genericHints);
+                    auto it = genericMonoName.find(ve->name + "|" + joinTypes(types));
                     if (it != genericMonoName.end()) {
                         const std::string& fn = it->second;
                         std::string args;

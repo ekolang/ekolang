@@ -1,0 +1,8 @@
+// 未调用的泛型函数不生成单态化实例，也不影响程序运行
+func unused<T>(x: T): T {
+    return x;
+}
+func unusedPair<T, U>(a: T, b: U): U {
+    return b;
+}
+print(123);

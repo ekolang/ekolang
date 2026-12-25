@@ -295,6 +295,21 @@ private:
         return target == TypeKind::FLOAT && src == TypeKind::INT;
     }
 
+    // 泛型容器形参占位（List<T> / Array<T,N>），T/U 为当前函数声明的类型参数
+    bool isGenericContainerPlaceholder(const std::string& tyName) const {
+        auto lt = tyName.find('<');
+        auto gt = tyName.rfind('>');
+        if (lt == std::string::npos || gt == std::string::npos || gt <= lt) return false;
+        std::string kind = tyName.substr(0, lt);
+        if (kind != "List" && kind != "Array") return false;
+        std::string inner = tyName.substr(lt + 1, gt - lt - 1);
+        auto comma = inner.find(',');
+        std::string elem = comma == std::string::npos ? inner : inner.substr(0, comma);
+        if (!current_scope) return false;
+        auto* sym = current_scope->find(elem);
+        return sym && sym->kind == SymbolKind::CLASS && sym->type == TypeKind::UNKNOWN;
+    }
+
     // 解析 ': Type' 标注；支持 P5 借用引用 '&'a [mut] Type'
     bool parseType(const std::vector<Token>& tokens, size_t& pos,
                    TypeKind& ty, std::string& cls,
@@ -342,6 +357,10 @@ private:
         else if (tt.text == "str" || tt.text == "string") ty = TypeKind::STRING;
         else if (tt.text == "any") ty = TypeKind::ANY;
         else if (eko_layout::parseContainer(tyName).valid) { ty = TypeKind::ARRAY; cls = tyName; }
+        else if (isGenericContainerPlaceholder(tyName)) {
+            ty = TypeKind::UNKNOWN; // 泛型容器形参占位，单态化实例校验
+            cls.clear();
+        }
         else if (current_scope && current_scope->find(tt.text) &&
                  current_scope->find(tt.text)->kind == SymbolKind::CLASS) {
             if (current_scope->find(tt.text)->type == TypeKind::UNKNOWN) {

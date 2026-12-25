@@ -1,0 +1,5 @@
+// 泛型容器形参：跨实参 T 的元素类型必须一致
+func firstOf<T>(xs: List<T>, ys: List<T>): T {
+    return xs[0];
+}
+print(firstOf([1, 2], [true, false]));

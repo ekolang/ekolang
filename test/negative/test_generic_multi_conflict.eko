@@ -1,0 +1,5 @@
+// 多类型参数 <T, U>：同一 T 的实参类型必须一致
+func pair<T, U>(a: T, b: T, c: U): U {
+    return c;
+}
+print(pair(1, true, "x"));

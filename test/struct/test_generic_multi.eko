@@ -1,0 +1,16 @@
+// 多类型参数 <T, U>：调用点按键 (函数, T, U) 单态化
+func pair<T, U>(a: T, b: U): T {
+    return a;
+}
+func second<T, U>(a: T, b: U): U {
+    return b;
+}
+func mix<T, U>(a: T, b: U): U {
+    var r: U = b;
+    return r;
+}
+
+print(pair(1, true));
+print(pair(3.5, "hi"));
+print(second(10, "ok"));
+print(mix(true, 42));

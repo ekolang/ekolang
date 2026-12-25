@@ -1,0 +1,1 @@
+generic type parameter 'T' bound to conflicting types 'int' and 'bool'

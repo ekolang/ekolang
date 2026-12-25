@@ -1,0 +1,22 @@
+// 泛型容器形参：List<T> / Array<T,N>，含字面量与标注变量
+func head<T>(xs: List<T>): T {
+    return xs[0];
+}
+func secondOf<T>(xs: List<T>): T {
+    return xs[1];
+}
+func sum4<T>(xs: Array<T, 4>): T {
+    var s: T = xs[0];
+    s = s + xs[1];
+    s = s + xs[2];
+    s = s + xs[3];
+    return s;
+}
+
+var xs: List<int> = [7, 8, 9];
+print(head(xs));
+print(secondOf(xs));
+print(head([1.5, 2.5]));
+var a: Array<int, 4> = [1, 2, 3, 4];
+print(sum4(a));
+print(sum4([10, 20, 30, 40]));
