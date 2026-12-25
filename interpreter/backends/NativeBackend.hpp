@@ -1739,6 +1739,25 @@ private:
         if (auto* es = dynamic_cast<const ast::ExprStmt*>(&s)) {
             if (auto* a = dynamic_cast<const ast::AssignExpr*>(es->expression.get()))
                 return t + emitAssign(*a) + ";\n";
+            // 语句位置 append(xs, v)：原地写回原 List（等价于 xs = append(xs, v)）
+            if (auto* c = dynamic_cast<const ast::CallExpr*>(es->expression.get())) {
+                if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                    if (ve->name == "append" && c->arguments.size() == 2) {
+                        if (auto* ov = dynamic_cast<const ast::VariableExpr*>(c->arguments[0].get())) {
+                            std::string obj = (ov->name == "this") ? "self" : ov->name;
+                            auto ait = annotVars.find(obj);
+                            if (ait != annotVars.end()) {
+                                auto ct = eko_layout::parseContainer(ait->second);
+                                if (ct.valid && ct.kind == "List")
+                                    return t + obj + ".push("
+                                           + scalarToNative(ct.elem,
+                                                            emitExprRaw(*c->arguments[1]))
+                                           + ");\n";
+                            }
+                        }
+                    }
+                }
+            }
             return t + emitExprVal(*es->expression) + ";\n";
         }
         if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(&s)) {
