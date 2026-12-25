@@ -31,12 +31,14 @@
 > 三个代码路径（A/B/C）互不依赖，可**并行**开工；D 为收口验收，待 A/B/C 落地后统一执行。
 
 ## struct 决策（受 T7A 影响，结论先行）
-**本次不引入 `struct` 关键字**。理由：map 字面量已能表达字段集（键值对 + 成员访问），且 `class` 是 struct 的超集；引入独立 struct 需同时改 词法/解析/语义/IR/VM/NativeBackend 六层，收益与 `class` 重叠。`interpreter/test_struct.cpp`（C++ 实验库）保持独立，不接入语言。
+> **已废止（2026-12-23 用户决策）**：下列「本次不引入 `struct` 关键字」仅为 T7 子任务在动态类型期的范围限定（原文出自 2f647bf init，限定「本次」），并非语言契约。用户现已明确引入 `struct` 值类型：值拷贝（含 `own` 字段时须显式 `move`），编译期字段偏移并内联进 `List<T>` / `Array<T,N>`；`class` 保持引用类型 + 单继承 + 虚表。本条旧结论作废，以静态类型路线 P0 起的新实现为准。
+
+~~**本次不引入 `struct` 关键字**。理由：map 字面量已能表达字段集（键值对 + 成员访问），且 `class` 是 struct 的超集；引入独立 struct 需同时改 词法/解析/语义/IR/VM/NativeBackend 六层，收益与 `class` 重叠。`interpreter/test_struct.cpp`（C++ 实验库）保持独立，不接入语言。~~
 
 ## 不建议本次做（跨所有子任务）
 - `new ClassName()` 实例化语法、构造函数/析构、继承（`class A : B`）。
 - 把 `SemanticAnalyzer` 重构为 AST 驱动（工程量大；token 流最小扩展即可）。
-- `struct` 关键字。
+- ~~`struct` 关键字~~（已废止，见上）。
 - 对象方法分派优化 / 方法表内联缓存（类方法可调用即可）。
 
 ## 涉及文件汇总
