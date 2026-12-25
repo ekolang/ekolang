@@ -598,6 +598,23 @@ private:
     std::map<std::string, std::string> genericMonoName;
     std::map<std::string, std::string> genericHints;
 
+    // ── 索引优化（P0）：同表达式重复下标 CSE + 循环归纳变量范围证明（BCE）──
+    struct LoopInduction {
+        std::string var;           // 归纳变量名（C++ 名）
+        long long constBound = -1; // 上界为编译期常量 N
+        std::string lenObj;        // 上界为 len(xs) 时的容器变量名
+    };
+    struct StaticIdxInfo {
+        std::string code;
+        EmitRes::Kind kind = EmitRes::VALUE;
+        std::string elemTy;
+        std::string key;     // 非空表示可参与 CSE
+        std::string objName; // 顶层容器变量名（用于 BCE）
+    };
+    const LoopInduction* loopInd = nullptr;
+    std::map<std::string, std::string> idxCse; // CSE key -> 临时变量名
+    int cseCounter = 0;
+
     std::string substType(const std::string& t) const {
         if (activeTypeSubst.empty()) return t;
         auto it = activeTypeSubst.find(t);
@@ -1249,6 +1266,215 @@ private:
                                       : "((" + wrapVal(r) + ").num)";
     }
 
+    // ── 索引优化：静态容器下标统一生成 + CSE + BCE ─────────────────────
+    static bool isPureIndexExpr(const ast::Expr* e) {
+        if (!e) return false;
+        if (dynamic_cast<const ast::LiteralExpr*>(e) ||
+            dynamic_cast<const ast::VariableExpr*>(e)) return true;
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return isPureIndexExpr(u->operand.get());
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+            return isPureIndexExpr(b->left.get()) && isPureIndexExpr(b->right.get());
+        return false;
+    }
+
+    static const ast::VariableExpr* asVarExpr(const ast::Expr* e) {
+        return dynamic_cast<const ast::VariableExpr*>(e);
+    }
+
+    // 尝试把 IndexExpr 编译为静态容器下标；成功返回 true 并填 out。
+    // 所有静态容器读下标（变量 / struct 字段容器）都经由此处，保证 CSE 与 BCE 一致。
+    bool tryStaticIndex(const ast::IndexExpr& idx, StaticIdxInfo& out) {
+        eko_layout::ContainerType c;
+        std::string objCode, objName;
+        if (auto* mem = dynamic_cast<const ast::MemberExpr*>(idx.object.get())) {
+            std::string cls = classOfExpr(mem->object.get());
+            if (structNames.count(cls)) {
+                auto fit = structFieldType[cls].find(mem->member);
+                if (fit == structFieldType[cls].end()) return false;
+                c = eko_layout::parseContainer(fit->second);
+                if (!c.valid) return false;
+                objCode = directStructField(*mem->object, cls, mem->member).code;
+                objName.clear(); // 成员容器不做 BCE（别名分析保守）
+            }
+        } else if (auto* ov = asVarExpr(idx.object.get())) {
+            objName = (ov->name == "this") ? "self" : ov->name;
+            auto ait = annotVars.find(objName);
+            if (ait == annotVars.end()) return false;
+            c = eko_layout::parseContainer(ait->second);
+            if (!c.valid) return false;
+            objCode = objName;
+        }
+        if (!c.valid) return false;
+
+        std::string i = vecIdxExpr(idx.index.get());
+        out.kind = kindOf(c.elem);
+        out.elemTy = c.elem;
+        out.objName = objName;
+        out.key.clear();
+
+        // 循环归纳变量范围证明：0 <= i < N 已由循环头保证，消除冗余检查
+        bool bce = false;
+        if (loopInd) {
+            if (auto* iv = asVarExpr(idx.index.get())) {
+                std::string ivName = (iv->name == "this") ? "self" : iv->name;
+                if (ivName == loopInd->var) {
+                    if (c.kind == "Array" && loopInd->constBound == c.length) bce = true;
+                    if (c.kind == "List" && !loopInd->lenObj.empty() &&
+                        loopInd->lenObj == objName) bce = true;
+                }
+            }
+        }
+        if (bce) {
+            out.code = objCode + (c.kind == "Array" ? ".data[(size_t)" : ".ptr.get()[(size_t)")
+                       + i + "]";
+            if (isPureIndexExpr(idx.index.get())) out.key = objCode + "#" + i;
+            return true;
+        }
+
+        if (c.kind == "Array") {
+            if (auto* li = dynamic_cast<const ast::LiteralExpr*>(idx.index.get()))
+                if (li->type == ast::LiteralExpr::Type::INT) {
+                    int k = std::stoi(li->value);
+                    if (k >= 0 && k < c.length) {
+                        out.code = objCode + ".data[" + std::to_string(k) + "]";
+                        return true;
+                    }
+                }
+            out.code = "((long long)" + i + " >= 0 && (long long)" + i + " < " +
+                       std::to_string(c.length) + " ? " + objCode + ".data[(size_t)" + i +
+                       "] : " + scalarDefault(c.elem) + ")";
+        } else {
+            out.code = "((long long)" + i + " >= 0 && (long long)" + i + " < (long long)" +
+                       objCode + ".len ? " + objCode + ".ptr.get()[(size_t)" + i +
+                       "] : " + scalarDefault(c.elem) + ")";
+        }
+        if (isPureIndexExpr(idx.index.get())) out.key = objCode + "#" + i;
+        return true;
+    }
+
+    // 收集写目标子树中出现的下标 key：这些 key 禁止参与 CSE（避免把写目标替成 const 副本）
+    void collectWriteTargetKeys(const ast::Expr* e, std::set<std::string>& blocked) {
+        if (!e) return;
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            StaticIdxInfo info;
+            if (tryStaticIndex(*ix, info) && !info.key.empty()) blocked.insert(info.key);
+            collectWriteTargetKeys(ix->object.get(), blocked);
+            collectWriteTargetKeys(ix->index.get(), blocked);
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::MemberExpr*>(e)) {
+            collectWriteTargetKeys(m->object.get(), blocked); return;
+        }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            collectWriteTargetKeys(u->operand.get(), blocked); return;
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            collectWriteTargetKeys(b->left.get(), blocked);
+            collectWriteTargetKeys(b->right.get(), blocked); return;
+        }
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) {
+            collectWriteTargetKeys(a->target.get(), blocked);
+            collectWriteTargetKeys(a->value.get(), blocked); return;
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            for (auto& arg : c->arguments) collectWriteTargetKeys(arg.get(), blocked);
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e)) {
+            collectWriteTargetKeys(t->thenE.get(), blocked);
+            collectWriteTargetKeys(t->elseE.get(), blocked); return;
+        }
+        if (auto* li = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (auto& el : li->elements) collectWriteTargetKeys(el.get(), blocked);
+            return;
+        }
+        if (auto* mp = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (auto& kv : mp->entries) {
+                collectWriteTargetKeys(kv.first.get(), blocked);
+                collectWriteTargetKeys(kv.second.get(), blocked);
+            }
+        }
+    }
+
+    void scanCseExpr(const ast::Expr* e,
+                     std::map<std::string, std::pair<int, StaticIdxInfo>>& found,
+                     std::set<std::string>& blocked, bool inTarget) {
+        if (!e) return;
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) {
+            collectWriteTargetKeys(a->target.get(), blocked);
+            scanCseExpr(a->target.get(), found, blocked, true);
+            scanCseExpr(a->value.get(), found, blocked, false);
+            return;
+        }
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) {
+            if (!inTarget) {
+                StaticIdxInfo info;
+                if (tryStaticIndex(*ix, info) && !info.key.empty() && !blocked.count(info.key)) {
+                    auto& slot = found[info.key];
+                    slot.first++;
+                    slot.second = info;
+                }
+            }
+            scanCseExpr(ix->object.get(), found, blocked, inTarget);
+            scanCseExpr(ix->index.get(), found, blocked, inTarget);
+            return;
+        }
+        if (auto* m = dynamic_cast<const ast::MemberExpr*>(e)) {
+            scanCseExpr(m->object.get(), found, blocked, inTarget); return;
+        }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            scanCseExpr(u->operand.get(), found, blocked, inTarget); return;
+        }
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            scanCseExpr(b->left.get(), found, blocked, inTarget);
+            scanCseExpr(b->right.get(), found, blocked, inTarget); return;
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            scanCseExpr(c->callee.get(), found, blocked, inTarget);
+            for (auto& arg : c->arguments) scanCseExpr(arg.get(), found, blocked, inTarget);
+            return;
+        }
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e)) {
+            scanCseExpr(t->cond.get(), found, blocked, inTarget);
+            scanCseExpr(t->thenE.get(), found, blocked, inTarget);
+            scanCseExpr(t->elseE.get(), found, blocked, inTarget); return;
+        }
+        if (auto* li = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (auto& el : li->elements) scanCseExpr(el.get(), found, blocked, inTarget);
+            return;
+        }
+        if (auto* mp = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (auto& kv : mp->entries) {
+                scanCseExpr(kv.first.get(), found, blocked, inTarget);
+                scanCseExpr(kv.second.get(), found, blocked, inTarget);
+            }
+        }
+    }
+
+    // 单次表达式求值作用域：把出现 >=2 次的纯读下标提升为 const 临时变量
+    struct CseScope {
+        NativeBackend& nb;
+        std::map<std::string, std::string> saved;
+        CseScope(NativeBackend& backend, const ast::Expr* e, int ind, std::string& preamble)
+            : nb(backend), saved(backend.idxCse) {
+            nb.idxCse.clear();
+            std::map<std::string, std::pair<int, StaticIdxInfo>> found;
+            std::set<std::string> blocked;
+            nb.scanCseExpr(e, found, blocked, false);
+            std::ostringstream o;
+            for (auto& kv : found) {
+                if (kv.second.first < 2 || blocked.count(kv.first)) continue;
+                std::string var = "__cse" + std::to_string(++nb.cseCounter);
+                o << I(ind) << "const " << nb.nativeType(kv.second.second.elemTy) << " " << var
+                  << " = " << kv.second.second.code << ";\n";
+                nb.idxCse[kv.first] = var;
+            }
+            preamble = o.str();
+        }
+        ~CseScope() { nb.idxCse = saved; }
+    };
+
     std::map<std::string, VarType> inferVarTypes(const std::vector<ast::Stmt*>& stmts) const {
         std::vector<std::pair<std::string, const ast::Expr*>> defs;
         std::set<std::string> candidates;
@@ -1463,53 +1689,16 @@ private:
             return { code, resKind };
         }
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(&e)) {
-            if (auto* mem = dynamic_cast<const ast::MemberExpr*>(idx->object.get())) {
-                std::string cls = classOfExpr(mem->object.get());
-                if (structNames.count(cls)) {
-                    std::string ft = structFieldType[cls][mem->member];
-                    auto c = eko_layout::parseContainer(ft);
-                    if (c.valid) {
-                        EmitRes obj = directStructField(*mem->object, cls, mem->member);
-                        std::string i = vecIdxExpr(idx->index.get());
-                        std::string val = c.kind == "Array"
-                            ? "((long long)" + i + " >= 0 && (long long)" + i + " < " +
-                              std::to_string(c.length) + " ? " + obj.code +
-                              ".data[(size_t)" + i + "] : " + scalarDefault(c.elem) + ")"
-                            : "((long long)" + i + " >= 0 && (long long)" + i + " < (long long)" +
-                              obj.code + ".len ? " + obj.code + ".ptr.get()[(size_t)" + i +
-                              "] : " + scalarDefault(c.elem) + ")";
-                        return { val, kindOf(c.elem) };
-                    }
+            StaticIdxInfo sinfo;
+            if (tryStaticIndex(*idx, sinfo)) {
+                if (!sinfo.key.empty()) {
+                    auto cit = idxCse.find(sinfo.key);
+                    if (cit != idxCse.end()) return { cit->second, sinfo.kind };
                 }
+                return { sinfo.code, sinfo.kind };
             }
-            if (auto* ov = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
+            if (auto* ov = asVarExpr(idx->object.get())) {
                 std::string obj = (ov->name == "this") ? "self" : ov->name;
-                auto ait = annotVars.find(obj);
-                if (ait != annotVars.end() && eko_layout::parseContainer(ait->second).valid) {
-                    auto c = eko_layout::parseContainer(ait->second);
-                    std::string i = vecIdxExpr(idx->index.get());
-                    std::string val;
-                    if (c.kind == "Array") {
-                        bool direct = false;
-                        if (auto* li = dynamic_cast<const ast::LiteralExpr*>(idx->index.get()))
-                            if (li->type == ast::LiteralExpr::Type::INT) {
-                                int k = std::stoi(li->value);
-                                if (k >= 0 && k < c.length) {
-                                    val = obj + ".data[" + std::to_string(k) + "]";
-                                    direct = true;
-                                }
-                            }
-                        if (!direct)
-                            val = "((long long)" + i + " >= 0 && (long long)" + i + " < " +
-                                  std::to_string(c.length) + " ? " + obj + ".data[(size_t)" + i +
-                                  "] : " + scalarDefault(c.elem) + ")";
-                    } else {
-                        val = "((long long)" + i + " >= 0 && (long long)" + i + " < (long long)" +
-                              obj + ".len ? " + obj + ".ptr.get()[(size_t)" + i + "] : " +
-                              scalarDefault(c.elem) + ")";
-                    }
-                    return { val, kindOf(c.elem) };
-                }
                 auto vit = varTypes.find(obj);
                 if (vit != varTypes.end() && vit->second.k == VarType::ARR) {
                     std::string i = vecIdxExpr(idx->index.get());
@@ -1690,6 +1879,155 @@ private:
         throw std::runtime_error("native backend: 仅支持对简单变量 / 索引 / 成员的赋值");
     }
 
+    // 保守检查：循环体内不得改写归纳变量，也不得通过别名/传参改变 len(guardObj)
+    static std::string cppVarName(const ast::VariableExpr* v) {
+        return (v->name == "this") ? "self" : v->name;
+    }
+    bool exprWritesVar(const ast::Expr* e, const std::string& var) const {
+        if (!e) return false;
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e)) return cppVarName(v) == var;
+        if (auto* m = dynamic_cast<const ast::MemberExpr*>(e)) return exprWritesVar(m->object.get(), var);
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e)) return exprWritesVar(ix->object.get(), var);
+        return false;
+    }
+    bool loopExprSafe(const ast::Expr* e, const std::string& var,
+                      const std::string& guardObj, bool allowGuardObj = false) const {
+        if (!e) return true;
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e)) {
+            std::string n = cppVarName(v);
+            if (n == guardObj && !allowGuardObj) return false;
+            return true;
+        }
+        if (auto* ix = dynamic_cast<const ast::IndexExpr*>(e))
+            return loopExprSafe(ix->object.get(), var, guardObj, true) &&
+                   loopExprSafe(ix->index.get(), var, guardObj, false);
+        if (auto* m = dynamic_cast<const ast::MemberExpr*>(e))
+            return loopExprSafe(m->object.get(), var, guardObj, true);
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return loopExprSafe(u->operand.get(), var, guardObj, allowGuardObj);
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e))
+            return loopExprSafe(b->left.get(), var, guardObj, allowGuardObj) &&
+                   loopExprSafe(b->right.get(), var, guardObj, allowGuardObj);
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) {
+            if (exprWritesVar(a->target.get(), var)) return false;
+            return loopExprSafe(a->target.get(), var, guardObj, false) &&
+                   loopExprSafe(a->value.get(), var, guardObj, false);
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (!loopExprSafe(c->callee.get(), var, guardObj, false)) return false;
+            for (auto& arg : c->arguments)
+                if (!loopExprSafe(arg.get(), var, guardObj, false)) return false;
+            return true;
+        }
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e))
+            return loopExprSafe(t->cond.get(), var, guardObj, allowGuardObj) &&
+                   loopExprSafe(t->thenE.get(), var, guardObj, allowGuardObj) &&
+                   loopExprSafe(t->elseE.get(), var, guardObj, allowGuardObj);
+        if (auto* li = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (auto& el : li->elements)
+                if (!loopExprSafe(el.get(), var, guardObj, false)) return false;
+            return true;
+        }
+        if (auto* mp = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (auto& kv : mp->entries)
+                if (!loopExprSafe(kv.first.get(), var, guardObj, false) ||
+                    !loopExprSafe(kv.second.get(), var, guardObj, false)) return false;
+            return true;
+        }
+        return true;
+    }
+    bool loopStmtSafe(const ast::Stmt* s, const std::string& var,
+                      const std::string& guardObj) const {
+        if (!s) return true;
+        if (dynamic_cast<const ast::FuncStmt*>(s)) return false; // 嵌套函数可能捕获并改写容器
+        if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& st : b->statements)
+                if (!loopStmtSafe(st.get(), var, guardObj)) return false;
+            return true;
+        }
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s))
+            return loopExprSafe(v->initializer.get(), var, guardObj, false);
+        if (auto* es = dynamic_cast<const ast::ExprStmt*>(s))
+            return loopExprSafe(es->expression.get(), var, guardObj, false);
+        if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(s)) {
+            for (auto& a : cs->arguments)
+                if (!loopExprSafe(a.get(), var, guardObj, false)) return false;
+            return true;
+        }
+        if (auto* i = dynamic_cast<const ast::IfStmt*>(s))
+            return loopExprSafe(i->condition.get(), var, guardObj, false) &&
+                   loopStmtSafe(i->thenBranch.get(), var, guardObj) &&
+                   loopStmtSafe(i->elseBranch.get(), var, guardObj);
+        if (auto* w = dynamic_cast<const ast::WhileStmt*>(s))
+            return loopExprSafe(w->condition.get(), var, guardObj, false) &&
+                   loopStmtSafe(w->body.get(), var, guardObj);
+        if (auto* f = dynamic_cast<const ast::ForStmt*>(s))
+            return loopStmtSafe(f->initializer.get(), var, guardObj) &&
+                   loopExprSafe(f->condition.get(), var, guardObj, false) &&
+                   loopExprSafe(f->increment.get(), var, guardObj, false) &&
+                   loopStmtSafe(f->body.get(), var, guardObj);
+        if (auto* r = dynamic_cast<const ast::ReturnStmt*>(s))
+            return loopExprSafe(r->value.get(), var, guardObj, false);
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(s)) {
+            if (!loopExprSafe(sw->discriminant.get(), var, guardObj, false)) return false;
+            for (auto& cl : sw->cases) {
+                if (!loopExprSafe(cl.value.get(), var, guardObj, false)) return false;
+                if (!loopStmtSafe(cl.body.get(), var, guardObj)) return false;
+            }
+            return true;
+        }
+        return true; // break / continue / import 等
+    }
+
+    // 识别 for (var i: int = 0; i < N; i = i + 1)，N 为常量或 len(xs)
+    LoopInduction analyzeLoopInduction(const ast::ForStmt& f) const {
+        LoopInduction none;
+        auto* init = dynamic_cast<const ast::VarStmt*>(f.initializer.get());
+        if (!init || init->isConst || !init->initializer) return none;
+        auto* z = dynamic_cast<const ast::LiteralExpr*>(init->initializer.get());
+        if (!z || z->type != ast::LiteralExpr::Type::INT || z->value != "0") return none;
+        std::string var = (init->name == "this") ? "self" : init->name;
+        auto ait = annotVars.find(var);
+        if (ait != annotVars.end()) {
+            std::string t = ait->second;
+            if (t != "int" && t != "float" && t != "num") return none;
+        } else if (!numVars.count(var)) return none;
+
+        auto* cond = dynamic_cast<const ast::BinaryExpr*>(f.condition.get());
+        if (!cond || cond->op != "<") return none;
+        auto* lv = dynamic_cast<const ast::VariableExpr*>(cond->left.get());
+        if (!lv || cppVarName(lv) != var) return none;
+        LoopInduction info;
+        info.var = var;
+        if (auto* num = dynamic_cast<const ast::LiteralExpr*>(cond->right.get())) {
+            if (num->type != ast::LiteralExpr::Type::INT) return none;
+            info.constBound = std::stoll(num->value);
+            if (info.constBound <= 0) return none;
+        } else if (auto* call = dynamic_cast<const ast::CallExpr*>(cond->right.get())) {
+            auto* cv = dynamic_cast<const ast::VariableExpr*>(call->callee.get());
+            if (!cv || cv->name != "len" || call->arguments.size() != 1) return none;
+            auto* ov = dynamic_cast<const ast::VariableExpr*>(call->arguments[0].get());
+            if (!ov) return none;
+            info.lenObj = cppVarName(ov);
+        } else return none;
+
+        auto* inc = dynamic_cast<const ast::AssignExpr*>(f.increment.get());
+        if (!inc) return none;
+        auto* iv = dynamic_cast<const ast::VariableExpr*>(inc->target.get());
+        if (!iv || cppVarName(iv) != var) return none;
+        auto* plus = dynamic_cast<const ast::BinaryExpr*>(inc->value.get());
+        if (!plus || plus->op != "+") return none;
+        auto* pv = dynamic_cast<const ast::VariableExpr*>(plus->left.get());
+        auto* one = dynamic_cast<const ast::LiteralExpr*>(plus->right.get());
+        if (!pv || cppVarName(pv) != var) return none;
+        if (!one || one->type != ast::LiteralExpr::Type::INT || one->value != "1") return none;
+
+        if (!loopStmtSafe(f.body.get(), var, info.lenObj)) return none;
+        // increment 本身负责推进 i，只需确认它不触动 guardObj
+        if (!loopExprSafe(f.increment.get(), "", info.lenObj, false)) return none;
+        return info;
+    }
+
     // ─────────────────── 语句生成 ───────────────────
     std::string emitStmt(const ast::Stmt& s, int ind) {
         std::string t = I(ind);
@@ -1707,6 +2045,8 @@ private:
             return o.str();
         }
         if (auto* v = dynamic_cast<const ast::VarStmt*>(&s)) {
+            std::string csePre;
+            CseScope cse(*this, v->initializer.get(), ind, csePre);
             if (auto* initCall = v->initializer ? dynamic_cast<const ast::CallExpr*>(v->initializer.get()) : nullptr)
                 if (auto* ve = dynamic_cast<const ast::VariableExpr*>(initCall->callee.get()))
                     if (classNames.count(ve->name)) varClass[v->name] = ve->name;
@@ -1720,25 +2060,27 @@ private:
                 std::string cppTy = v->isOwn ? ownedListType(ty) : nativeType(ty);
                 std::string init = v->initializer ? toNativeExpr(ty, *v->initializer, v->isOwn)
                                                   : (v->isOwn ? "{}" : defaultNative(ty));
-                return t + cppTy + " " + v->name + " = " + init + ";\n";
+                return t + csePre + cppTy + " " + v->name + " = " + init + ";\n";
             }
             if (numVars.count(v->name)) {
                 if (v->initializer) {
                     EmitRes r = emitExprRaw(*v->initializer);
-                    if (r.kind == EmitRes::NUM) return t + "double " + v->name + " = " + r.code + ";\n";
-                    return t + "double " + v->name + " = eko_to_num_float(" + wrapVal(r) + ");\n";
+                    if (r.kind == EmitRes::NUM)
+                        return t + csePre + "double " + v->name + " = " + r.code + ";\n";
+                    return t + csePre + "double " + v->name + " = eko_to_num_float(" + wrapVal(r) + ");\n";
                 }
                 // 推断与实情不符的极少数情况：回退为 EkoValue
-                return t + "EkoValue " + v->name + " = "
-                       + (v->initializer ? wrapVal(emitExprRaw(*v->initializer)) : "EkoValue::nil_()") + ";\n";
+                return t + "EkoValue " + v->name + " = EkoValue::nil_();\n";
             }
             if (v->initializer)
-                return t + "EkoValue " + v->name + " = " + wrapVal(emitExprRaw(*v->initializer)) + ";\n";
+                return t + csePre + "EkoValue " + v->name + " = " + wrapVal(emitExprRaw(*v->initializer)) + ";\n";
             return t + "EkoValue " + v->name + " = EkoValue::nil_();\n";
         }
         if (auto* es = dynamic_cast<const ast::ExprStmt*>(&s)) {
+            std::string csePre;
+            CseScope cse(*this, es->expression.get(), ind, csePre);
             if (auto* a = dynamic_cast<const ast::AssignExpr*>(es->expression.get()))
-                return t + emitAssign(*a) + ";\n";
+                return t + csePre + emitAssign(*a) + ";\n";
             // 语句位置 append(xs, v)：原地写回原 List（等价于 xs = append(xs, v)）
             if (auto* c = dynamic_cast<const ast::CallExpr*>(es->expression.get())) {
                 if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
@@ -1749,7 +2091,7 @@ private:
                             if (ait != annotVars.end()) {
                                 auto ct = eko_layout::parseContainer(ait->second);
                                 if (ct.valid && ct.kind == "List")
-                                    return t + obj + ".push("
+                                    return t + csePre + obj + ".push("
                                            + scalarToNative(ct.elem,
                                                             emitExprRaw(*c->arguments[1]))
                                            + ");\n";
@@ -1758,7 +2100,7 @@ private:
                     }
                 }
             }
-            return t + emitExprVal(*es->expression) + ";\n";
+            return t + csePre + emitExprVal(*es->expression) + ";\n";
         }
         if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(&s)) {
             if (cs->command == "print") {
@@ -1783,7 +2125,10 @@ private:
         }
         if (auto* i = dynamic_cast<const ast::IfStmt*>(&s)) {
             std::ostringstream o;
-            o << t << "if (" << emitCond(*i->condition) << ") {\n";
+            std::string csePre, cond;
+            { CseScope cse(*this, i->condition.get(), ind, csePre);
+              cond = emitCond(*i->condition); }
+            o << csePre << t << "if (" << cond << ") {\n";
             o << emitStmt(*i->thenBranch, ind + 1);
             o << t << "}\n";
             if (i->elseBranch) {
@@ -1803,7 +2148,11 @@ private:
         if (auto* f = dynamic_cast<const ast::ForStmt*>(&s)) {
             std::ostringstream o;
             if (f->initializer) o << emitStmt(*f->initializer, ind);
+            LoopInduction induction = analyzeLoopInduction(*f);
+            const LoopInduction* savedInd = loopInd;
+            loopInd = nullptr;
             std::string cond = f->condition ? emitCond(*f->condition) : "true";
+            loopInd = induction.var.empty() ? nullptr : &induction;
             o << t << "while (" << cond << ") {\n";
             o << emitStmt(*f->body, ind + 1);
             if (f->increment) {
@@ -1813,10 +2162,14 @@ private:
                     o << I(ind + 1) << emitExprVal(*f->increment) << ";\n";
             }
             o << t << "}\n";
+            loopInd = savedInd;
             return o.str();
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(&s)) {
-            if (r->value) return t + "return " + toNative(curReturnType, emitExprRaw(*r->value)) + ";\n";
+            std::string csePre;
+            CseScope cse(*this, r->value.get(), ind, csePre);
+            if (r->value)
+                return t + csePre + "return " + toNative(curReturnType, emitExprRaw(*r->value)) + ";\n";
             return t + "return " + defaultNative(curReturnType) + ";\n";
         }
         if (dynamic_cast<const ast::BreakStmt*>(&s))    return t + "break;\n";
@@ -1857,8 +2210,11 @@ private:
             return o.str();
         }
         if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(&s)) {
-            std::string disc = emitExprVal(*sw->discriminant);
+            std::string csePre, disc;
+            { CseScope cse(*this, sw->discriminant.get(), ind, csePre);
+              disc = emitExprVal(*sw->discriminant); }
             std::ostringstream o;
+            o << csePre;
             bool first = true;
             std::string defBody;
             for (const auto& cl : sw->cases) {
@@ -1881,6 +2237,8 @@ private:
         auto savedAnnot = annotVars;
         auto savedOwn = ownVars;
         std::string savedRet = curReturnType;
+        const LoopInduction* savedLoopInd = loopInd;
+        loopInd = nullptr;
         std::string fname = nameOverride ? *nameOverride : f.name;
         auto rit = sigReturn.find(fname);
         curReturnType = (rit != sigReturn.end()) ? rit->second : f.returnType;
@@ -1899,6 +2257,7 @@ private:
         annotVars = savedAnnot;
         ownVars = savedOwn;
         curReturnType = savedRet;
+        loopInd = savedLoopInd;
         return o.str();
     }
 };
