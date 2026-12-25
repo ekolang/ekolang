@@ -2,6 +2,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <cstdint>
 #include "Interpreter.hpp"
 #include "compiler/Lexer.hpp"
 #include "parser/parser.hpp"
@@ -16,6 +17,61 @@ namespace Driver {
     bool emitNativeCpp(const std::string& source, const std::string& cppPath, std::string& errMsg) {
         errMsg.clear();
         return backends::NativeBackend::generate(source, cppPath, errMsg);
+    }
+
+    // ── 原生产物缓存（P1）：严格 key = 生成器版本 + 源文件 + import 模块 +
+    //    runtime / 生成器 / 前端文件 hash + g++ 参数 ──
+    static constexpr const char* NATIVE_GENERATOR_VERSION = "1";
+    static const char* NATIVE_GXX_FLAGS = "-std=c++17 -O2 -Iinterpreter/backends";
+
+    static uint64_t fnv1a(const std::string& s) {
+        uint64_t h = 14695981039346656037ULL;
+        for (unsigned char c : s) { h ^= c; h *= 1099511628211ULL; }
+        return h;
+    }
+    static uint64_t hashFile(const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        if (!f) return 0;
+        std::ostringstream ss;
+        ss << f.rdbuf();
+        return fnv1a(ss.str());
+    }
+    static bool fileExists(const std::string& path) {
+        std::ifstream f(path, std::ios::binary);
+        return f.good();
+    }
+    static std::string nativeCacheKey(const std::string& source, const std::string& srcPath) {
+        std::ostringstream k;
+        k << "gen=" << NATIVE_GENERATOR_VERSION << "\n";
+        k << "src=" << fnv1a(source) << "\n";
+        // import "mod"; 引入的模块内容也参与 key，避免仅改模块时命中旧产物
+        std::istringstream is(source);
+        std::string line;
+        while (std::getline(is, line)) {
+            size_t p = line.find("import");
+            if (p == std::string::npos) continue;
+            size_t q = line.find('"', p);
+            if (q == std::string::npos) continue;
+            size_t r = line.find('"', q + 1);
+            if (r == std::string::npos) continue;
+            std::string mod = line.substr(q + 1, r - q - 1);
+            std::string dir = srcPath;
+            size_t slash = dir.find_last_of("/\\");
+            if (slash != std::string::npos) dir = dir.substr(0, slash + 1);
+            k << "mod[" << mod << "]=" << hashFile(dir + mod + ".eko") << "\n";
+        }
+        const char* deps[] = {
+            "interpreter/backends/eko_runtime.h",
+            "interpreter/backends/NativeBackend.hpp",
+            "interpreter/compiler/Lexer.hpp",
+            "interpreter/compiler/SemanticAnalyzer.hpp",
+            "interpreter/parser/parser.hpp",
+            "interpreter/ast/ast.hpp",
+        };
+        for (const char* d : deps)
+            k << d << "=" << hashFile(d) << "\n";
+        k << "gxx=" << NATIVE_GXX_FLAGS << "\n";
+        return std::to_string(fnv1a(k.str()));
     }
 }
 
@@ -45,7 +101,8 @@ void printHelp(const char* prog) {
     std::cout << "  --gc-stats         程序结束后打印 GC 统计\n";
     std::cout << "  --optimized,-o     使用优化版虚拟机\n";
     std::cout << "  --skip-semantic,-s 跳过语义分析\n";
-    std::cout << "  --no-cache,-nc     禁用字节码缓存，强制重新编译\n";
+    std::cout << "  --no-cache,-nc     禁用字节码缓存与 native 产物缓存，强制重新编译\n";
+    std::cout << "  --no-native-cache  仅禁用 native 产物缓存\n";
     std::cout << "  --debug,-d         调试模式（详细日志）\n";
     std::cout << "  --trace            输出每条虚拟机指令的轨迹（stderr）\n";
     std::cout << "  --repl             进入交互式 REPL\n";
@@ -70,6 +127,7 @@ int main(int argc, char* argv[]) {
     }
     bool emit_cpp = false;
     bool keep_cpp = false;
+    bool disableNativeCache = false;
     bool doRepl = false;
     bool showHelp = false;
     bool showVersion = false;
@@ -96,7 +154,12 @@ int main(int argc, char* argv[]) {
         }
         if (arg == "--emit-cpp") { emit_cpp = true; continue; }
         if (arg == "--keep-cpp") { keep_cpp = true; continue; }
-        if (arg == "--no-cache" || arg == "-nc") { config.enable_bytecode_cache = false; continue; }
+        if (arg == "--no-cache" || arg == "-nc") {
+            config.enable_bytecode_cache = false;
+            disableNativeCache = true;
+            continue;
+        }
+        if (arg == "--no-native-cache") { disableNativeCache = true; continue; }
         if (arg == "--max-heap") {
             if (i + 1 < argc) {
                 try { config.max_heap = std::stoull(argv[++i]); }
@@ -183,33 +246,49 @@ int main(int argc, char* argv[]) {
             base = base.substr(0, dot);
         std::string cppPath = base + ".gen.cpp";
         std::string exePath = base + ".native.exe";
-        std::string errMsg;
-        if (!Driver::emitNativeCpp(source, cppPath, errMsg)) {
-            std::cerr << "原生编译错误: " << errMsg << "\n";
-            return 1;
-        }
-        if (emit_cpp) {
-            std::cout << "已生成 C++ 源码: " << cppPath << "\n";
-            return 0;
-        }
-        // 调用 g++ 编译为原生可执行文件（复用机器上的 mingw 工具链）。
-        // 将 g++ 的 stdout+stderr 重定向到临时文件，编译失败时透传真实报错（含 .gen.cpp 行号），
-        // 并保留 .gen.cpp 供用户定位（不删除中间文件）。
-        std::string errFile = base + ".native.err.txt";
-        std::string cmd = "g++ -std=c++17 -O2 -Iinterpreter/backends -o \""
-                        + exePath + "\" \"" + cppPath + "\" > \"" + errFile + "\" 2>&1";
-        int rc = std::system(cmd.c_str());
-        if (rc != 0) {
-            std::string errOut = readFile(errFile);
-            std::cerr << "C++ 编译失败 (rc=" << rc << ")，中间文件已保留: " << cppPath << "\n";
-            if (!errOut.empty()) {
-                std::cerr << "---- g++ 输出 (" << cppPath << ") ----\n"
-                          << errOut << "--------------------------\n";
+        std::string cachePath = base + ".native.cache";
+
+        // 缓存命中：跳过生成与 g++，直接运行已缓存的原生可执行文件
+        bool cacheEnabled = !disableNativeCache && !emit_cpp;
+        std::string wantKey = cacheEnabled ? Driver::nativeCacheKey(source, sourceFile) : "";
+        // --keep-cpp 时若 .gen.cpp 已存在且命中缓存，可直接复用
+        bool cacheHit = cacheEnabled && Driver::fileExists(exePath) &&
+                        Driver::fileExists(cachePath) &&
+                        readFile(cachePath).find(wantKey) != std::string::npos &&
+                        (!keep_cpp || Driver::fileExists(cppPath));
+        if (cacheHit) {
+            if (std::getenv("EKO_NATIVE_CACHE_VERBOSE"))
+                std::cout << "[native cache hit] " << cachePath << "\n";
+        } else {
+            std::string errMsg;
+            if (!Driver::emitNativeCpp(source, cppPath, errMsg)) {
+                std::cerr << "原生编译错误: " << errMsg << "\n";
+                return 1;
+            }
+            if (emit_cpp) {
+                std::cout << "已生成 C++ 源码: " << cppPath << "\n";
+                return 0;
+            }
+            // 调用 g++ 编译为原生可执行文件（复用机器上的 mingw 工具链）。
+            // 将 g++ 的 stdout+stderr 重定向到临时文件，编译失败时透传真实报错（含 .gen.cpp 行号），
+            // 并保留 .gen.cpp 供用户定位（不删除中间文件）。
+            std::string errFile = base + ".native.err.txt";
+            std::string cmd = "g++ -std=c++17 -O2 -Iinterpreter/backends -o \""
+                            + exePath + "\" \"" + cppPath + "\" > \"" + errFile + "\" 2>&1";
+            int rc = std::system(cmd.c_str());
+            if (rc != 0) {
+                std::string errOut = readFile(errFile);
+                std::cerr << "C++ 编译失败 (rc=" << rc << ")，中间文件已保留: " << cppPath << "\n";
+                if (!errOut.empty()) {
+                    std::cerr << "---- g++ 输出 (" << cppPath << ") ----\n"
+                              << errOut << "--------------------------\n";
+                }
+                std::remove(errFile.c_str());
+                return 1;
             }
             std::remove(errFile.c_str());
-            return 1;
+            if (cacheEnabled) writeFile(cachePath, wantKey + "\n");
         }
-        std::remove(errFile.c_str());
         // 运行产物（build-native / -Run 默认即运行；--emit-cpp 已在上方提前返回）
         // 注意：Windows 下 std::system 经 cmd.exe 解析路径，正斜杠会导致 "xxx 不是内部或外部命令"，
         // 因此运行路径需统一为正则反斜杠（仅影响运行步骤，编译步骤的 -o 仍可接受正斜杠）。

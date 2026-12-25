@@ -74,9 +74,9 @@ def run_native(eko_path: str, timeout_s: int) -> tuple:
 
 # ── 清理生成物 ────────────────────────────────────────────────────────────
 def generated_files(eko_path: str):
-    """给定 .eko 路径，返回应清理的 .gen.cpp / .native.exe 路径列表。"""
+    """给定 .eko 路径，返回应清理的 .gen.cpp / .native.exe / .native.cache 路径列表。"""
     base = os.path.splitext(eko_path)[0]
-    return [base + ".gen.cpp", base + ".native.exe"]
+    return [base + ".gen.cpp", base + ".native.exe", base + ".native.cache"]
 
 
 def cleanup(eko_path: str):
@@ -88,7 +88,7 @@ def cleanup(eko_path: str):
 def cleanup_all(test_dir: str):
     """清理 test/ 及子目录下所有遗留生成物。"""
     removed = 0
-    for pattern in ["*.gen.cpp", "*.native.exe"]:
+    for pattern in ["*.gen.cpp", "*.native.exe", "*.native.cache"]:
         for f in glob.glob(os.path.join(test_dir, "**", pattern), recursive=True):
             os.remove(f)
             removed += 1
