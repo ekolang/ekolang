@@ -92,7 +92,7 @@ public:
             o << "\n";
 
             for (auto* f : funcs) {
-                nb.numVars = inferNumVars(f->body->statements);
+                nb.applyVarTypes(nb.inferVarTypes(f->body->statements));
                 o << nb.emitFuncDef(*f);
             }
             // 类方法定义（提到 main 之外，避免 C++ 不允许在函数内定义函数）
@@ -101,7 +101,7 @@ public:
                     for (auto& st : c->body->statements) {
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             std::string fullName = c->name + "_" + m->name;
-                            nb.numVars = inferNumVars(m->body->statements);
+                            nb.applyVarTypes(nb.inferVarTypes(m->body->statements));
                             std::string savedSelf = nb.varClass["self"];
                             nb.varClass["self"] = c->name;
                             o << nb.emitFuncDef(*m, &fullName, true);
@@ -115,7 +115,7 @@ public:
             // 类字段默认值初始化（按继承链 基类 -> 子类 依次写入实例）
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
-                    nb.numVars.clear();
+                    nb.numVars.clear(); nb.arrVars.clear(); nb.mapVars.clear(); nb.varTypes.clear();
                     nb.varClass.clear();
                     o << "EkoValue eko_init_" << c->name << "(EkoValue self) {\n";
                     std::string base = nb.classBases.count(c->name) ? nb.classBases[c->name] : "";
@@ -147,7 +147,7 @@ public:
                 }
             }
 
-            nb.numVars = inferNumVars(topStmts);
+            nb.applyVarTypes(nb.inferVarTypes(topStmts));
             o << "int main() {\n";
             for (auto* s : topStmts)
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
@@ -391,6 +391,128 @@ private:
         return solveNum(defs, candidates);
     }
 
+    // ─────────────────── P0 编译期类型推导（只服务代码生成，运行时擦除）───────────────────
+    struct VarType {
+        enum K { NUM, ARR, MAP, CLASS, UNKNOWN } k = UNKNOWN;
+        std::string cls; // k == CLASS 时的类名
+    };
+    std::map<std::string, VarType> varTypes;
+    std::set<std::string> arrVars;
+    std::set<std::string> mapVars;
+
+    static VarType mergeType(const VarType& a, const VarType& b) {
+        if (a.k == VarType::UNKNOWN || b.k == VarType::UNKNOWN || a.k != b.k) return {};
+        if (a.k == VarType::CLASS && a.cls != b.cls) return {};
+        return a;
+    }
+
+    VarType inferExprType(const ast::Expr* e, const std::map<std::string, VarType>& vt) const {
+        if (!e) return {};
+        if (auto* l = dynamic_cast<const ast::LiteralExpr*>(e)) {
+            return (l->type == ast::LiteralExpr::Type::INT || l->type == ast::LiteralExpr::Type::FLOAT)
+                   ? VarType{VarType::NUM, ""} : VarType{};
+        }
+        if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e))
+            return u->op == "-" ? inferExprType(u->operand.get(), vt) : VarType{};
+        if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            static const std::set<std::string> arith = {"+","-","*","/","%"};
+            if (arith.count(b->op)) {
+                VarType L = inferExprType(b->left.get(), vt);
+                VarType R = inferExprType(b->right.get(), vt);
+                return mergeType(L, R).k == VarType::NUM ? VarType{VarType::NUM, ""} : VarType{};
+            }
+            return {};
+        }
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e)) {
+            auto it = vt.find(v->name);
+            return it == vt.end() ? VarType{} : it->second;
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                if (classNames.count(ve->name)) return VarType{VarType::CLASS, ve->name};
+                if (c->arguments.size() == 1 &&
+                    (ve->name == "len" || ve->name == "int" || ve->name == "float64"))
+                    return VarType{VarType::NUM, ""};
+            }
+            return {};
+        }
+        if (dynamic_cast<const ast::ListExpr*>(e)) return VarType{VarType::ARR, ""};
+        if (dynamic_cast<const ast::MapExpr*>(e)) return VarType{VarType::MAP, ""};
+        if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e))
+            return mergeType(inferExprType(t->thenE.get(), vt), inferExprType(t->elseE.get(), vt));
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e))
+            return inferExprType(a->value.get(), vt);
+        return {};
+    }
+
+    std::map<std::string, VarType> inferVarTypes(
+            const std::vector<std::pair<std::string, const ast::Expr*>>& defs,
+            const std::set<std::string>& candidates) const {
+        std::map<std::string, VarType> vt;
+        std::map<std::string, std::vector<const ast::Expr*>> byName;
+        for (const auto& d : defs) {
+            if (candidates.count(d.first)) byName[d.first].push_back(d.second);
+        }
+        for (const auto& kv : byName)
+            vt[kv.first] = inferExprType(kv.second[0], {});
+        bool changed = true;
+        while (changed) {
+            changed = false;
+            for (const auto& kv : byName) {
+                VarType merged = inferExprType(kv.second[0], vt);
+                for (size_t i = 1; i < kv.second.size(); ++i)
+                    merged = mergeType(merged, inferExprType(kv.second[i], vt));
+                if (!(merged.k == vt[kv.first].k && merged.cls == vt[kv.first].cls)) {
+                    vt[kv.first] = merged;
+                    changed = true;
+                }
+            }
+        }
+        return vt;
+    }
+
+    void applyVarTypes(const std::map<std::string, VarType>& vt) {
+        varTypes = vt;
+        numVars.clear(); arrVars.clear(); mapVars.clear();
+        for (const auto& kv : vt) {
+            if (kv.second.k == VarType::NUM)       numVars.insert(kv.first);
+            else if (kv.second.k == VarType::ARR)  arrVars.insert(kv.first);
+            else if (kv.second.k == VarType::MAP)  mapVars.insert(kv.first);
+            else if (kv.second.k == VarType::CLASS) varClass[kv.first] = kv.second.cls;
+        }
+    }
+
+    static std::string mapFindExpr(const std::string& obj, const std::string& key) {
+        return "((" + obj + ".mapPtr->items.find(" + key + ") != " + obj
+               + ".mapPtr->items.end()) ? " + obj + ".mapPtr->items.at(" + key + ") : EkoValue::nil_())";
+    }
+
+    std::string mapKeyExpr(const ast::Expr* key) {
+        if (auto* l = dynamic_cast<const ast::LiteralExpr*>(key))
+            if (l->type == ast::LiteralExpr::Type::STRING)
+                return "\"" + escape(l->value) + "\"";
+        return "eko_to_string(" + emitExprVal(*key) + ")";
+    }
+
+    std::string vecIdxExpr(const ast::Expr* idx) {
+        EmitRes r = emitExprRaw(*idx);
+        return r.kind == EmitRes::NUM ? "(" + r.code + ")"
+                                      : "((" + wrapVal(r) + ").num)";
+    }
+
+    std::map<std::string, VarType> inferVarTypes(const std::vector<ast::Stmt*>& stmts) const {
+        std::vector<std::pair<std::string, const ast::Expr*>> defs;
+        std::set<std::string> candidates;
+        for (auto* s : stmts) collectDefs(s, defs, candidates);
+        return inferVarTypes(defs, candidates);
+    }
+    std::map<std::string, VarType> inferVarTypes(const std::vector<std::unique_ptr<ast::Stmt>>& stmts) const {
+        std::vector<std::pair<std::string, const ast::Expr*>> defs;
+        std::set<std::string> candidates;
+        for (const auto& s : stmts) collectDefs(s.get(), defs, candidates);
+        return inferVarTypes(defs, candidates);
+    }
+
     // ─────────────────── 表达式生成（带类型标记）───────────────────
     EmitRes emitExprRaw(const ast::Expr& e) {
         if (auto* l = dynamic_cast<const ast::LiteralExpr*>(&e)) {
@@ -458,6 +580,17 @@ private:
                     if (i) args += ", ";
                     args += emitExprVal(*c->arguments[i]);
                 }
+                // 编译期已知具体类且非 self（避免破坏多态）→ 静态绑定，跳过 __vptr dispatch
+                if (auto* ov = dynamic_cast<const ast::VariableExpr*>(me->object.get())) {
+                    std::string objName = (ov->name == "this") ? "self" : ov->name;
+                    auto vit = varTypes.find(objName);
+                    if (objName != "self" && vit != varTypes.end() && vit->second.k == VarType::CLASS) {
+                        std::string owner = resolveMethod(vit->second.cls, me->member);
+                        if (!owner.empty())
+                            return { owner + "_" + me->member + "(" + objName
+                                     + (args.empty() ? "" : ", " + args) + ")", EmitRes::VALUE };
+                    }
+                }
                 std::string vec = args.empty() ? "{}" : "{" + args + "}";
                 return { "eko_invoke_virtual(" + emitExprVal(*me->object) + ", \""
                          + escape(me->member) + "\", " + vec + ")", EmitRes::VALUE };
@@ -491,9 +624,29 @@ private:
             return { code, resKind };
         }
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(&e)) {
+            if (auto* ov = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
+                std::string obj = (ov->name == "this") ? "self" : ov->name;
+                auto vit = varTypes.find(obj);
+                if (vit != varTypes.end() && vit->second.k == VarType::ARR) {
+                    std::string i = vecIdxExpr(idx->index.get());
+                    return { "((long long)" + i + " >= 0 && (long long)" + i + " < (long long)"
+                             + obj + ".vecPtr->items.size() ? " + obj + ".vecPtr->items[(size_t)" + i
+                             + "] : EkoValue::nil_())", EmitRes::VALUE };
+                }
+                if (vit != varTypes.end() &&
+                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                    return { mapFindExpr(obj, mapKeyExpr(idx->index.get())), EmitRes::VALUE };
+            }
             return { "eko_index(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ")", EmitRes::VALUE };
         }
         if (auto* mem = dynamic_cast<const ast::MemberExpr*>(&e)) {
+            if (auto* ov = dynamic_cast<const ast::VariableExpr*>(mem->object.get())) {
+                std::string obj = (ov->name == "this") ? "self" : ov->name;
+                auto vit = varTypes.find(obj);
+                if (vit != varTypes.end() &&
+                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                    return { mapFindExpr(obj, "\"" + escape(mem->member) + "\""), EmitRes::VALUE };
+            }
             return { "eko_get(" + emitExprVal(*mem->object) + ", \"" + escape(mem->member) + "\")", EmitRes::VALUE };
         }
         if (auto* li = dynamic_cast<const ast::ListExpr*>(&e)) {
@@ -529,9 +682,23 @@ private:
             return v->name + " = " + wrapVal(rhs);
         }
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(a.target.get())) {
+            if (auto* ov = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
+                std::string obj = (ov->name == "this") ? "self" : ov->name;
+                auto vit = varTypes.find(obj);
+                if (vit != varTypes.end() &&
+                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                    return obj + ".mapPtr->items[" + mapKeyExpr(idx->index.get()) + "] = " + wrapVal(rhs);
+            }
             return "eko_set(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ", " + wrapVal(rhs) + ")";
         }
         if (auto* mem = dynamic_cast<const ast::MemberExpr*>(a.target.get())) {
+            if (auto* ov = dynamic_cast<const ast::VariableExpr*>(mem->object.get())) {
+                std::string obj = (ov->name == "this") ? "self" : ov->name;
+                auto vit = varTypes.find(obj);
+                if (vit != varTypes.end() &&
+                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                    return obj + ".mapPtr->items[\"" + escape(mem->member) + "\"] = " + wrapVal(rhs);
+            }
             return "eko_set(" + emitExprVal(*mem->object) + ", EkoValue::string_(\"" + escape(mem->member) + "\"), " + wrapVal(rhs) + ")";
         }
         throw std::runtime_error("native backend: 仅支持对简单变量 / 索引 / 成员的赋值");
