@@ -575,7 +575,7 @@ public:
             // 追加模块函数条目（修正 entry 偏移）
             for (auto& fn : pending.functions) {
                 VMBase::FunctionEntry e;
-                e.entry = static_cast<uint8_t>(fn.entry + codeOffset);
+                e.entry = static_cast<uint16_t>(fn.entry + codeOffset);
                 e.arity = fn.arity;
                 e.nlocals = fn.nlocals;
                 mergedFunctions.push_back(e);

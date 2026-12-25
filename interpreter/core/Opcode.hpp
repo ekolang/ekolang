@@ -99,6 +99,7 @@ enum Opcode : uint8_t {
     OP_LOAD_UPVALUE,        // 加载 upvalue：dst=reg, uv_idx=upvalue索引
     OP_STORE_UPVALUE,       // 存储 upvalue：uv_idx=upvalue索引, src=reg
     OP_CALL_CLOSURE,        // 调用闭包：dst=reg, closure_reg=寄存器, argc=参数个数
+    OP_INVOKE_VIRTUAL,      // 虚调用：dst=reg, receiver=寄存器, method_name=常量索引, argc=参数个数
 
     // 哨兵：VMOptimized 的 computed-goto 分发表大小（必须保持在最后）
     OP_COUNT,

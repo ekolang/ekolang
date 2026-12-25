@@ -516,6 +516,14 @@ public:
             addError("Class '" + classSym.name + "' already declared", classSym.line, classSym.column);
         }
 
+        // 单继承：跳过 ': Base' / 'extends Base'
+        if (pos < tokens.size() &&
+            (tokens[pos].kind == TokenKind::COLON ||
+             (tokens[pos].kind == TokenKind::IDENTIFIER && tokens[pos].text == "extends"))) {
+            pos++;
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER) pos++;
+        }
+
         if (pos < tokens.size() && tokens[pos].kind != TokenKind::LBRACE) {
             return pos; // 期望类体，缺失则停止
         }
@@ -526,6 +534,10 @@ public:
         while (pos < tokens.size() && tokens[pos].kind != TokenKind::RBRACE) {
             if (tokens[pos].kind == TokenKind::FUNC) {
                 pos = analyzeFuncDecl(tokens, pos);
+            } else if (tokens[pos].kind == TokenKind::IDENTIFIER && tokens[pos].text == "override") {
+                pos++;
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::FUNC)
+                    pos = analyzeFuncDecl(tokens, pos);
             } else {
                 pos = analyzeStatement(tokens, pos);
             }

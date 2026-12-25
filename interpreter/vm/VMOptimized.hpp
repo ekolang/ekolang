@@ -355,6 +355,7 @@ public:
             set(Opcode::OP_LOAD_UPVALUE,    &&op_load_upvalue);
             set(Opcode::OP_STORE_UPVALUE,   &&op_store_upvalue);
             set(Opcode::OP_CALL_CLOSURE,    &&op_call_closure);
+            set(Opcode::OP_INVOKE_VIRTUAL,  &&op_invoke_virtual);
             table_ready = true;
         }
 
@@ -735,38 +736,68 @@ public:
         DISPATCH();
     }
 
+    uint8_t call_dst, call_argc, call_fnIdx;
     op_call_value: {
-        uint8_t dst = readByte();
+        call_dst = readByte();
         uint8_t funcReg = readByte();
-        uint8_t argc = readByte();
-
-        uint8_t fnIdx = 0;
+        call_argc = readByte();
         if (registers[funcReg].isInt()) {
-            fnIdx = static_cast<uint8_t>(registers[funcReg].getInt());
+            call_fnIdx = static_cast<uint8_t>(registers[funcReg].getInt());
         } else {
             std::cerr << "OP_CALL_VALUE: non-integer function index" << std::endl;
             running = false;
             return 0;
         }
+        goto invoke_setup;
+    }
 
-        if (fnIdx >= function_table.size()) {
-            std::cerr << "OP_CALL_VALUE: unknown function #" << (int)fnIdx << std::endl;
+    op_invoke_virtual: {
+        call_dst = readByte();
+        uint8_t receiverReg = readByte();
+        uint8_t nameIdx = readByte();
+        call_argc = readByte();
+        Value recv = registers[receiverReg];
+        if (!recv.isObject()) {
+            std::cerr << "OP_INVOKE_VIRTUAL: receiver is not an instance" << std::endl;
             running = false;
             return 0;
         }
-        const VMBase::FunctionEntry& fn = function_table[fnIdx];
+        Object* obj = static_cast<Object*>(recv.getObject());
+        if (!obj || obj->type != ObjectType::MAP) {
+            std::cerr << "OP_INVOKE_VIRTUAL: receiver is not an instance" << std::endl;
+            running = false;
+            return 0;
+        }
+        StringObject* key = static_cast<StringObject*>(constants[nameIdx].getObject());
+        Value* found = field_cache.getProperty(obj, key->c_str());
+        if (!found || !found->isInt()) {
+            std::cerr << "OP_INVOKE_VIRTUAL: method '" << key->c_str() << "' not found in vtable" << std::endl;
+            running = false;
+            return 0;
+        }
+        call_fnIdx = static_cast<uint8_t>(found->getInt());
+        goto invoke_setup;
+    }
+
+    invoke_setup: {
+        if (call_fnIdx >= function_table.size()) {
+            std::cerr << "OP_CALL_VALUE: unknown function #" << (int)call_fnIdx << std::endl;
+            running = false;
+            return 0;
+        }
+        const VMBase::FunctionEntry& fn = function_table[call_fnIdx];
 
         {
             CallFrame frame;
             frame.return_ip = ip;
-            frame.frame_pointer = call_stack.size() - argc;
-            frame.dst_reg = dst;
+            frame.frame_pointer = call_stack.size() - call_argc;
+            frame.dst_reg = call_dst;
             frame.nlocals = fn.nlocals;
 
             frame.savedRegs.assign(registers, registers + MAX_REGISTERS);
             std::fill(registers, registers + MAX_REGISTERS, Value::fromNil());
 
-            for (uint8_t i = argc; i < fn.nlocals; ++i) {
+            for (uint8_t i = call_argc; i < fn.nlocals; ++i) {
                 call_stack.push_back(Value::fromNil());
             }
 
@@ -1458,7 +1489,18 @@ public:
         uint8_t dst = readByte();
         uint8_t src = readByte();
         std::ostringstream os;
-        os << registers[src].getFloat();
+        const Value& v = registers[src];
+        if (v.isInt()) {
+            os << v.getInt();
+        } else if (v.isFloat()) {
+            double f = v.getFloat();
+            if (f == std::floor(f) && std::abs(f) < 1e15)
+                os << static_cast<int64_t>(f);
+            else
+                os << f;
+        } else {
+            os << v.getFloat();
+        }
         StringObject* obj = StringObject::create(os.str().c_str(), &gc);
         registers[dst] = Value::fromObject(static_cast<void*>(obj));
         DISPATCH();

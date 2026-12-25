@@ -4,6 +4,8 @@
 #include <string>
 #include <vector>
 #include <unordered_map>
+#include <unordered_set>
+#include <map>
 #include <functional>
 #include <cstdint>
 #include <iostream>
@@ -25,7 +27,7 @@ private:
     // ---- 函数表（5.2）----
     struct FunctionInfo {
         std::string name;
-        uint8_t entry;      // 函数首条指令在 bytecode 中的偏移
+        uint16_t entry;     // 函数首条指令在 bytecode 中的偏移
         uint8_t arity;      // 形参个数
         uint8_t nlocals;    // 局部变量槽数量（含形参）
         uint8_t upvalueCount; // upvalue 数量
@@ -33,6 +35,13 @@ private:
     std::vector<FunctionInfo> functions;
     std::unordered_map<std::string, uint8_t> functionIndex; // name -> functions 下标
     std::unordered_map<std::string, std::unordered_map<std::string, uint8_t>> classMethods; // 类名 -> 方法名 -> 函数索引
+    std::unordered_map<std::string, std::string> classBases; // 类名 -> 单继承基类
+    std::unordered_map<std::string, std::unordered_map<std::string, uint8_t>> classVTables; // 类名 -> 虚表（方法名 -> 函数槽位）
+    std::unordered_map<std::string, std::unordered_map<std::string, uint8_t>> classMethodArity; // 类名 -> 方法名 -> 形参数（不含 self）
+    std::unordered_map<std::string, std::unordered_set<std::string>> classOverrides; // 类名 -> 显式 override 方法
+    std::unordered_map<std::string, int> classIds; // 类名 -> 运行时类 ID（vptr）
+    struct FieldInit { std::string name; size_t start; size_t end; };
+    std::unordered_map<std::string, std::vector<FieldInit>> classFieldInits; // 类名 -> 字段默认初始化表达式 token 区间
 
     // 当前正在编译的函数的局部变量/形参作用域（5.3）
     struct Scope {
@@ -242,7 +251,7 @@ private:
         emit(0);
         emit(0);
         size_t jumpPos = bytecode.size() - 2;
-        uint8_t entry = static_cast<uint8_t>(bytecode.size()); // 函数体真实起点
+        uint16_t entry = static_cast<uint16_t>(bytecode.size()); // 函数体真实起点
 
         // 提前注册函数，使递归调用（函数体内引用自身）在编译函数体时可见
         uint8_t idx = static_cast<uint8_t>(functions.size());
@@ -314,7 +323,7 @@ private:
 
     // 7.7 类方法：class Name { func method(self, ...) { ... } }。
     // 方法以 "ClassName.method" 注册为函数，首参 self 当作普通形参。
-    inline void parseMethod(const std::string& className) {
+    inline void parseMethod(const std::string& className, bool isOverride = false) {
         Token nameTok = nextToken(); // 方法名（IDENTIFIER）
         if (nameTok.kind != TokenKind::IDENTIFIER) return;
         if (nextToken().kind != TokenKind::LPAREN) return;
@@ -338,7 +347,7 @@ private:
         emit(0);
         emit(0);
         size_t jumpPos = bytecode.size() - 2;
-        uint8_t entry = static_cast<uint8_t>(bytecode.size());
+        uint16_t entry = static_cast<uint16_t>(bytecode.size());
 
         std::string fullName = className + "." + nameTok.text;
         uint8_t idx = static_cast<uint8_t>(functions.size());
@@ -349,6 +358,8 @@ private:
         functions.push_back(info);
         functionIndex[fullName] = idx;
         classMethods[className][nameTok.text] = idx;
+        classMethodArity[className][nameTok.text] = static_cast<uint8_t>(params.size() - 1);
+        if (isOverride) classOverrides[className].insert(nameTok.text);
         functionUpvalues.push_back({});
 
         Scope saved = scope;
@@ -378,6 +389,16 @@ private:
     inline void parseClassDef() {
         Token nameTok = nextToken(); // 类名（IDENTIFIER）
         if (nameTok.kind != TokenKind::IDENTIFIER) return;
+        std::string base;
+        if (peek().kind == TokenKind::COLON ||
+            (peek().kind == TokenKind::IDENTIFIER && peek().text == "extends")) {
+            nextToken(); // ':' 或 'extends'
+            if (peek().kind == TokenKind::IDENTIFIER) base = nextToken().text;
+        }
+        classBases[nameTok.text] = base;
+        classMethods[nameTok.text]; // 确保类条目存在（即便无方法）
+        if (!classIds.count(nameTok.text))
+            classIds[nameTok.text] = static_cast<int>(classIds.size());
         if (nextToken().kind != TokenKind::LBRACE) return; // 类体 '{'
 
         while (pos < tokens.size()) {
@@ -386,6 +407,32 @@ private:
             if (t.kind == TokenKind::END) return;
             if (t.kind == TokenKind::FUNC) {
                 parseMethod(nameTok.text);
+            } else if (t.kind == TokenKind::IDENTIFIER && t.text == "override") {
+                if (peek().kind == TokenKind::FUNC) nextToken();
+                parseMethod(nameTok.text, true);
+            } else if (t.kind == TokenKind::VAR) {
+                Token fTok = nextToken();
+                if (fTok.kind != TokenKind::IDENTIFIER) return;
+                if (peek().kind == TokenKind::ASSIGN) nextToken();
+                size_t start = pos;
+                int depth = 0;
+                while (pos < tokens.size()) {
+                    Token u = tokens[pos];
+                    if (depth == 0 && (u.kind == TokenKind::SEMICOLON || u.kind == TokenKind::RBRACE ||
+                                       u.kind == TokenKind::END || u.kind == TokenKind::FUNC ||
+                                       u.kind == TokenKind::VAR || u.kind == TokenKind::CONST ||
+                                       u.kind == TokenKind::CLASS ||
+                                       (u.kind == TokenKind::IDENTIFIER && u.text == "override"))) break;
+                    if (u.kind == TokenKind::LPAREN || u.kind == TokenKind::LBRACKET || u.kind == TokenKind::LBRACE) depth++;
+                    else if (u.kind == TokenKind::RPAREN || u.kind == TokenKind::RBRACKET || u.kind == TokenKind::RBRACE) {
+                        if (depth == 0) break;
+                        depth--;
+                    }
+                    pos++;
+                }
+                size_t end = pos;
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) pos++;
+                classFieldInits[nameTok.text].push_back({fTok.text, start, end});
             } else {
                 pos--; // 其它成员语句交给 parseStatement
                 parseStatement();
@@ -572,19 +619,53 @@ private:
         return 0;
     }
 
-    // 类实例化：A(args) -> 创建空 MapObject 实例，并写入方法索引字段
+    // 类实例化：A(args) -> 创建携带 vptr 与虚表槽位的实例
     uint8_t emitClassNew(const std::string& className) {
         uint8_t inst = allocReg();
         emit(OP_STRUCT_NEW); emit(inst); emit(0);
-        auto it = classMethods.find(className);
-        if (it != classMethods.end()) {
-            for (const auto& kv : it->second) {
-                uint8_t keyIdx = addStringConstant(kv.first);
-                uint8_t vReg = allocReg();
-                emit(OP_LOAD_CONST); emit(vReg); emit(addConstant(Value::fromInt(kv.second)));
-                emit(OP_SET_FIELD); emit(inst); emit(keyIdx); emit(vReg);
+        uint8_t vptrKey = addStringConstant("__vptr");
+        uint8_t vptrReg = allocReg();
+        emit(OP_LOAD_CONST); emit(vptrReg); emit(addConstant(Value::fromInt(classIds[className])));
+        emit(OP_SET_FIELD); emit(inst); emit(vptrKey); emit(vptrReg);
+        std::vector<std::string> chain;
+        std::unordered_set<std::string> seen;
+        std::string cur = className;
+        while (!cur.empty() && seen.insert(cur).second) {
+            chain.push_back(cur);
+            auto bit = classBases.find(cur);
+            cur = (bit == classBases.end()) ? "" : bit->second;
+        }
+        std::unordered_map<std::string, uint8_t> vtable;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            auto mit = classMethods.find(*it);
+            if (mit != classMethods.end())
+                for (const auto& mkv : mit->second) vtable[mkv.first] = mkv.second;
+        }
+        for (const auto& kv : vtable) {
+            uint8_t keyIdx = addStringConstant(kv.first);
+            uint8_t vReg = allocReg();
+            emit(OP_LOAD_CONST); emit(vReg); emit(addConstant(Value::fromInt(kv.second)));
+            emit(OP_SET_FIELD); emit(inst); emit(keyIdx); emit(vReg);
+        }
+        size_t savedPos = pos;
+        for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+            auto fit = classFieldInits.find(*it);
+            if (fit == classFieldInits.end()) continue;
+            for (const auto& fi : fit->second) {
+                uint8_t keyIdx = addStringConstant(fi.name);
+                uint8_t valReg;
+                if (fi.start < fi.end) {
+                    pos = fi.start;
+                    valReg = parseExpression();
+                    pos = fi.end;
+                } else {
+                    valReg = allocReg();
+                    emit(OP_LOAD_CONST); emit(valReg); emit(addConstant(Value::fromNil()));
+                }
+                emit(OP_SET_FIELD); emit(inst); emit(keyIdx); emit(valReg);
             }
         }
+        pos = savedPos;
         return inst;
     }
 
@@ -598,13 +679,7 @@ private:
                 std::string field = nextToken().text;
                 uint8_t receiver = base;
                 uint8_t keyIdx = addStringConstant(field);
-                uint8_t dst = allocReg();
-                emit(OP_GET_FIELD);
-                emit(dst);
-                emit(base);
-                emit(static_cast<uint8_t>(keyIdx));
-                base = dst;
-                // 方法调用：base.method(args)?
+                // 方法调用：base.method(args) -> 按接收者实际类型的虚表动态分派
                 if (peek().kind == TokenKind::LPAREN) {
                     nextToken(); // 消费 '('
                     emit(OP_PUSH); emit(receiver);
@@ -617,8 +692,16 @@ private:
                     }
                     nextToken(); // 消费 ')'
                     uint8_t callDst = allocReg();
-                    emit(OP_CALL_VALUE); emit(callDst); emit(base); emit(argc);
+                    emit(OP_INVOKE_VIRTUAL);
+                    emit(callDst); emit(receiver); emit(static_cast<uint8_t>(keyIdx)); emit(argc);
                     base = callDst;
+                } else {
+                    uint8_t dst = allocReg();
+                    emit(OP_GET_FIELD);
+                    emit(dst);
+                    emit(base);
+                    emit(static_cast<uint8_t>(keyIdx));
+                    base = dst;
                 }
                 continue;
             }
@@ -1207,7 +1290,7 @@ private:
         uint8_t idx = static_cast<uint8_t>(functions.size());
         FunctionInfo info;
         info.name = fullName;
-        info.entry = static_cast<uint8_t>(bytecode.size());
+        info.entry = static_cast<uint16_t>(bytecode.size());
         info.arity = 0;
         functions.push_back(info);
         functionIndex[nameTok.text] = idx;
@@ -1988,6 +2071,21 @@ private:
                 if (nextToken().kind != TokenKind::SEMICOLON) pos--;
                 return;
             } else if (peek.kind == TokenKind::LBRACKET) {
+                // 嵌套后缀（如 arr[0].method() / m["k"].method()）走完整表达式解析
+                size_t scan = pos;
+                int depth = 1;
+                while (scan < tokens.size() && depth > 0) {
+                    if (tokens[scan].kind == TokenKind::LBRACKET) depth++;
+                    else if (tokens[scan].kind == TokenKind::RBRACKET) depth--;
+                    scan++;
+                }
+                if (scan < tokens.size() &&
+                    (tokens[scan].kind == TokenKind::DOT || tokens[scan].kind == TokenKind::LBRACKET)) {
+                    restorePos(sp - 1);
+                    parseExpression();
+                    if (nextToken().kind != TokenKind::SEMICOLON) pos--;
+                    return;
+                }
                 // 索引/字典赋值：a[i] = v 或 m["k"] = v
                 parseIndexAssignment(tok.text);
                 if (nextToken().kind != TokenKind::SEMICOLON) pos--;
@@ -2006,14 +2104,11 @@ private:
                     } else {
                         emit(OP_LOAD_GLOBAL); emit(base); emit(addStringConstant(tok.text));
                     }
-                    // 2. GET_FIELD 获取函数索引
-                    uint8_t funcIdx = allocReg();
-                    emit(OP_GET_FIELD); emit(funcIdx); emit(base);
-                    emit(addStringConstant(memberName.text));
-                    // 3. 消费 '('
+                    // 2. 消费 '(' 并压入接收者
+                    uint8_t methodIdx = addStringConstant(memberName.text);
                     nextToken();
                     emit(OP_PUSH); emit(base);
-                    // 4. 解析参数
+                    // 3. 解析参数
                     uint8_t argc = 1;
                     while (pos < tokens.size() && tokens[pos].kind != TokenKind::RPAREN && tokens[pos].kind != TokenKind::END) {
                         uint8_t argReg = parseExpression();
@@ -2022,9 +2117,9 @@ private:
                         if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) nextToken();
                     }
                     nextToken(); // 消费 ')'
-                    // 5. OP_CALL_VALUE
+                    // 4. 虚表动态分派
                     uint8_t dst = allocReg();
-                    emit(OP_CALL_VALUE); emit(dst); emit(funcIdx); emit(argc);
+                    emit(OP_INVOKE_VIRTUAL); emit(dst); emit(base); emit(methodIdx); emit(argc);
                     if (nextToken().kind != TokenKind::SEMICOLON) pos--;
                     return;
                 } else {
@@ -2205,6 +2300,13 @@ public:
         constants.clear();
         functions.clear();
         functionIndex.clear();
+        classMethods.clear();
+        classBases.clear();
+        classVTables.clear();
+        classMethodArity.clear();
+        classOverrides.clear();
+        classIds.clear();
+        classFieldInits.clear();
         scope = Scope{};
         errors_.clear();
         hasError_ = false;
@@ -2222,8 +2324,78 @@ public:
             nextReg = 0;
         }
 
+        if (!hasError_) validateClasses();
         emit(OP_HALT);
         return !hasError_;
+    }
+
+    // 编译期校验继承关系：基类必须已定义，且不能形成环
+    inline void validateClasses() {
+        for (const auto& kv : classBases) {
+            const std::string& cls = kv.first;
+            const std::string& base = kv.second;
+            if (base.empty()) continue;
+            if (!classMethods.count(base)) {
+                reportError("Undefined base class '" + base + "' for class '" + cls + "'");
+                continue;
+            }
+            std::unordered_set<std::string> seen;
+            std::string cur = cls;
+            while (!cur.empty()) {
+                if (!seen.insert(cur).second) {
+                    reportError("Cyclic inheritance detected involving class '" + cls + "'");
+                    break;
+                }
+                auto it = classBases.find(cur);
+                cur = (it == classBases.end()) ? "" : it->second;
+            }
+        }
+
+        // 校验 override 声明并构建继承虚表（基类槽位 + 子类覆写）
+        for (const auto& kv : classMethods) {
+            const std::string& cls = kv.first;
+            auto ovIt = classOverrides.find(cls);
+            if (ovIt != classOverrides.end()) {
+                for (const auto& method : ovIt->second) {
+                    std::string base = classBases.count(cls) ? classBases[cls] : "";
+                    std::string owner;
+                    while (!base.empty()) {
+                        auto mit = classMethods.find(base);
+                        if (mit != classMethods.end() && mit->second.count(method)) {
+                            owner = base;
+                            break;
+                        }
+                        auto bit = classBases.find(base);
+                        base = (bit == classBases.end()) ? "" : bit->second;
+                    }
+                    if (owner.empty()) {
+                        reportError("override method '" + method + "' not found in base classes of '" + cls + "'");
+                        continue;
+                    }
+                    uint8_t derivedArity = classMethodArity[cls][method];
+                    uint8_t baseArity = classMethodArity[owner][method];
+                    if (derivedArity != baseArity) {
+                        reportError("override method '" + cls + "." + method + "' signature mismatch: expected "
+                                    + std::to_string(baseArity) + " args, got " + std::to_string(derivedArity));
+                    }
+                }
+            }
+            std::vector<std::string> chain;
+            std::unordered_set<std::string> seen;
+            std::string cur = cls;
+            while (!cur.empty() && seen.insert(cur).second) {
+                chain.push_back(cur);
+                auto bit = classBases.find(cur);
+                cur = (bit == classBases.end()) ? "" : bit->second;
+            }
+            std::unordered_map<std::string, uint8_t> vtable;
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                auto mit = classMethods.find(*it);
+                if (mit != classMethods.end())
+                    for (const auto& mkv : mit->second) vtable[mkv.first] = mkv.second;
+            }
+            classVTables[cls] = vtable;
+        }
     }
 
     const std::vector<uint8_t>& getBytecode() const { return bytecode; }
@@ -2321,6 +2493,7 @@ public:
                 case 0xBE: return 2;  // LOAD_UPVALUE dst uvIdx
                 case 0xBF: return 2;  // STORE_UPVALUE uvIdx src
                 case 0xC0: return 3;  // CALL_CLOSURE dst closureReg argc
+                case 0xC1: return 4;  // INVOKE_VIRTUAL dst receiver method argc
                 default: return 0;
             }
         };
@@ -2409,6 +2582,7 @@ public:
                 case 0xBE: return "LOAD_UPVALUE";
                 case 0xBF: return "STORE_UPVALUE";
                 case 0xC0: return "CALL_CLOSURE";
+                case 0xC1: return "INVOKE_VIRTUAL";
                 default: return "??";
             }
         };

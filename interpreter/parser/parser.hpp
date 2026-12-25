@@ -148,6 +148,7 @@ private:
     }
 
     std::unique_ptr<ast::Stmt> funcDeclaration() {
+        bool isOverride = false;
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望函数名").text;
         consume(TokenKind::LPAREN, "函数名后期望 '('");
@@ -159,7 +160,7 @@ private:
         }
         consume(TokenKind::RPAREN, "期望 ')' 结束参数列表");
         auto body = blockStatement();
-        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body));
+        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body), isOverride);
         f->line = tok.line; f->column = tok.column;
         return f;
     }
@@ -167,13 +168,22 @@ private:
     std::unique_ptr<ast::Stmt> classDeclaration() {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望类名").text;
+        std::string superclass;
+        if (match(TokenKind::COLON) ||
+            (check(TokenKind::IDENTIFIER) && peek().text == "extends" && (advance(), true))) {
+            superclass = consume(TokenKind::IDENTIFIER, "期望基类名").text;
+        }
         consume(TokenKind::LBRACE, "类体期望 '{'");
         auto body = std::make_unique<ast::BlockStmt>();
         while (!check(TokenKind::RBRACE) && !isAtEnd()) {
             try {
-                // 类体：方法（func）或直接语句（按成员处理）
+                // 类体：方法（func / override func）或直接语句（按成员处理）
                 if (match(TokenKind::FUNC)) {
-                    body->statements.push_back(funcInClass());
+                    body->statements.push_back(funcInClass(false));
+                } else if (check(TokenKind::IDENTIFIER) && peek().text == "override") {
+                    advance();
+                    consume(TokenKind::FUNC, "override 后期望 'func'");
+                    body->statements.push_back(funcInClass(true));
                 } else {
                     body->statements.push_back(declaration());
                 }
@@ -182,13 +192,13 @@ private:
             }
         }
         consume(TokenKind::RBRACE, "期望 '}' 结束类体");
-        auto c = std::make_unique<ast::ClassStmt>(name, std::move(body));
+        auto c = std::make_unique<ast::ClassStmt>(name, std::move(body), superclass);
         c->line = tok.line; c->column = tok.column;
         return c;
     }
 
     // 类内方法：省略 static 等修饰，直接 func 声明
-    std::unique_ptr<ast::Stmt> funcInClass() {
+    std::unique_ptr<ast::Stmt> funcInClass(bool isOverride) {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望方法名").text;
         consume(TokenKind::LPAREN, "方法名后期望 '('");
@@ -200,7 +210,7 @@ private:
         }
         consume(TokenKind::RPAREN, "期望 ')' 结束参数列表");
         auto body = blockStatement();
-        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body));
+        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body), isOverride);
         f->line = tok.line; f->column = tok.column;
         return f;
     }

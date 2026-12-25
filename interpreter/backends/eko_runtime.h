@@ -134,6 +134,8 @@ inline EkoValue eko_eq(const EkoValue& a, const EkoValue& b) {
         case EkoValue::T::STR:  return EkoValue::boolean_(a.str == b.str);
         case EkoValue::T::NIL:  return EkoValue::boolean_(true);
     }
+    if (a.type == EkoValue::T::OBJECT)
+        return EkoValue::boolean_(a.vecPtr == b.vecPtr && a.mapPtr == b.mapPtr);
     return EkoValue::boolean_(false);
 }
 inline EkoValue eko_ne(const EkoValue& a, const EkoValue& b) { return EkoValue::boolean_(!eko_eq(a, b).boolean); }
@@ -197,6 +199,34 @@ inline EkoValue eko_set(const EkoValue& c, const EkoValue& k, const EkoValue& v)
         c.mapPtr->items[eko_to_string(k)] = v;
     }
     return v;
+}
+
+// 虚表运行时分发：实例携带 __vptr 类名，注册表按类名定位方法槽位表
+using EkoDispatchFn = EkoValue (*)(const std::string&, EkoValue, const std::vector<EkoValue>&);
+inline std::unordered_map<std::string, EkoDispatchFn>& eko_vtable_registry() {
+    static std::unordered_map<std::string, EkoDispatchFn> reg;
+    return reg;
+}
+using EkoInitFn = EkoValue (*)(EkoValue);
+inline std::unordered_map<std::string, EkoInitFn>& eko_init_registry() {
+    static std::unordered_map<std::string, EkoInitFn> reg;
+    return reg;
+}
+inline EkoValue eko_new_instance(const char* className) {
+    EkoValue v = EkoValue::map(new EkoMap());
+    eko_set(v, EkoValue::string_("__vptr"), EkoValue::string_(className));
+    auto it = eko_init_registry().find(className);
+    if (it != eko_init_registry().end()) return it->second(v);
+    return v;
+}
+inline EkoValue eko_invoke_virtual(const EkoValue& obj, const std::string& method,
+                                   const std::vector<EkoValue>& args) {
+    EkoValue cls = eko_get(obj, "__vptr");
+    if (cls.type == EkoValue::T::STR) {
+        auto it = eko_vtable_registry().find(cls.str);
+        if (it != eko_vtable_registry().end()) return it->second(method, obj, args);
+    }
+    return EkoValue::nil_();
 }
 
 inline EkoValue eko_len(const EkoValue& v) {

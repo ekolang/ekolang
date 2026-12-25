@@ -12,7 +12,7 @@ class VMBase {
 public:
     // 函数表条目（5.2）：entry=首条指令偏移，arity=形参个数，nlocals=局部槽数
     struct FunctionEntry {
-        uint8_t entry;
+        uint16_t entry;
         uint8_t arity;
         uint8_t nlocals;
     };

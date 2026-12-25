@@ -317,12 +317,14 @@ struct FuncStmt : Stmt {
     std::string name;
     std::vector<std::string> params;
     std::unique_ptr<BlockStmt> body;
-    FuncStmt(std::string n, std::vector<std::string> p, std::unique_ptr<BlockStmt> b)
-        : name(std::move(n)), params(std::move(p)), body(std::move(b)) {}
+    bool isOverride = false;
+    FuncStmt(std::string n, std::vector<std::string> p, std::unique_ptr<BlockStmt> b, bool ov = false)
+        : name(std::move(n)), params(std::move(p)), body(std::move(b)), isOverride(ov) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
-        os << "{\"kind\": \"Func\", \"name\": \"" << jsonEscape(name) << "\", \"params\": [";
+        os << "{\"kind\": \"Func\", \"name\": \"" << jsonEscape(name)
+           << "\", \"override\": " << (isOverride ? "true" : "false") << ", \"params\": [";
         for (size_t i = 0; i < params.size(); ++i) {
             if (i) os << ", ";
             os << "\"" << jsonEscape(params[i]) << "\"";
@@ -335,13 +337,15 @@ struct FuncStmt : Stmt {
 
 struct ClassStmt : Stmt {
     std::string name;
+    std::string superclass; // 单继承基类，空表示无基类
     std::unique_ptr<BlockStmt> body; // 方法定义在 body 中（FuncStmt）
-    ClassStmt(std::string n, std::unique_ptr<BlockStmt> b)
-        : name(std::move(n)), body(std::move(b)) {}
+    ClassStmt(std::string n, std::unique_ptr<BlockStmt> b, std::string base = "")
+        : name(std::move(n)), body(std::move(b)), superclass(std::move(base)) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
-        os << "{\"kind\": \"Class\", \"name\": \"" << jsonEscape(name) << "\", \"body\": ";
+        os << "{\"kind\": \"Class\", \"name\": \"" << jsonEscape(name)
+           << "\", \"superclass\": \"" << jsonEscape(superclass) << "\", \"body\": ";
         body->toJson(os, indent);
         os << "}";
     }

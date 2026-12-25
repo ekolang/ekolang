@@ -46,11 +46,23 @@ public:
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
                     nb.classNames.insert(c->name);
-                    for (auto& st : c->body->statements)
-                        if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get()))
+                    nb.classBases[c->name] = c->superclass;
+                    nb.classMethods[c->name];
+                    for (auto& st : c->body->statements) {
+                        if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             nb.classMethods[c->name].insert(m->name);
+                            bool explicitSelf = !m->params.empty() && m->params[0] == "self";
+                            nb.classMethodArity[c->name][m->name] =
+                                m->params.size() - (explicitSelf ? 1 : 0);
+                            if (m->isOverride) nb.classOverrides[c->name].insert(m->name);
+                        } else if (auto* v = dynamic_cast<ast::VarStmt*>(st.get())) {
+                            nb.classFieldInits[c->name].push_back({v->name, v->initializer.get()});
+                        }
+                    }
                 }
             }
+            std::string classErr = nb.validateClasses();
+            if (!classErr.empty()) { err = classErr; return false; }
 
             std::ostringstream o;
             o << "#include <iostream>\n#include <string>\n#include <vector>\n"
@@ -73,6 +85,10 @@ public:
                     }
                 }
             }
+            // 类字段初始化函数前向声明
+            for (auto* s : topStmts)
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s))
+                    o << "EkoValue eko_init_" << c->name << "(EkoValue self);\n";
             o << "\n";
 
             for (auto* f : funcs) {
@@ -86,14 +102,60 @@ public:
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             std::string fullName = c->name + "_" + m->name;
                             nb.numVars = inferNumVars(m->body->statements);
+                            std::string savedSelf = nb.varClass["self"];
+                            nb.varClass["self"] = c->name;
                             o << nb.emitFuncDef(*m, &fullName, true);
+                            if (savedSelf.empty()) nb.varClass.erase("self");
+                            else nb.varClass["self"] = savedSelf;
                         }
                     }
                 }
             }
 
+            // 类字段默认值初始化（按继承链 基类 -> 子类 依次写入实例）
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    nb.numVars.clear();
+                    nb.varClass.clear();
+                    o << "EkoValue eko_init_" << c->name << "(EkoValue self) {\n";
+                    std::string base = nb.classBases.count(c->name) ? nb.classBases[c->name] : "";
+                    if (!base.empty()) o << "    eko_init_" << base << "(self);\n";
+                    for (const auto& fi : nb.classFieldInits[c->name]) {
+                        std::string val = fi.second ? nb.emitExprVal(*fi.second) : "EkoValue::nil_()";
+                        o << "    eko_set(self, EkoValue::string_(\""
+                          << NativeBackend::escape(fi.first) << "\"), " << val << ");\n";
+                    }
+                    o << "    return self;\n}\n\n";
+                }
+            }
+
+            // 每个类生成一份虚表分发函数（继承父类槽位，子类覆写同名槽位）
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    o << "EkoValue eko_dispatch_" << c->name
+                      << "(const std::string& method, EkoValue self, const std::vector<EkoValue>& args) {\n";
+                    for (const auto& kv : nb.classVTables[c->name]) {
+                        std::string fn = kv.second + "_" + kv.first;
+                        size_t arity = nb.classMethodArity[kv.second][kv.first];
+                        o << "    if (method == \"" << NativeBackend::escape(kv.first) << "\") return "
+                          << fn << "(self";
+                        for (size_t i = 0; i < arity; ++i)
+                            o << ", args.at(" << i << ")";
+                        o << ");\n";
+                    }
+                    o << "    return EkoValue::nil_();\n}\n\n";
+                }
+            }
+
             nb.numVars = inferNumVars(topStmts);
             o << "int main() {\n";
+            for (auto* s : topStmts)
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    o << "    eko_vtable_registry()[\"" << NativeBackend::escape(c->name)
+                      << "\"] = &eko_dispatch_" << c->name << ";\n";
+                    o << "    eko_init_registry()[\"" << NativeBackend::escape(c->name)
+                      << "\"] = &eko_init_" << c->name << ";\n";
+                }
             for (auto* s : topStmts) o << nb.emitStmt(*s, 1);
             o << "    return 0;\n}\n";
 
@@ -111,7 +173,78 @@ private:
     std::set<std::string> numVars; // 当前函数/作用域内“永远是数值”的变量名
     std::set<std::string> classNames;
     std::map<std::string, std::set<std::string>> classMethods;
+    std::map<std::string, std::string> classBases; // 类名 -> 单继承基类
     std::map<std::string, std::string> varClass; // 变量名 -> 实例类名
+    std::map<std::string, std::map<std::string, std::string>> classVTables; // 类名 -> 虚表（方法名 -> 定义该方法的类）
+    std::map<std::string, std::map<std::string, size_t>> classMethodArity; // 类名 -> 方法名 -> 形参数
+    std::map<std::string, std::set<std::string>> classOverrides; // 类名 -> 显式 override 方法
+    std::map<std::string, std::vector<std::pair<std::string, const ast::Expr*>>> classFieldInits; // 类名 -> 字段默认值
+
+    std::string validateClasses() {
+        for (const auto& kv : classBases) {
+            const std::string& cls = kv.first;
+            const std::string& base = kv.second;
+            if (base.empty()) continue;
+            if (!classNames.count(base))
+                return "Undefined base class '" + base + "' for class '" + cls + "'";
+            std::set<std::string> seen;
+            std::string cur = cls;
+            while (!cur.empty()) {
+                if (!seen.insert(cur).second)
+                    return "Cyclic inheritance detected involving class '" + cls + "'";
+                auto it = classBases.find(cur);
+                cur = (it == classBases.end()) ? "" : it->second;
+            }
+        }
+        for (const auto& kv : classNames) {
+            const std::string& cls = kv;
+            auto ovIt = classOverrides.find(cls);
+            if (ovIt != classOverrides.end()) {
+                for (const auto& method : ovIt->second) {
+                    std::string owner;
+                    std::string base = classBases.count(cls) ? classBases[cls] : "";
+                    while (!base.empty()) {
+                        if (classMethods[base].count(method)) { owner = base; break; }
+                        auto bit = classBases.find(base);
+                        base = (bit == classBases.end()) ? "" : bit->second;
+                    }
+                    if (owner.empty())
+                        return "override method '" + method + "' not found in base classes of '" + cls + "'";
+                    size_t derivedArity = classMethodArity[cls][method];
+                    size_t baseArity = classMethodArity[owner][method];
+                    if (derivedArity != baseArity)
+                        return "override method '" + cls + "." + method + "' signature mismatch: expected "
+                               + std::to_string(baseArity) + " args, got " + std::to_string(derivedArity);
+                }
+            }
+            std::vector<std::string> chain;
+            std::set<std::string> seen;
+            std::string cur = cls;
+            while (!cur.empty() && seen.insert(cur).second) {
+                chain.push_back(cur);
+                auto bit = classBases.find(cur);
+                cur = (bit == classBases.end()) ? "" : bit->second;
+            }
+            std::map<std::string, std::string> vtable;
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it)
+                for (const auto& m : classMethods[*it]) vtable[m] = *it;
+            classVTables[cls] = vtable;
+        }
+        return "";
+    }
+
+    // 沿单继承链查找方法定义所属的类
+    std::string resolveMethod(const std::string& cls, const std::string& method) const {
+        std::set<std::string> seen;
+        std::string cur = cls;
+        while (!cur.empty() && seen.insert(cur).second) {
+            auto it = classMethods.find(cur);
+            if (it != classMethods.end() && it->second.count(method)) return cur;
+            auto bit = classBases.find(cur);
+            cur = (bit == classBases.end()) ? "" : bit->second;
+        }
+        return "";
+    }
 
     static std::string I(int n) { return std::string((size_t)n * 4, ' '); }
 
@@ -318,21 +451,16 @@ private:
         if (auto* c = dynamic_cast<const ast::CallExpr*>(&e)) {
             if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
                 if (classNames.count(ve->name))
-                    return { "EkoValue::map(new EkoMap())", EmitRes::VALUE };
+                    return { "eko_new_instance(\"" + escape(ve->name) + "\")", EmitRes::VALUE };
             } else if (auto* me = dynamic_cast<const ast::MemberExpr*>(c->callee.get())) {
-                if (auto* obj = dynamic_cast<const ast::VariableExpr*>(me->object.get())) {
-                    std::string objName = (obj->name == "this") ? "self" : obj->name;
-                    auto it = varClass.find(objName);
-                    if (it != varClass.end() && classMethods[it->second].count(me->member)) {
-                        std::string args;
-                        for (size_t i = 0; i < c->arguments.size(); ++i) {
-                            if (i) args += ", ";
-                            args += emitExprVal(*c->arguments[i]);
-                        }
-                        return { it->second + "_" + me->member + "(" + objName
-                                 + (args.empty() ? "" : ", " + args) + ")", EmitRes::VALUE };
-                    }
+                std::string args;
+                for (size_t i = 0; i < c->arguments.size(); ++i) {
+                    if (i) args += ", ";
+                    args += emitExprVal(*c->arguments[i]);
                 }
+                std::string vec = args.empty() ? "{}" : "{" + args + "}";
+                return { "eko_invoke_virtual(" + emitExprVal(*me->object) + ", \""
+                         + escape(me->member) + "\", " + vec + ")", EmitRes::VALUE };
             }
             std::string callee;
             EmitRes::Kind resKind = EmitRes::VALUE;
@@ -427,6 +555,10 @@ private:
             if (auto* initCall = v->initializer ? dynamic_cast<const ast::CallExpr*>(v->initializer.get()) : nullptr)
                 if (auto* ve = dynamic_cast<const ast::VariableExpr*>(initCall->callee.get()))
                     if (classNames.count(ve->name)) varClass[v->name] = ve->name;
+            if (auto* ve = v->initializer ? dynamic_cast<const ast::VariableExpr*>(v->initializer.get()) : nullptr) {
+                auto it = varClass.find(ve->name);
+                if (it != varClass.end()) varClass[v->name] = it->second;
+            }
             if (numVars.count(v->name)) {
                 if (v->initializer) {
                     EmitRes r = emitExprRaw(*v->initializer);

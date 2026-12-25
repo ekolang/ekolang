@@ -17,7 +17,7 @@
 class BytecodeFile {
 public:
     struct FunctionInfo {
-        uint8_t entry;
+        uint16_t entry;
         uint8_t arity;
         uint8_t nlocals;
         std::string name;
@@ -28,7 +28,7 @@ private:
     static const uint8_t MAGIC1 = 'K';
     static const uint8_t MAGIC2 = 'G';
     static const uint8_t MAGIC3 = 'B';
-    static const uint8_t VERSION = 1;
+    static const uint8_t VERSION = 2;
 
     // 简单的 FNV-1a 哈希，用于源码失效校验（5.5）
     static std::string hashSource(const std::string& src) {
@@ -95,7 +95,7 @@ public:
 
         ofs.put(static_cast<uint8_t>(functions.size()));
         for (const auto& f : functions) {
-            ofs.put(f.entry);
+            writeU16(ofs, f.entry);
             ofs.put(f.arity);
             ofs.put(f.nlocals);
             ofs.put(static_cast<uint8_t>(f.name.size()));
@@ -166,7 +166,7 @@ private:
         functions.clear();
         for (uint8_t i = 0; i < fnCount; ++i) {
             FunctionInfo f;
-            f.entry = static_cast<uint8_t>(ifs.get());
+            f.entry = readU16(ifs);
             f.arity = static_cast<uint8_t>(ifs.get());
             f.nlocals = static_cast<uint8_t>(ifs.get());
             uint8_t nameLen = static_cast<uint8_t>(ifs.get());
