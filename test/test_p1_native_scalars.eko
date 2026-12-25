@@ -1,0 +1,47 @@
+// P1 类型闭环到生成期：int/float -> 原生 double，bool -> 原生 bool
+func add(a: int, b: int): int { return a + b; }
+func isPositive(x: float): bool { return x > 0.0; }
+func negate(b: bool): bool { return not b; }
+func show(b: bool, s: str): str {
+    if (b) { return s; }
+    return "no";
+}
+
+class Base {
+    var v: int = 10;
+    func calc(self, x: int): int { return self.v + x; }
+    func flag(self): bool { return true; }
+}
+class Derived : Base {
+    override func calc(self, x: int): int { return self.v + x * 2; }
+    override func flag(self): bool { return false; }
+}
+
+var i: int = 7;
+var f: float = 1.5;
+var ok: bool = true;
+var msg: str = "ok";
+var d: any = 42;
+
+print(add(i, 3));
+print(isPositive(f));
+print(negate(ok));
+print(show(ok, msg));
+print(not ok);
+print(ok == false);
+print(i + f);
+i = add(i, 5);
+print(i);
+ok = not ok;
+print(ok);
+print(d);
+
+var b: Base = Base();
+var dv: Derived = Derived();
+print(b.calc(3));
+print(dv.calc(3));
+print(b.flag());
+print(dv.flag());
+var poly: Base = Derived();
+print(poly.calc(3));
+print(poly.flag());

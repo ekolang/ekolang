@@ -1,0 +1,8 @@
+// struct 含 own 字段：值拷贝须显式 move
+struct Holder {
+    own xs: List<int>;
+}
+var h: Holder = Holder();
+h.xs = [1, 2];
+var h2: Holder = h;
+print(h2.xs[0]);

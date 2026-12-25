@@ -1,0 +1,6 @@
+// 借用返回不允许：引用只进不出
+func bad<'a>(x: &'a List<int>): &'a List<int> {
+    return x;
+}
+var a: List<int> = [1, 2];
+print(bad(&a));

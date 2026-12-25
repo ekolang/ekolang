@@ -123,6 +123,7 @@ enum class TokenKind : uint8_t {
     LSHIFT,         // <<
     RSHIFT,         // >>
     AMP_CARET,      // &^ 位清除
+    LIFETIME,       // 'a 生命周期标注（P5）
 };
 
 struct Token {
@@ -437,6 +438,14 @@ private:
         return c == ' ' || c == '\t' || c == '\n' || c == '\r';
     }
 
+    // 'a 为生命周期标注；'abc' / 'a' 仍按单引号字符串处理
+    bool looksLikeLifetime() const {
+        if (peek() != '\'' || !isAlpha(peekNext())) return false;
+        size_t p = pos + 1;
+        while (p < length && isAlphaNumeric(source[p])) p++;
+        return !(p < length && source[p] == '\'');
+    }
+
     void skipWhitespace() {
         while (isWhitespace(peek())) advance();
     }
@@ -611,6 +620,11 @@ private:
                     } else if (isDigit(c)) {
                         state = State::NUMBER;
                         current_text += advance();
+                    } else if (looksLikeLifetime()) {
+                        current_text += advance(); // '
+                        while (isAlphaNumeric(peek())) current_text += advance();
+                        addToken(TokenKind::LIFETIME);
+                        state = State::DONE;
                     } else if (c == '"' || c == '\'') {
                         state = State::STRING;
                         advance();
@@ -892,5 +906,110 @@ public:
         }
     }
 };
+
+// P1/P2 编译期布局与容器类型规则（双端共用，与 NativeBackend 生成期一致）
+namespace eko_layout {
+inline std::unordered_set<std::string>& structTypes() {
+    static std::unordered_set<std::string> s;
+    return s;
+}
+inline bool isScalar(const std::string& t) {
+    return t == "int" || t == "float" || t == "bool";
+}
+inline bool isValueType(const std::string& t) {
+    return isScalar(t) || structTypes().count(t) > 0;
+}
+inline std::string scalarNative(const std::string& t) {
+    return t == "bool" ? "bool" : "double";
+}
+struct ContainerType {
+    std::string kind, elem;
+    int length = 0;
+    bool valid = false;
+};
+inline ContainerType parseContainer(const std::string& s) {
+    ContainerType r;
+    auto lt = s.find('<');
+    auto gt = s.rfind('>');
+    if (lt == std::string::npos || gt == std::string::npos || gt <= lt) return r;
+    r.kind = s.substr(0, lt);
+    std::string inner = s.substr(lt + 1, gt - lt - 1);
+    auto comma = inner.find(',');
+    if (r.kind == "List") {
+        if (comma != std::string::npos) return r;
+        r.elem = inner;
+    } else if (r.kind == "Array") {
+        if (comma == std::string::npos) return r;
+        r.elem = inner.substr(0, comma);
+        try { r.length = std::stoi(inner.substr(comma + 1)); } catch (...) { return r; }
+        if (r.length <= 0) return r;
+    } else return r;
+    r.valid = isValueType(r.elem);
+    return r;
+}
+inline std::string nativeType(const std::string& t) {
+    if (isScalar(t)) return scalarNative(t);
+    if (structTypes().count(t)) return "EkoStruct_" + t;
+    auto c = parseContainer(t);
+    if (c.valid) {
+        std::string elemTy = isScalar(c.elem) ? scalarNative(c.elem)
+                                              : "EkoStruct_" + c.elem;
+        if (c.kind == "List") return "EkoList<" + elemTy + ">";
+        return "EkoArray<" + elemTy + ", " + std::to_string(c.length) + ">";
+    }
+    return "EkoValue";
+}
+inline std::unordered_map<std::string, std::pair<int, int>>& structLayouts() {
+    static std::unordered_map<std::string, std::pair<int, int>> m;
+    return m;
+}
+inline bool layoutOf(const std::string& t, int& size, int& align) {
+    if (t == "int" || t == "float") { size = 8; align = 8; return true; }
+    if (t == "bool")                { size = 1; align = 1; return true; }
+    auto sit = structLayouts().find(t);
+    if (sit != structLayouts().end()) {
+        size = sit->second.first; align = sit->second.second; return true;
+    }
+    auto c = parseContainer(t);
+    if (!c.valid) return false;
+    int es = 0, ea = 0;
+    if (!layoutOf(c.elem, es, ea)) return false;
+    if (c.kind == "List") {
+        size = 32; align = 8; // shared_ptr 16 + len 8 + cap 8，与生成的 EkoList<T> 一致
+        return true;
+    }
+    int stride = ((es + ea - 1) / ea) * ea;
+    size = stride * c.length; align = ea;
+    return true;
+}
+template <typename TokVec>
+inline bool parseLayoutTypeFromTokens(const TokVec& tokens, size_t pos,
+                                      size_t& end, std::string& typeName) {
+    if (pos + 2 >= tokens.size() || tokens[pos].kind != TokenKind::IDENTIFIER ||
+        tokens[pos + 1].kind != TokenKind::LT ||
+        tokens[pos + 2].kind != TokenKind::IDENTIFIER) return false;
+    typeName = tokens[pos + 2].text;
+    size_t p = pos + 3;
+    if (p < tokens.size() && tokens[p].kind == TokenKind::LT) {
+        typeName += "<";
+        p++;
+        int depth = 1;
+        while (p < tokens.size() && depth > 0) {
+            if (tokens[p].kind == TokenKind::LT) depth++;
+            else if (tokens[p].kind == TokenKind::GT) depth--;
+            if (depth > 0) {
+                if (tokens[p].kind == TokenKind::COMMA) typeName += ",";
+                else typeName += tokens[p].text;
+            }
+            p++;
+        }
+        if (depth != 0) return false;
+        typeName += ">";
+    }
+    if (p >= tokens.size() || tokens[p].kind != TokenKind::GT) return false;
+    end = p + 1;
+    return true;
+}
+}
 
 #endif

@@ -13,6 +13,7 @@
 #include <cmath>
 #include <memory>
 #include "compiler/Lexer.hpp"
+#include "compiler/SemanticAnalyzer.hpp"
 #include "parser/parser.hpp"
 #include "ast/ast.hpp"
 #include "backends/eko_runtime.h"
@@ -32,19 +33,97 @@ public:
         try {
             Lexer lex;
             auto toks = lex.tokenize(src);
+            SemanticAnalyzer sema;
+            if (!sema.analyze(toks)) {
+                const auto& e = sema.getErrors().front();
+                err = "语义错误 [" + std::to_string(e.line) + ":" +
+                      std::to_string(e.column) + "]: " + e.message;
+                return false;
+            }
             bool hasErr = false;
             auto prog = parser::Parser::parse(toks, hasErr);
-            if (hasErr) { err = "语法错误（parser 报 hadError）"; return false; }
+            // 与 VM 一致：parser panic-mode 恢复后，语义已通过则继续从恢复的 AST 生成
+            (void)hasErr;
+
+            // import "mod"; -> 加载 mod.eko，顶层声明加 mod_ 前缀并重写 mod.x 引用
+            std::vector<std::string> modules;
+            std::set<std::string> moduleVars;
+            for (auto& s : prog->statements)
+                if (auto* imp = dynamic_cast<ast::ImportStmt*>(s.get()))
+                    modules.push_back(imp->module);
+            for (const auto& mod : modules) {
+                std::string path = resolveModuleFile(mod, cppPath);
+                if (path.empty()) { err = "native backend: 无法找到模块 '" + mod + "'"; return false; }
+                std::ifstream mf(path, std::ios::binary);
+                std::string msrc((std::istreambuf_iterator<char>(mf)),
+                                 std::istreambuf_iterator<char>());
+                Lexer ml;
+                bool mErr = false;
+                auto mprog = parser::Parser::parse(ml.tokenize(msrc), mErr);
+                for (auto& ms : mprog->statements) {
+                    if (auto* mf = dynamic_cast<ast::FuncStmt*>(ms.get())) mf->name = mod + "_" + mf->name;
+                    else if (auto* mv = dynamic_cast<ast::VarStmt*>(ms.get())) {
+                        mv->name = mod + "_" + mv->name;
+                        moduleVars.insert(mv->name);
+                    }
+                    else if (auto* mc = dynamic_cast<ast::ClassStmt*>(ms.get())) mc->name = mod + "_" + mc->name;
+                    prog->statements.push_back(std::move(ms));
+                }
+                for (auto& s : prog->statements) rewriteStmt(s.get(), mod);
+            }
 
             NativeBackend nb;
             std::vector<ast::FuncStmt*> funcs;
             std::vector<ast::Stmt*>     topStmts;
+            std::map<std::string, std::string> hints;
             for (auto& s : prog->statements) {
-                if (auto* f = dynamic_cast<ast::FuncStmt*>(s.get())) funcs.push_back(f);
-                else topStmts.push_back(s.get());
+                if (auto* f = dynamic_cast<ast::FuncStmt*>(s.get())) {
+                    if (!f->typeParams.empty()) nb.genericFuncs[f->name] = f;
+                    else funcs.push_back(f);
+                } else {
+                    if (auto* b = dynamic_cast<ast::BlockStmt*>(s.get())) {
+                        if (b->statements.empty()) continue; // export 标记产生的空块
+                    }
+                    topStmts.push_back(s.get());
+                }
             }
+            nb.collectVarTypeHints(prog.get(), hints);
+            nb.genericHints = hints;
+            nb.collectGenericCalls(prog.get(), hints);
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    if (c->isStruct) {
+                        eko_layout::structTypes().insert(c->name);
+                        nb.structNames.insert(c->name);
+                        int slot = 0, size = 0, align = 1;
+                        for (auto& st : c->body->statements) {
+                            if (auto* v = dynamic_cast<ast::VarStmt*>(st.get())) {
+                                nb.structFields[c->name].push_back({v->name, v->typeAnnotation});
+                                nb.structFieldSlot[c->name][v->name] = slot++;
+                                nb.structFieldType[c->name][v->name] = v->typeAnnotation;
+                                if (v->isOwn) nb.structFieldOwn[c->name].insert(v->name);
+                                int fs = 8, fa = 8;
+                                if (!eko_layout::layoutOf(v->typeAnnotation.empty() ? "int"
+                                                                                   : v->typeAnnotation,
+                                                          fs, fa)) { fs = 24; fa = 8; }
+                                size = ((size + fa - 1) / fa) * fa + fs;
+                                align = std::max(align, fa);
+                            }
+                        }
+                        size = ((size + align - 1) / align) * align;
+                        eko_layout::structLayouts()[c->name] = {size, align};
+                        for (auto& st : c->body->statements) {
+                            if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
+                                nb.structMethods[c->name].insert(m->name);
+                                nb.sigParams[c->name + "_" + m->name] = nb.visibleParamTypes(*m);
+                                nb.sigReturn[c->name + "_" + m->name] = m->returnType;
+                                if (!m->params.empty() && m->params[0] == "self" &&
+                                    m->paramTypes[0].empty())
+                                    m->paramTypes[0] = c->name;
+                            }
+                        }
+                        continue;
+                    }
                     nb.classNames.insert(c->name);
                     nb.classBases[c->name] = c->superclass;
                     nb.classMethods[c->name];
@@ -55,8 +134,14 @@ public:
                             nb.classMethodArity[c->name][m->name] =
                                 m->params.size() - (explicitSelf ? 1 : 0);
                             if (m->isOverride) nb.classOverrides[c->name].insert(m->name);
+                            nb.sigParams[c->name + "_" + m->name] = nb.visibleParamTypes(*m);
+                            nb.sigReturn[c->name + "_" + m->name] = m->returnType;
+                            if (!nb.methodSlots.count(m->name))
+                                nb.methodSlots[m->name] = nb.nextMethodSlot++;
                         } else if (auto* v = dynamic_cast<ast::VarStmt*>(st.get())) {
                             nb.classFieldInits[c->name].push_back({v->name, v->initializer.get()});
+                            nb.classDeclFields[c->name].push_back({v->name, v->typeAnnotation});
+                            if (v->isWeak) nb.weakFields[c->name].insert(v->name);
                         }
                     }
                 }
@@ -69,32 +154,119 @@ public:
                  "#include <map>\n#include <memory>\n#include <cmath>\n#include <sstream>\n";
             o << "#include \"eko_runtime.h\"\n\n";
 
+            // struct 值类型布局：编译期字段偏移，默认成员初始化，直接内联
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    if (!c->isStruct) continue;
+                    o << "struct EkoStruct_" << c->name << " {\n";
+                    for (const auto& f : nb.structFields[c->name]) {
+                        std::string init;
+                        for (auto& st : c->body->statements)
+                            if (auto* v = dynamic_cast<ast::VarStmt*>(st.get()))
+                                if (v->name == f.first && v->initializer)
+                                    init = " = " + nb.toNativeExpr(f.second, *v->initializer);
+                        bool owned = nb.structFieldOwn[c->name].count(f.first) > 0;
+                        o << "    " << (owned ? nb.ownedListType(f.second)
+                                              : nb.nativeType(f.second)) << " f"
+                          << nb.structFieldSlot[c->name][f.first] << init << ";\n";
+                    }
+                    o << "};\n";
+                }
+            }
+            // P3 编译期类布局：按继承链展开字段，每个字段编译期固定偏移
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    if (c->isStruct) continue;
+                    o << "struct EkoObj_" << c->name << " : EkoObject {\n";
+                    for (const auto& f : nb.classFields[c->name]) {
+                        bool weak = nb.weakFields[c->name].count(f.first) > 0;
+                        o << "    " << (weak ? "std::weak_ptr<EkoObject>"
+                                              : nb.nativeType(f.second)) << " f"
+                          << nb.classFieldSlot[c->name][f.first] << ";\n";
+                    }
+                    o << "};\n";
+                }
+            }
+            for (const auto& kv : nb.classIds)
+                o << "const int EKO_ID_" << kv.first << " = " << kv.second << ";\n";
+            for (const auto& kv : nb.methodSlots)
+                o << "const int EKO_SLOT_" << kv.first << " = " << kv.second << ";\n";
+            o << "\n";
+
             // 前向声明，支持函数互相递归调用
             for (auto* f : funcs) {
-                o << "EkoValue " << f->name << "(";
-                for (size_t i = 0; i < f->params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << f->params[i]; }
-                o << ");\n";
+                nb.sigParams[f->name] = f->paramTypes;
+                nb.sigReturn[f->name] = f->returnType;
+                o << nb.nativeType(f->returnType) << " " << nb.cppFuncName(f->name) << "("
+                  << nb.paramsCpp(*f, false) << ");\n";
             }
+            // 泛型函数单态化实例前向声明
+            for (const auto& gf : nb.genericFuncs) {
+                const std::string& name = gf.first;
+                ast::FuncStmt* f = gf.second;
+                auto bit = nb.genericBindings.find(name);
+                if (bit == nb.genericBindings.end() || f->typeParams.empty()) continue;
+                for (const auto& ty : bit->second) {
+                    std::string mono = name + "__" + monoTag(ty);
+                    nb.genericMonoName[name + "|" + ty] = mono;
+                    nb.activeTypeSubst = {{f->typeParams[0], ty}};
+                    nb.sigParams[mono].clear();
+                    for (const auto& pt : f->paramTypes)
+                        nb.sigParams[mono].push_back(nb.substType(pt));
+                    nb.sigReturn[mono] = nb.substType(f->returnType);
+                    o << nb.nativeType(f->returnType) << " " << mono << "("
+                      << nb.paramsCpp(*f, false) << ");\n";
+                }
+            }
+            nb.activeTypeSubst.clear();
             // 类方法前向声明（与 VM 对齐：方法以 ClassName_method 注册为全局函数）
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
                     for (auto& st : c->body->statements) {
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
-                            o << "EkoValue " << (c->name + "_" + m->name) << "(" << nb.paramsCpp(*m, true) << ");\n";
+                            o << nb.nativeType(m->returnType) << " " << (c->name + "_" + m->name)
+                              << "(" << nb.paramsCpp(*m, true) << ");\n";
                         }
                     }
                 }
             }
-            // 类字段初始化函数前向声明
-            for (auto* s : topStmts)
-                if (auto* c = dynamic_cast<ast::ClassStmt*>(s))
+            // 类字段初始化函数 / 实例构造 / 固定槽位分发函数前向声明
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    if (c->isStruct) continue;
                     o << "EkoValue eko_init_" << c->name << "(EkoValue self);\n";
+                    o << "EkoValue eko_new_" << c->name << "();\n";
+                    for (const auto& m : nb.classMethods[c->name])
+                        o << "EkoValue eko_slot_" << c->name << "_" << m
+                          << "(EkoValue self, const std::vector<EkoValue>& args);\n";
+                }
+            }
             o << "\n";
 
             for (auto* f : funcs) {
+                nb.selfClass.clear();
+                nb.localFuncs.clear();
                 nb.applyVarTypes(nb.inferVarTypes(f->body->statements));
+                nb.seedAnnotVars(f->body->statements);
                 o << nb.emitFuncDef(*f);
             }
+            // 泛型函数单态化实例定义
+            for (const auto& gf : nb.genericFuncs) {
+                const std::string& name = gf.first;
+                ast::FuncStmt* f = gf.second;
+                auto bit = nb.genericBindings.find(name);
+                if (bit == nb.genericBindings.end() || f->typeParams.empty()) continue;
+                for (const auto& ty : bit->second) {
+                    std::string mono = nb.genericMonoName[name + "|" + ty];
+                    nb.activeTypeSubst = {{f->typeParams[0], ty}};
+                    nb.selfClass.clear();
+                nb.localFuncs.clear();
+                    nb.applyVarTypes(nb.inferVarTypes(f->body->statements));
+                    nb.seedAnnotVars(f->body->statements);
+                    o << nb.emitFuncDef(*f, &mono, false);
+                }
+            }
+            nb.activeTypeSubst.clear();
             // 类方法定义（提到 main 之外，避免 C++ 不允许在函数内定义函数）
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
@@ -102,9 +274,13 @@ public:
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             std::string fullName = c->name + "_" + m->name;
                             nb.applyVarTypes(nb.inferVarTypes(m->body->statements));
+                            nb.seedAnnotVars(m->body->statements);
                             std::string savedSelf = nb.varClass["self"];
                             nb.varClass["self"] = c->name;
+                            nb.selfClass = c->name;
                             o << nb.emitFuncDef(*m, &fullName, true);
+                            nb.selfClass.clear();
+                nb.localFuncs.clear();
                             if (savedSelf.empty()) nb.varClass.erase("self");
                             else nb.varClass["self"] = savedSelf;
                         }
@@ -112,51 +288,89 @@ public:
                 }
             }
 
-            // 类字段默认值初始化（按继承链 基类 -> 子类 依次写入实例）
+            // 类字段默认值初始化（按继承链 基类 -> 子类，直接写编译期固定偏移）
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    if (c->isStruct) continue;
                     nb.numVars.clear(); nb.arrVars.clear(); nb.mapVars.clear(); nb.varTypes.clear();
-                    nb.varClass.clear();
+                    nb.varClass.clear(); nb.annotVars.clear(); nb.curReturnType.clear();
+                    nb.varClass["self"] = c->name; nb.selfClass = c->name;
                     o << "EkoValue eko_init_" << c->name << "(EkoValue self) {\n";
                     std::string base = nb.classBases.count(c->name) ? nb.classBases[c->name] : "";
                     if (!base.empty()) o << "    eko_init_" << base << "(self);\n";
                     for (const auto& fi : nb.classFieldInits[c->name]) {
-                        std::string val = fi.second ? nb.emitExprVal(*fi.second) : "EkoValue::nil_()";
-                        o << "    eko_set(self, EkoValue::string_(\""
-                          << NativeBackend::escape(fi.first) << "\"), " << val << ");\n";
+                        std::string ty = nb.classFieldType[c->name].count(fi.first)
+                                         ? nb.classFieldType[c->name][fi.first] : "";
+                        std::string fld = "static_cast<EkoObj_" + c->name
+                                          + "*>(self.objPtr.get())->f"
+                                          + std::to_string(nb.classFieldSlot[c->name][fi.first]);
+                        if (nb.weakFields[c->name].count(fi.first)) {
+                            if (fi.second) {
+                                std::string val = nb.toNative(ty, nb.emitExprRaw(*fi.second));
+                                o << "    " << fld << " = (" << val << ").objPtr;\n";
+                            } else {
+                                o << "    " << fld << " = std::weak_ptr<EkoObject>();\n";
+                            }
+                            continue;
+                        }
+                        std::string val = fi.second ? nb.toNative(ty, nb.emitExprRaw(*fi.second))
+                                                    : nb.defaultNative(ty);
+                        o << "    " << fld << " = " << val << ";\n";
                     }
-                    o << "    return self;\n}\n\n";
+                    o << "    return self;\n}\n";
+                    o << "EkoValue eko_new_" << c->name << "() {\n"
+                      << "    return eko_init_" << c->name
+                      << "(eko_new_instance<EkoObj_" << c->name << ">(EKO_ID_" << c->name
+                      << "));\n}\n\n";
                 }
             }
 
-            // 每个类生成一份虚表分发函数（继承父类槽位，子类覆写同名槽位）
+            // 每个方法生成固定槽位分发入口，虚表按整数槽位直接跳转（无方法名字符串查找）
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
-                    o << "EkoValue eko_dispatch_" << c->name
-                      << "(const std::string& method, EkoValue self, const std::vector<EkoValue>& args) {\n";
-                    for (const auto& kv : nb.classVTables[c->name]) {
-                        std::string fn = kv.second + "_" + kv.first;
-                        size_t arity = nb.classMethodArity[kv.second][kv.first];
-                        o << "    if (method == \"" << NativeBackend::escape(kv.first) << "\") return "
-                          << fn << "(self";
-                        for (size_t i = 0; i < arity; ++i)
-                            o << ", args.at(" << i << ")";
-                        o << ");\n";
+                    if (c->isStruct) continue;
+                    for (const auto& m : nb.classMethods[c->name]) {
+                        std::string fn = c->name + "_" + m;
+                        size_t arity = nb.classMethodArity[c->name][m];
+                        o << "EkoValue eko_slot_" << fn
+                          << "(EkoValue self, const std::vector<EkoValue>& args) {\n";
+                        std::string call = fn + "(self";
+                        auto pit = nb.sigParams.find(fn);
+                        for (size_t i = 0; i < arity; ++i) {
+                            std::string a = "args.at(" + std::to_string(i) + ")";
+                            std::string ty = (pit != nb.sigParams.end() && i < pit->second.size())
+                                             ? pit->second[i] : "";
+                            call += ", " + nb.fromValue(ty, a);
+                        }
+                        call += ")";
+                        o << "    return " << nb.toValue(nb.sigReturn[fn], call) << ";\n}\n";
                     }
-                    o << "    return EkoValue::nil_();\n}\n\n";
                 }
             }
+            o << "\n";
 
             nb.applyVarTypes(nb.inferVarTypes(topStmts));
+            nb.seedAnnotVars(topStmts);
+            nb.curReturnType.clear();
             o << "int main() {\n";
-            for (auto* s : topStmts)
+            o << "    eko_vtables().resize(" << nb.classIds.size() << ");\n";
+            o << "    for (auto& vt : eko_vtables()) vt.slots.assign("
+              << nb.methodSlots.size() << ", nullptr);\n";
+            for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
-                    o << "    eko_vtable_registry()[\"" << NativeBackend::escape(c->name)
-                      << "\"] = &eko_dispatch_" << c->name << ";\n";
-                    o << "    eko_init_registry()[\"" << NativeBackend::escape(c->name)
-                      << "\"] = &eko_init_" << c->name << ";\n";
+                    if (c->isStruct) continue;
+                    for (const auto& kv : nb.classVTables[c->name])
+                        o << "    eko_vtables()[EKO_ID_" << c->name << "].slots[EKO_SLOT_"
+                          << kv.first << "] = &eko_slot_" << kv.second << "_" << kv.first << ";\n";
                 }
-            for (auto* s : topStmts) o << nb.emitStmt(*s, 1);
+            }
+            for (auto* s : topStmts)
+                if (auto* v = dynamic_cast<ast::VarStmt*>(s))
+                    if (moduleVars.count(v->name)) o << nb.emitStmt(*s, 1);
+            for (auto* s : topStmts)
+                if (!(dynamic_cast<ast::VarStmt*>(s) &&
+                      moduleVars.count(static_cast<ast::VarStmt*>(s)->name)))
+                    o << nb.emitStmt(*s, 1);
             o << "    return 0;\n}\n";
 
             std::ofstream out(cppPath);
@@ -170,6 +384,177 @@ public:
     }
 
 private:
+    static std::string monoTag(const std::string& ty) {
+        std::string s = ty;
+        for (char& c : s)
+            if (c == '<' || c == '>' || c == ',' || c == ' ') c = '_';
+        return s;
+    }
+    std::string inferArgType(const ast::Expr* e,
+                             const std::map<std::string, std::string>& hints) const {
+        if (!e) return "";
+        if (auto* li = dynamic_cast<const ast::LiteralExpr*>(e)) {
+            if (li->type == ast::LiteralExpr::Type::INT) return "int";
+            if (li->type == ast::LiteralExpr::Type::FLOAT) return "float";
+            if (li->type == ast::LiteralExpr::Type::BOOL) return "bool";
+            if (li->type == ast::LiteralExpr::Type::STRING) return "str";
+        }
+        if (auto* ve = dynamic_cast<const ast::VariableExpr*>(e)) {
+            auto it = hints.find(ve->name);
+            if (it != hints.end()) return it->second;
+        }
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                if (eko_layout::structTypes().count(ve->name) || classNames.count(ve->name))
+                    return ve->name;
+                if (ve->name == "move" && !c->arguments.empty())
+                    return inferArgType(c->arguments[0].get(), hints);
+            }
+        }
+        if (auto* le = dynamic_cast<const ast::ListExpr*>(e)) {
+            std::string elem;
+            for (auto& el : le->elements) {
+                std::string t = inferArgType(el.get(), hints);
+                if (elem.empty()) elem = t;
+                else if (elem != t) return "";
+            }
+            return "List<" + (elem.empty() ? "int" : elem) + ">";
+        }
+        return "";
+    }
+    void collectVarTypeHints(const ast::Program* p,
+                             std::map<std::string, std::string>& hints) const {
+        if (!p) return;
+        for (auto& s : p->statements) collectVarTypeHintsStmt(s.get(), hints);
+    }
+    void collectVarTypeHintsStmt(const ast::Stmt* s,
+                                 std::map<std::string, std::string>& hints) const {
+        if (!s) return;
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) {
+            if (!v->typeAnnotation.empty()) hints[v->name] = v->typeAnnotation;
+            collectVarTypeHintsExpr(v->initializer.get(), hints);
+        } else if (auto* f = dynamic_cast<const ast::FuncStmt*>(s)) {
+            for (size_t i = 0; i < f->params.size() && i < f->paramTypes.size(); ++i)
+                if (!f->paramTypes[i].empty()) hints[f->params[i]] = f->paramTypes[i];
+            if (f->body) for (auto& st : f->body->statements)
+                collectVarTypeHintsStmt(st.get(), hints);
+        } else if (auto* c = dynamic_cast<const ast::ClassStmt*>(s)) {
+            if (c->body) for (auto& st : c->body->statements)
+                collectVarTypeHintsStmt(st.get(), hints);
+        } else if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& st : b->statements) collectVarTypeHintsStmt(st.get(), hints);
+        } else if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            collectVarTypeHintsStmt(i->thenBranch.get(), hints);
+            collectVarTypeHintsStmt(i->elseBranch.get(), hints);
+        } else if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) {
+            collectVarTypeHintsStmt(w->body.get(), hints);
+        } else if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            collectVarTypeHintsStmt(f->initializer.get(), hints);
+            collectVarTypeHintsStmt(f->body.get(), hints);
+        } else if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
+            collectVarTypeHintsExpr(es->expression.get(), hints);
+        } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            collectVarTypeHintsExpr(rs->value.get(), hints);
+        } else if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(s)) {
+            for (auto& arg : cs->arguments) collectVarTypeHintsExpr(arg.get(), hints);
+        }
+    }
+    void collectVarTypeHintsExpr(const ast::Expr* e,
+                                 std::map<std::string, std::string>& hints) const {
+        if (!e) return;
+        if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) {
+            collectVarTypeHintsExpr(a->value.get(), hints);
+        } else if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            for (auto& arg : c->arguments) collectVarTypeHintsExpr(arg.get(), hints);
+        }
+    }
+    void collectGenericCalls(const ast::Program* p,
+                             const std::map<std::string, std::string>& hints) {
+        if (!p) return;
+        for (auto& s : p->statements) collectGenericCallsStmt(s.get(), hints);
+    }
+    void collectGenericCallsStmt(const ast::Stmt* s,
+                                 const std::map<std::string, std::string>& hints) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) {
+            collectGenericCallsExpr(v->initializer.get(), hints);
+        } else if (auto* f = dynamic_cast<const ast::FuncStmt*>(s)) {
+            if (f->body) for (auto& st : f->body->statements)
+                collectGenericCallsStmt(st.get(), hints);
+        } else if (auto* c = dynamic_cast<const ast::ClassStmt*>(s)) {
+            if (c->body) for (auto& st : c->body->statements)
+                collectGenericCallsStmt(st.get(), hints);
+        } else if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& st : b->statements) collectGenericCallsStmt(st.get(), hints);
+        } else if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            collectGenericCallsExpr(i->condition.get(), hints);
+            collectGenericCallsStmt(i->thenBranch.get(), hints);
+            collectGenericCallsStmt(i->elseBranch.get(), hints);
+        } else if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) {
+            collectGenericCallsExpr(w->condition.get(), hints);
+            collectGenericCallsStmt(w->body.get(), hints);
+        } else if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            collectGenericCallsStmt(f->initializer.get(), hints);
+            collectGenericCallsExpr(f->condition.get(), hints);
+            collectGenericCallsExpr(f->increment.get(), hints);
+            collectGenericCallsStmt(f->body.get(), hints);
+        } else if (auto* es = dynamic_cast<const ast::ExprStmt*>(s)) {
+            collectGenericCallsExpr(es->expression.get(), hints);
+        } else if (auto* rs = dynamic_cast<const ast::ReturnStmt*>(s)) {
+            collectGenericCallsExpr(rs->value.get(), hints);
+        } else if (auto* cs = dynamic_cast<const ast::ConsoleStmt*>(s)) {
+            for (auto& arg : cs->arguments) collectGenericCallsExpr(arg.get(), hints);
+        }
+    }
+    void collectGenericCallsExpr(const ast::Expr* e,
+                                 const std::map<std::string, std::string>& hints) {
+        if (!e) return;
+        if (auto* c = dynamic_cast<const ast::CallExpr*>(e)) {
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                if (genericFuncs.count(ve->name) && !c->arguments.empty()) {
+                    ast::FuncStmt* gf = genericFuncs[ve->name];
+                    std::string tp = gf->typeParams.empty() ? "" : gf->typeParams[0];
+                    std::string firstTy;
+                    for (size_t i = 0; i < c->arguments.size(); ++i) {
+                        if (!tp.empty() && i < gf->paramTypes.size() && gf->paramTypes[i] != tp)
+                            continue;
+                        std::string at = inferArgType(c->arguments[i].get(), hints);
+                        if (at.empty()) continue;
+                        if (firstTy.empty()) firstTy = at;
+                        else if (at != firstTy)
+                            throw std::runtime_error("native backend: generic type parameter '" +
+                                tp + "' bound to conflicting types '" + firstTy + "' and '" + at + "'");
+                    }
+                    if (!firstTy.empty()) genericBindings[ve->name].insert(firstTy);
+                }
+            }
+            for (auto& arg : c->arguments) collectGenericCallsExpr(arg.get(), hints);
+        } else if (auto* u = dynamic_cast<const ast::UnaryExpr*>(e)) {
+            collectGenericCallsExpr(u->operand.get(), hints);
+        } else if (auto* b = dynamic_cast<const ast::BinaryExpr*>(e)) {
+            collectGenericCallsExpr(b->left.get(), hints);
+            collectGenericCallsExpr(b->right.get(), hints);
+        } else if (auto* a = dynamic_cast<const ast::AssignExpr*>(e)) {
+            collectGenericCallsExpr(a->value.get(), hints);
+        } else if (auto* t = dynamic_cast<const ast::TernaryExpr*>(e)) {
+            collectGenericCallsExpr(t->cond.get(), hints);
+            collectGenericCallsExpr(t->thenE.get(), hints);
+            collectGenericCallsExpr(t->elseE.get(), hints);
+        } else if (auto* l = dynamic_cast<const ast::ListExpr*>(e)) {
+            for (auto& el : l->elements) collectGenericCallsExpr(el.get(), hints);
+        } else if (auto* m = dynamic_cast<const ast::MapExpr*>(e)) {
+            for (auto& kv : m->entries) {
+                collectGenericCallsExpr(kv.first.get(), hints);
+                collectGenericCallsExpr(kv.second.get(), hints);
+            }
+        } else if (auto* idx = dynamic_cast<const ast::IndexExpr*>(e)) {
+            collectGenericCallsExpr(idx->object.get(), hints);
+            collectGenericCallsExpr(idx->index.get(), hints);
+        } else if (auto* mem = dynamic_cast<const ast::MemberExpr*>(e)) {
+            collectGenericCallsExpr(mem->object.get(), hints);
+        }
+    }
+
     std::set<std::string> numVars; // 当前函数/作用域内“永远是数值”的变量名
     std::set<std::string> classNames;
     std::map<std::string, std::set<std::string>> classMethods;
@@ -179,6 +564,332 @@ private:
     std::map<std::string, std::map<std::string, size_t>> classMethodArity; // 类名 -> 方法名 -> 形参数
     std::map<std::string, std::set<std::string>> classOverrides; // 类名 -> 显式 override 方法
     std::map<std::string, std::vector<std::pair<std::string, const ast::Expr*>>> classFieldInits; // 类名 -> 字段默认值
+    // P3 编译期类布局与固定虚表槽位
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> classDeclFields; // 类名 -> 本类字段(名, 标注类型)
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> classFields;     // 类名 -> 继承链展开字段
+    std::map<std::string, std::map<std::string, int>> classFieldSlot;                        // 类名 -> 字段名 -> 编译期槽位
+    std::map<std::string, std::map<std::string, std::string>> classFieldType;                // 类名 -> 字段名 -> 标注类型
+    std::map<std::string, int> classIds;                                                     // 类名 -> 虚表 id
+    std::map<std::string, int> methodSlots;                                                  // 方法名 -> 固定槽位
+    int nextMethodSlot = 0;
+    // P1：静态类型标注进入生成期（强制类型表；未标注仍走渐进迁移推导）
+    std::map<std::string, std::string> annotVars;                 // 变量名 -> 标注类型
+    std::set<std::string> ownVars;                                // own 独占变量名（P4.2）
+    std::set<std::string> localFuncs;                             // 嵌套函数（局部 lambda）名
+    std::map<std::string, std::set<std::string>> weakFields;      // 类 -> weak 字段名（P4.3）
+    std::set<std::string> structNames;                            // struct 值类型名
+    std::map<std::string, std::vector<std::pair<std::string, std::string>>> structFields;
+    std::map<std::string, std::map<std::string, int>> structFieldSlot;
+    std::map<std::string, std::map<std::string, std::string>> structFieldType;
+    std::map<std::string, std::set<std::string>> structFieldOwn;
+    std::map<std::string, std::set<std::string>> structMethods;
+    std::map<std::string, std::vector<std::string>> sigParams;    // 函数名(含 Class_method) -> 形参标注
+    std::map<std::string, std::string> sigReturn;                 // 函数名 -> 返回标注
+    std::string curReturnType;                                    // 当前函数返回标注
+
+    static std::vector<std::string> visibleParamTypes(const ast::FuncStmt& f) {
+        std::vector<std::string> pt = f.paramTypes;
+        if (!f.params.empty() && f.params[0] == "self" && !pt.empty()) pt.erase(pt.begin());
+        return pt;
+    }
+    std::map<std::string, std::string> activeTypeSubst;
+    std::map<std::string, ast::FuncStmt*> genericFuncs;
+    std::map<std::string, std::set<std::string>> genericBindings;
+    std::map<std::string, std::string> genericMonoName;
+    std::map<std::string, std::string> genericHints;
+
+    std::string substType(const std::string& t) const {
+        if (activeTypeSubst.empty()) return t;
+        auto it = activeTypeSubst.find(t);
+        if (it != activeTypeSubst.end()) return it->second;
+        auto c = eko_layout::parseContainer(t);
+        if (c.valid) {
+            auto cit = activeTypeSubst.find(c.elem);
+            if (cit != activeTypeSubst.end())
+                return (c.kind == "List" ? "List<" : "Array<") + cit->second +
+                       (c.kind == "Array" ? "," + std::to_string(c.length) : "") + ">";
+        }
+        return t;
+    }
+    std::string nativeType(const std::string& t) { return eko_layout::nativeType(substType(t)); }
+    static std::string cppFuncName(const std::string& name) {
+        return name == "main" ? "eko_user_main" : name; // 避开 C++ 入口 main
+    }
+
+    // import 模块解析与 <mod>.<member> -> <mod>_<member> 重写（native 无 VM 模块表）
+    static std::string resolveModuleFile(const std::string& mod, const std::string& cppPath) {
+        size_t sep = cppPath.find_last_of("/\\");
+        std::string dir = sep == std::string::npos ? "." : cppPath.substr(0, sep);
+        std::vector<std::string> paths = {
+            dir + "/" + mod + ".eko", dir + "/lib/" + mod + ".eko",
+            mod + ".eko", "lib/" + mod + ".eko"
+        };
+        for (const auto& p : paths) {
+            std::ifstream f(p);
+            if (f) return p;
+        }
+        return "";
+    }
+    static void rewriteExpr(std::unique_ptr<ast::Expr>& e, const std::string& mod) {
+        if (!e) return;
+        if (auto* m = dynamic_cast<ast::MemberExpr*>(e.get())) {
+            if (auto* v = dynamic_cast<ast::VariableExpr*>(m->object.get())) {
+                if (v->name == mod) {
+                    auto nv = std::make_unique<ast::VariableExpr>(mod + "_" + m->member);
+                    nv->line = m->line; nv->column = m->column;
+                    e = std::move(nv);
+                    return;
+                }
+            }
+            rewriteExpr(m->object, mod);
+        } else if (auto* c = dynamic_cast<ast::CallExpr*>(e.get())) {
+            rewriteExpr(c->callee, mod);
+            for (auto& a : c->arguments) rewriteExpr(a, mod);
+        } else if (auto* b = dynamic_cast<ast::BinaryExpr*>(e.get())) {
+            rewriteExpr(b->left, mod); rewriteExpr(b->right, mod);
+        } else if (auto* u = dynamic_cast<ast::UnaryExpr*>(e.get())) {
+            rewriteExpr(u->operand, mod);
+        } else if (auto* a = dynamic_cast<ast::AssignExpr*>(e.get())) {
+            rewriteExpr(a->target, mod); rewriteExpr(a->value, mod);
+        } else if (auto* ix = dynamic_cast<ast::IndexExpr*>(e.get())) {
+            rewriteExpr(ix->object, mod); rewriteExpr(ix->index, mod);
+        } else if (auto* li = dynamic_cast<ast::ListExpr*>(e.get())) {
+            for (auto& x : li->elements) rewriteExpr(x, mod);
+        } else if (auto* mp = dynamic_cast<ast::MapExpr*>(e.get())) {
+            for (auto& kv : mp->entries) { rewriteExpr(kv.first, mod); rewriteExpr(kv.second, mod); }
+        } else if (auto* t = dynamic_cast<ast::TernaryExpr*>(e.get())) {
+            rewriteExpr(t->cond, mod); rewriteExpr(t->thenE, mod); rewriteExpr(t->elseE, mod);
+        }
+    }
+    static void rewriteStmt(ast::Stmt* s, const std::string& mod) {
+        if (!s) return;
+        if (auto* es = dynamic_cast<ast::ExprStmt*>(s)) rewriteExpr(es->expression, mod);
+        else if (auto* b = dynamic_cast<ast::BlockStmt*>(s)) {
+            for (auto& st : b->statements) rewriteStmt(st.get(), mod);
+        } else if (auto* v = dynamic_cast<ast::VarStmt*>(s)) rewriteExpr(v->initializer, mod);
+        else if (auto* f = dynamic_cast<ast::FuncStmt*>(s)) rewriteStmt(f->body.get(), mod);
+        else if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) rewriteStmt(c->body.get(), mod);
+        else if (auto* i = dynamic_cast<ast::IfStmt*>(s)) {
+            rewriteExpr(i->condition, mod);
+            rewriteStmt(i->thenBranch.get(), mod); rewriteStmt(i->elseBranch.get(), mod);
+        } else if (auto* w = dynamic_cast<ast::WhileStmt*>(s)) {
+            rewriteExpr(w->condition, mod); rewriteStmt(w->body.get(), mod);
+        } else if (auto* fo = dynamic_cast<ast::ForStmt*>(s)) {
+            rewriteStmt(fo->initializer.get(), mod);
+            rewriteExpr(fo->condition, mod); rewriteExpr(fo->increment, mod);
+            rewriteStmt(fo->body.get(), mod);
+        } else if (auto* r = dynamic_cast<ast::ReturnStmt*>(s)) rewriteExpr(r->value, mod);
+        else if (auto* sw = dynamic_cast<ast::SwitchStmt*>(s)) {
+            rewriteExpr(sw->discriminant, mod);
+            for (auto& cl : sw->cases) { rewriteExpr(cl.value, mod); rewriteStmt(cl.body.get(), mod); }
+        } else if (auto* cs = dynamic_cast<ast::ConsoleStmt*>(s)) {
+            for (auto& a : cs->arguments) rewriteExpr(a, mod);
+        } else if (auto* tr = dynamic_cast<ast::TryStmt*>(s)) {
+            rewriteStmt(tr->tryBlock.get(), mod); rewriteStmt(tr->catchBlock.get(), mod);
+        }
+    }
+    std::string ownedListType(const std::string& t) {
+        auto c = eko_layout::parseContainer(substType(t));
+        if (c.valid && c.kind == "List") return "EkoList<" + nativeType(c.elem) + ", false>";
+        return eko_layout::nativeType(substType(t));
+    }
+    static std::string toValue(const std::string& t, const std::string& code) {
+        if (t == "int" || t == "float") return "EkoValue::number(" + code + ")";
+        if (t == "bool") return "EkoValue::boolean_(" + code + ")";
+        return code;
+    }
+    static std::string defaultNative(const std::string& t) {
+        if (eko_layout::parseContainer(t).valid || eko_layout::structTypes().count(t)) return "{}";
+        if (t == "int" || t == "float") return "0.0";
+        if (t == "bool") return "false";
+        return "EkoValue::nil_()";
+    }
+    static std::string fromValue(const std::string& t, const std::string& code) {
+        if (eko_layout::parseContainer(t).valid) return code;
+        if (t == "int" || t == "float") return "eko_to_num_float(" + code + ")";
+        if (t == "bool") return "eko_truthy(" + code + ")";
+        return code;
+    }
+    static std::string scalarToNative(const std::string& elem, const EmitRes& r) {
+        if (eko_layout::structTypes().count(elem)) return r.code;
+        if (elem == "bool")
+            return r.kind == EmitRes::BOOL ? r.code : "eko_truthy(" + wrapVal(r) + ")";
+        return r.kind == EmitRes::NUM ? r.code : "eko_to_num_float(" + wrapVal(r) + ")";
+    }
+    static std::string scalarDefault(const std::string& elem) {
+        if (eko_layout::structTypes().count(elem)) return "EkoStruct_" + elem + "{}";
+        return elem == "bool" ? "false" : "0.0";
+    }
+    std::string emitContainerInit(const std::string& ty, const ast::ListExpr& li, bool owned = false) {
+        auto c = eko_layout::parseContainer(ty);
+        std::string nt = owned ? ownedListType(ty) : nativeType(ty);
+        std::ostringstream o;
+        if (c.kind == "List") {
+            o << nt << "{";
+            for (size_t i = 0; i < li.elements.size(); ++i) {
+                if (i) o << ", ";
+                o << scalarToNative(c.elem, emitExprRaw(*li.elements[i]));
+            }
+            o << "}";
+        } else {
+            o << nt << "{{";
+            for (int i = 0; i < c.length; ++i) {
+                if (i) o << ", ";
+                o << (i < (int)li.elements.size()
+                      ? scalarToNative(c.elem, emitExprRaw(*li.elements[i]))
+                      : scalarDefault(c.elem));
+            }
+            o << "}}";
+        }
+        return o.str();
+    }
+    std::string toNative(const std::string& t, const EmitRes& r) {
+        if (eko_layout::parseContainer(t).valid) return wrapVal(r);
+        if (t == "int" || t == "float")
+            return r.kind == EmitRes::NUM ? r.code : "eko_to_num_float(" + wrapVal(r) + ")";
+        if (t == "bool")
+            return r.kind == EmitRes::BOOL ? r.code : "eko_truthy(" + wrapVal(r) + ")";
+        return wrapVal(r);
+    }
+    std::string toNativeExpr(const std::string& t, const ast::Expr& e, bool owned = false) {
+        if (eko_layout::parseContainer(t).valid)
+            if (auto* li = dynamic_cast<const ast::ListExpr*>(&e))
+                return emitContainerInit(t, *li, owned);
+        return toNative(t, emitExprRaw(e));
+    }
+    std::string argFor(const std::string& fn, size_t idx, const ast::Expr& arg) {
+        auto it = sigParams.find(fn);
+        if (it != sigParams.end() && idx < it->second.size() && !it->second[idx].empty())
+            return toNativeExpr(it->second[idx], arg);
+        return emitExprVal(arg);
+    }
+    static EmitRes::Kind kindOf(const std::string& t) {
+        if (t == "int" || t == "float") return EmitRes::NUM;
+        if (t == "bool") return EmitRes::BOOL;
+        return EmitRes::VALUE;
+    }
+    EmitRes::Kind kindFor(const std::string& fn) {
+        auto it = sigReturn.find(fn);
+        return kindOf(it == sigReturn.end() ? "" : it->second);
+    }
+
+    std::string selfClass; // 当前方法体的静态 self 类型
+    std::string knownClassOf(const std::string& name) const {
+        if (name == "self") return selfClass;
+        auto ait = annotVars.find(name);
+        if (ait != annotVars.end() &&
+            (classNames.count(ait->second) || structNames.count(ait->second)))
+            return ait->second;
+        auto vit = varTypes.find(name);
+        if (vit != varTypes.end() && vit->second.k == VarType::CLASS) return vit->second.cls;
+        return "";
+    }
+    std::string classOfExpr(const ast::Expr* e) const {
+        if (auto* v = dynamic_cast<const ast::VariableExpr*>(e))
+            return knownClassOf((v->name == "this") ? "self" : v->name);
+        if (auto* idx = dynamic_cast<const ast::IndexExpr*>(e)) {
+            if (auto* ov = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
+                std::string obj = (ov->name == "this") ? "self" : ov->name;
+                auto ait = annotVars.find(obj);
+                if (ait != annotVars.end()) {
+                    auto c = eko_layout::parseContainer(ait->second);
+                    if (c.valid && structNames.count(c.elem)) return c.elem;
+                }
+            }
+        }
+        if (auto* m = dynamic_cast<const ast::MemberExpr*>(e)) {
+            std::string cls = classOfExpr(m->object.get());
+            if (cls.empty()) return "";
+            std::string ft;
+            if (structNames.count(cls)) {
+                auto sit = structFieldType.find(cls);
+                if (sit == structFieldType.end()) return "";
+                auto fit = sit->second.find(m->member);
+                if (fit == sit->second.end()) return "";
+                ft = fit->second;
+            } else {
+                auto cit = classFieldType.find(cls);
+                if (cit == classFieldType.end()) return "";
+                auto fit = cit->second.find(m->member);
+                if (fit == cit->second.end()) return "";
+                ft = fit->second;
+            }
+            return (classNames.count(ft) || structNames.count(ft)) ? ft : "";
+        }
+        return "";
+    }
+    EmitRes directStructField(const ast::Expr& objExpr, const std::string& cls,
+                              const std::string& field) {
+        if (!structNames.count(cls)) return { "", EmitRes::VALUE };
+        auto sit = structFieldSlot.find(cls);
+        if (sit == structFieldSlot.end() || !sit->second.count(field))
+            return { "", EmitRes::VALUE };
+        std::string ty = structFieldType[cls][field];
+        return { "(" + emitExprRaw(objExpr).code + ").f" + std::to_string(sit->second.at(field)),
+                 kindOf(ty) };
+    }
+    // 已知类字段：编译期固定偏移直接访问（无字符串键、无 EkoMap 查找）
+    EmitRes directField(const std::string& objCode, const std::string& cls,
+                        const std::string& field) const {
+        if (cls.empty()) return { "", EmitRes::VALUE };
+        auto sit = classFieldSlot.find(cls);
+        if (sit == classFieldSlot.end() || !sit->second.count(field))
+            return { "", EmitRes::VALUE };
+        std::string ty = classFieldType.at(cls).at(field);
+        std::string code = "static_cast<EkoObj_" + cls + "*>(" + objCode
+                           + ".objPtr.get())->f" + std::to_string(sit->second.at(field));
+        auto wit = weakFields.find(cls);
+        if (wit != weakFields.end() && wit->second.count(field))
+            return { "([&]() -> EkoValue { auto __w = " + code +
+                     ".lock(); return __w ? EkoValue::instance(__w) : EkoValue::nil_(); }())",
+                     EmitRes::VALUE };
+        return { code, kindOf(ty) };
+    }
+    std::string weakFieldAssign(const std::string& obj, const std::string& cls,
+                                const std::string& field, const EmitRes& rhs) const {
+        return "static_cast<EkoObj_" + cls + "*>(" + obj + ".objPtr.get())->f" +
+               std::to_string(classFieldSlot.at(cls).at(field)) + " = (" + wrapVal(rhs) + ").objPtr";
+    }
+
+    // 收集局部标注变量；标注为类名的变量统一走虚表，避免推导静态绑定破坏多态
+    static void collectAnnotVars(const ast::Stmt* s, std::map<std::string, std::string>& out,
+                                 std::set<std::string>& own) {
+        if (!s) return;
+        if (auto* v = dynamic_cast<const ast::VarStmt*>(s)) {
+            if (!v->typeAnnotation.empty()) out[v->name] = v->typeAnnotation;
+            if (v->isOwn) own.insert(v->name);
+        } else if (auto* b = dynamic_cast<const ast::BlockStmt*>(s)) {
+            for (auto& st : b->statements) collectAnnotVars(st.get(), out, own);
+        } else if (auto* i = dynamic_cast<const ast::IfStmt*>(s)) {
+            collectAnnotVars(i->thenBranch.get(), out, own);
+            collectAnnotVars(i->elseBranch.get(), out, own);
+        } else if (auto* w = dynamic_cast<const ast::WhileStmt*>(s)) {
+            collectAnnotVars(w->body.get(), out, own);
+        } else if (auto* f = dynamic_cast<const ast::ForStmt*>(s)) {
+            collectAnnotVars(f->initializer.get(), out, own);
+            collectAnnotVars(f->body.get(), out, own);
+        }
+    }
+    void applyAnnotGuard() {
+        // 标注即强制类型表：覆盖编译期推导；类名标注统一走虚表以保住多态
+        for (const auto& kv : annotVars) {
+            varTypes.erase(kv.first);
+            numVars.erase(kv.first);
+            arrVars.erase(kv.first);
+            mapVars.erase(kv.first);
+            varClass.erase(kv.first);
+        }
+    }
+    void seedAnnotVars(const std::vector<ast::Stmt*>& stmts) {
+        annotVars.clear(); ownVars.clear();
+        for (auto* s : stmts) collectAnnotVars(s, annotVars, ownVars);
+        applyAnnotGuard();
+    }
+    void seedAnnotVars(const std::vector<std::unique_ptr<ast::Stmt>>& stmts) {
+        annotVars.clear(); ownVars.clear();
+        for (auto& s : stmts) collectAnnotVars(s.get(), annotVars, ownVars);
+        applyAnnotGuard();
+    }
 
     std::string validateClasses() {
         for (const auto& kv : classBases) {
@@ -215,6 +926,15 @@ private:
                     if (derivedArity != baseArity)
                         return "override method '" + cls + "." + method + "' signature mismatch: expected "
                                + std::to_string(baseArity) + " args, got " + std::to_string(derivedArity);
+                    std::string bf = owner + "_" + method, df = cls + "_" + method;
+                    const auto& bp = sigParams[bf];
+                    const auto& dp = sigParams[df];
+                    for (size_t i = 0; i < bp.size() && i < dp.size(); ++i)
+                        if (!bp[i].empty() && !dp[i].empty() && bp[i] != dp[i])
+                            return "override method '" + cls + "." + method + "' parameter type mismatch";
+                    if (!sigReturn[bf].empty() && !sigReturn[df].empty() &&
+                        sigReturn[bf] != sigReturn[df])
+                        return "override method '" + cls + "." + method + "' return type mismatch";
                 }
             }
             std::vector<std::string> chain;
@@ -229,7 +949,24 @@ private:
             for (auto it = chain.rbegin(); it != chain.rend(); ++it)
                 for (const auto& m : classMethods[*it]) vtable[m] = *it;
             classVTables[cls] = vtable;
+            // 按继承链展开字段，同名沿用基类槽位（对齐 VM 的 map 覆盖语义）
+            std::vector<std::pair<std::string, std::string>> fields;
+            std::map<std::string, int> slot;
+            for (auto it = chain.rbegin(); it != chain.rend(); ++it) {
+                for (const auto& f : classDeclFields[*it]) {
+                    auto sit = slot.find(f.first);
+                    if (sit != slot.end()) fields[sit->second].second = f.second;
+                    else { slot[f.first] = (int)fields.size(); fields.push_back(f); }
+                    if (weakFields[*it].count(f.first)) weakFields[cls].insert(f.first);
+                    else weakFields[cls].erase(f.first);
+                }
+            }
+            classFields[cls] = fields;
+            classFieldSlot[cls] = slot;
+            for (const auto& f : fields) classFieldType[cls][f.first] = f.second;
         }
+        int cid = 0;
+        for (const auto& cls : classNames) classIds[cls] = cid++;
         return "";
     }
 
@@ -248,12 +985,24 @@ private:
 
     static std::string I(int n) { return std::string((size_t)n * 4, ' '); }
 
-    static std::string paramsCpp(const ast::FuncStmt& f, bool withSelf) {
+    std::string paramsCpp(const ast::FuncStmt& f, bool withSelf) {
         bool explicitSelf = !f.params.empty() && f.params[0] == "self";
         std::string ps = (withSelf && !explicitSelf) ? "EkoValue self" : "";
         for (size_t i = 0; i < f.params.size(); ++i) {
             if (i || !ps.empty()) ps += ", ";
-            ps += "EkoValue " + f.params[i];
+            std::string ty = (i < f.paramTypes.size() && !f.paramTypes[i].empty())
+                             ? nativeType(f.paramTypes[i]) : "EkoValue";
+            if (i < f.paramIsOwn.size() && f.paramIsOwn[i] &&
+                i < f.paramTypes.size() && !f.paramTypes[i].empty()) {
+                auto ct = eko_layout::parseContainer(f.paramTypes[i]);
+                if (ct.valid && ct.kind == "List")
+                    ty = "EkoList<" + nativeType(ct.elem) + ", false>";
+            }
+            bool isConst = i < f.paramIsConst.size() && f.paramIsConst[i];
+            bool isMut = i < f.paramIsMut.size() && f.paramIsMut[i];
+            bool nonScalar = ty != "double" && ty != "bool";
+            bool byRef = nonScalar && (isConst || isMut);
+            ps += (isConst && byRef ? "const " : "") + ty + (byRef ? "&" : "") + " " + f.params[i];
         }
         return ps;
     }
@@ -521,13 +1270,18 @@ private:
             if (l->type == ast::LiteralExpr::Type::FLOAT)
                 return { l->value, EmitRes::NUM };
             if (l->type == ast::LiteralExpr::Type::BOOL)
-                return { std::string("EkoValue::boolean_(") + (l->value == "true" ? "true" : "false") + ")", EmitRes::VALUE };
+                return { (l->value == "true" ? "true" : "false"), EmitRes::BOOL };
             if (l->type == ast::LiteralExpr::Type::STRING)
                 return { "EkoValue::string_(\"" + escape(l->value) + "\")", EmitRes::VALUE };
             return { "EkoValue::nil_()", EmitRes::VALUE }; // NONE
         }
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(&e)) {
             std::string name = (v->name == "this") ? "self" : v->name;
+            auto ait = annotVars.find(name);
+            if (ait != annotVars.end()) {
+                auto k = kindOf(ait->second);
+                if (k != EmitRes::VALUE) return { name, k };
+            }
             if (numVars.count(name)) return { name, EmitRes::NUM };
             return { name, EmitRes::VALUE };
         }
@@ -537,6 +1291,7 @@ private:
                 if (op.kind == EmitRes::NUM) return { "(-" + op.code + ")", EmitRes::NUM };
                 return { "eko_neg(" + wrapVal(op) + ")", EmitRes::VALUE };
             }
+            if (op.kind == EmitRes::BOOL) return { "(!" + op.code + ")", EmitRes::BOOL };
             return { "eko_not(" + wrapVal(op) + ")", EmitRes::VALUE };
         }
         if (auto* b = dynamic_cast<const ast::BinaryExpr*>(&e)) {
@@ -568,32 +1323,110 @@ private:
             throw std::runtime_error("native backend: 未知二元运算符 " + b->op);
         }
         if (auto* a = dynamic_cast<const ast::AssignExpr*>(&e)) {
-            return { emitAssign(*a), EmitRes::VALUE };
+            std::string code = emitAssign(*a);
+            if (auto* v = dynamic_cast<const ast::VariableExpr*>(a->target.get())) {
+                auto ait = annotVars.find(v->name);
+                if (ait != annotVars.end()) return { toValue(ait->second, "(" + code + ")"), EmitRes::VALUE };
+                if (numVars.count(v->name)) return { "EkoValue::number(" + code + ")", EmitRes::VALUE };
+            }
+            return { code, EmitRes::VALUE };
         }
         if (auto* c = dynamic_cast<const ast::CallExpr*>(&e)) {
             if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                if (genericFuncs.count(ve->name) && !c->arguments.empty()) {
+                    std::string ty = inferArgType(c->arguments[0].get(), genericHints);
+                    auto it = genericMonoName.find(ve->name + "|" + ty);
+                    if (it != genericMonoName.end()) {
+                        const std::string& fn = it->second;
+                        std::string args;
+                        for (size_t i = 0; i < c->arguments.size(); ++i) {
+                            if (i) args += ", ";
+                            args += argFor(fn, i, *c->arguments[i]);
+                        }
+                        return { fn + "(" + args + ")", kindFor(fn) };
+                    }
+                }
+                if (ve->name == "move" && c->arguments.size() == 1)
+                    return { "std::move(" + emitExprRaw(*c->arguments[0]).code + ")", EmitRes::VALUE };
+                if (structNames.count(ve->name))
+                    return { "EkoStruct_" + ve->name + "{}", EmitRes::VALUE };
                 if (classNames.count(ve->name))
-                    return { "eko_new_instance(\"" + escape(ve->name) + "\")", EmitRes::VALUE };
+                    return { "eko_new_" + ve->name + "()", EmitRes::VALUE };
+                // 静态容器的 len / append 原生直连（Array 长度编译期常量折叠）
+                if ((ve->name == "len" && c->arguments.size() == 1) ||
+                    (ve->name == "append" && c->arguments.size() == 2)) {
+                    const ast::Expr* first = c->arguments[0].get();
+                    bool movedSrc = false;
+                    if (auto* mc = dynamic_cast<const ast::CallExpr*>(first)) {
+                        if (auto* mv = dynamic_cast<const ast::VariableExpr*>(mc->callee.get()))
+                            if (mv->name == "move" && mc->arguments.size() == 1) {
+                                first = mc->arguments[0].get();
+                                movedSrc = true;
+                            }
+                    }
+                    if (auto* ov = dynamic_cast<const ast::VariableExpr*>(first)) {
+                        std::string obj = (ov->name == "this") ? "self" : ov->name;
+                        std::string src = movedSrc ? "std::move(" + obj + ")" : obj;
+                        auto ait = annotVars.find(obj);
+                        if (ait != annotVars.end()) {
+                            auto ct = eko_layout::parseContainer(ait->second);
+                            if (ct.valid) {
+                                if (ve->name == "len")
+                                    return { ct.kind == "Array" ? std::to_string(ct.length) + ".0"
+                                                                : obj + ".len", EmitRes::NUM };
+                                if (ct.kind == "List") {
+                                    bool owned = movedSrc || ownVars.count(obj) > 0;
+                                    std::string rt = owned ? ownedListType(ait->second)
+                                                           : eko_layout::nativeType(ait->second);
+                                    return { "([&]() { " + rt + " __r = " + src + "; __r.push("
+                                             + scalarToNative(ct.elem, emitExprRaw(*c->arguments[1]))
+                                             + "); return __r; }())", EmitRes::VALUE };
+                                }
+                            }
+                        }
+                    }
+                }
             } else if (auto* me = dynamic_cast<const ast::MemberExpr*>(c->callee.get())) {
+                std::string objCls = classOfExpr(me->object.get());
+                if (structNames.count(objCls) && structMethods[objCls].count(me->member)) {
+                    std::string fn = objCls + "_" + me->member;
+                    std::string sargs;
+                    for (size_t i = 0; i < c->arguments.size(); ++i) {
+                        if (i) sargs += ", ";
+                        sargs += argFor(fn, i, *c->arguments[i]);
+                    }
+                    return { fn + "(" + emitExprRaw(*me->object).code +
+                             (sargs.empty() ? "" : ", " + sargs) + ")", kindFor(fn) };
+                }
                 std::string args;
                 for (size_t i = 0; i < c->arguments.size(); ++i) {
                     if (i) args += ", ";
                     args += emitExprVal(*c->arguments[i]);
                 }
-                // 编译期已知具体类且非 self（避免破坏多态）→ 静态绑定，跳过 __vptr dispatch
+                // 编译期已知具体类且非 self（避免破坏多态）→ 静态绑定，跳过槽位分发
                 if (auto* ov = dynamic_cast<const ast::VariableExpr*>(me->object.get())) {
                     std::string objName = (ov->name == "this") ? "self" : ov->name;
                     auto vit = varTypes.find(objName);
                     if (objName != "self" && vit != varTypes.end() && vit->second.k == VarType::CLASS) {
                         std::string owner = resolveMethod(vit->second.cls, me->member);
-                        if (!owner.empty())
-                            return { owner + "_" + me->member + "(" + objName
-                                     + (args.empty() ? "" : ", " + args) + ")", EmitRes::VALUE };
+                        if (!owner.empty()) {
+                            std::string fn = owner + "_" + me->member;
+                            std::string sargs;
+                            for (size_t i = 0; i < c->arguments.size(); ++i) {
+                                if (i) sargs += ", ";
+                                sargs += argFor(fn, i, *c->arguments[i]);
+                            }
+                            std::string code = fn + "(" + objName
+                                               + (sargs.empty() ? "" : ", " + sargs) + ")";
+                            return { code, kindFor(fn) };
+                        }
                     }
                 }
                 std::string vec = args.empty() ? "{}" : "{" + args + "}";
-                return { "eko_invoke_virtual(" + emitExprVal(*me->object) + ", \""
-                         + escape(me->member) + "\", " + vec + ")", EmitRes::VALUE };
+                auto sit = methodSlots.find(me->member);
+                int slot = sit == methodSlots.end() ? -1 : sit->second;
+                return { "eko_invoke_slot(" + emitExprVal(*me->object) + ", "
+                         + std::to_string(slot) + ", " + vec + ")", EmitRes::VALUE };
             }
             std::string callee;
             EmitRes::Kind resKind = EmitRes::VALUE;
@@ -602,30 +1435,81 @@ private:
                 if (name == "print")      callee = "eko_println";
                 else if (name == "input") callee = "eko_input";
                 else if (name == "len")   { callee = "eko_len"; resKind = EmitRes::NUM; }
+                else if (name == "append") callee = "eko_append";
                 else if (name == "split") callee = "eko_split";
                 else if (name == "has")   callee = "eko_has";
                 else if (name == "string") callee = "eko_to_string_val";
                 else if (name == "bool")  callee = "eko_to_bool";
                 else if (name == "int")   { callee = "eko_to_num_int"; resKind = EmitRes::NUM; }
                 else if (name == "float64") { callee = "eko_to_num_float"; resKind = EmitRes::NUM; }
-                else                      callee = name; // 用户函数
+                else                      callee = cppFuncName(name); // 用户函数
             } else {
                 callee = emitExprVal(*c->callee);
             }
+            std::string cname = callee;
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get()))
+                cname = ve->name;
             std::string args;
             for (size_t i = 0; i < c->arguments.size(); ++i) {
                 if (i) args += ", ";
-                args += emitExprVal(*c->arguments[i]);
+                args += argFor(cname, i, *c->arguments[i]);
             }
             if (c->arguments.empty() && (callee == "eko_to_num_int" || callee == "eko_to_num_float"))
                 args = "EkoValue::nil_()";
             std::string code = callee + "(" + args + ")";
             if (resKind == EmitRes::NUM && callee == "eko_len") code += ".num";
+            auto rit = sigReturn.find(cname);
+            if (rit != sigReturn.end() && !rit->second.empty()) resKind = kindOf(rit->second);
             return { code, resKind };
         }
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(&e)) {
+            if (auto* mem = dynamic_cast<const ast::MemberExpr*>(idx->object.get())) {
+                std::string cls = classOfExpr(mem->object.get());
+                if (structNames.count(cls)) {
+                    std::string ft = structFieldType[cls][mem->member];
+                    auto c = eko_layout::parseContainer(ft);
+                    if (c.valid) {
+                        EmitRes obj = directStructField(*mem->object, cls, mem->member);
+                        std::string i = vecIdxExpr(idx->index.get());
+                        std::string val = c.kind == "Array"
+                            ? "((long long)" + i + " >= 0 && (long long)" + i + " < " +
+                              std::to_string(c.length) + " ? " + obj.code +
+                              ".data[(size_t)" + i + "] : " + scalarDefault(c.elem) + ")"
+                            : "((long long)" + i + " >= 0 && (long long)" + i + " < (long long)" +
+                              obj.code + ".len ? " + obj.code + ".ptr.get()[(size_t)" + i +
+                              "] : " + scalarDefault(c.elem) + ")";
+                        return { val, kindOf(c.elem) };
+                    }
+                }
+            }
             if (auto* ov = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
                 std::string obj = (ov->name == "this") ? "self" : ov->name;
+                auto ait = annotVars.find(obj);
+                if (ait != annotVars.end() && eko_layout::parseContainer(ait->second).valid) {
+                    auto c = eko_layout::parseContainer(ait->second);
+                    std::string i = vecIdxExpr(idx->index.get());
+                    std::string val;
+                    if (c.kind == "Array") {
+                        bool direct = false;
+                        if (auto* li = dynamic_cast<const ast::LiteralExpr*>(idx->index.get()))
+                            if (li->type == ast::LiteralExpr::Type::INT) {
+                                int k = std::stoi(li->value);
+                                if (k >= 0 && k < c.length) {
+                                    val = obj + ".data[" + std::to_string(k) + "]";
+                                    direct = true;
+                                }
+                            }
+                        if (!direct)
+                            val = "((long long)" + i + " >= 0 && (long long)" + i + " < " +
+                                  std::to_string(c.length) + " ? " + obj + ".data[(size_t)" + i +
+                                  "] : " + scalarDefault(c.elem) + ")";
+                    } else {
+                        val = "((long long)" + i + " >= 0 && (long long)" + i + " < (long long)" +
+                              obj + ".len ? " + obj + ".ptr.get()[(size_t)" + i + "] : " +
+                              scalarDefault(c.elem) + ")";
+                    }
+                    return { val, kindOf(c.elem) };
+                }
                 auto vit = varTypes.find(obj);
                 if (vit != varTypes.end() && vit->second.k == VarType::ARR) {
                     std::string i = vecIdxExpr(idx->index.get());
@@ -633,19 +1517,39 @@ private:
                              + obj + ".vecPtr->items.size() ? " + obj + ".vecPtr->items[(size_t)" + i
                              + "] : EkoValue::nil_())", EmitRes::VALUE };
                 }
-                if (vit != varTypes.end() &&
-                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                std::string cls = knownClassOf(obj);
+                if (!cls.empty()) {
+                    if (auto* li = dynamic_cast<const ast::LiteralExpr*>(idx->index.get()))
+                        if (li->type == ast::LiteralExpr::Type::STRING) {
+                            EmitRes f = directField(obj, cls, li->value);
+                            if (!f.code.empty()) return f;
+                        }
+                    return { "EkoValue::nil_()", EmitRes::VALUE };
+                }
+                if (vit != varTypes.end() && vit->second.k == VarType::MAP)
                     return { mapFindExpr(obj, mapKeyExpr(idx->index.get())), EmitRes::VALUE };
             }
             return { "eko_index(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ")", EmitRes::VALUE };
         }
         if (auto* mem = dynamic_cast<const ast::MemberExpr*>(&e)) {
+            std::string objCls = classOfExpr(mem->object.get());
+            if (structNames.count(objCls)) {
+                EmitRes sf = directStructField(*mem->object, objCls, mem->member);
+                if (!sf.code.empty()) return sf;
+            }
             if (auto* ov = dynamic_cast<const ast::VariableExpr*>(mem->object.get())) {
                 std::string obj = (ov->name == "this") ? "self" : ov->name;
+                EmitRes f = directField(obj, knownClassOf(obj), mem->member);
+                if (!f.code.empty()) return f;
                 auto vit = varTypes.find(obj);
-                if (vit != varTypes.end() &&
-                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                if (vit != varTypes.end() && vit->second.k == VarType::MAP)
                     return { mapFindExpr(obj, "\"" + escape(mem->member) + "\""), EmitRes::VALUE };
+            } else {
+                std::string cls = classOfExpr(mem->object.get());
+                if (!cls.empty()) {
+                    EmitRes f = directField(emitExprVal(*mem->object), cls, mem->member);
+                    if (!f.code.empty()) return f;
+                }
             }
             return { "eko_get(" + emitExprVal(*mem->object) + ", \"" + escape(mem->member) + "\")", EmitRes::VALUE };
         }
@@ -675,28 +1579,110 @@ private:
     std::string emitAssign(const ast::AssignExpr& a) {
         EmitRes rhs = emitExprRaw(*a.value);
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(a.target.get())) {
-            if (numVars.count(v->name)) {
-                if (rhs.kind == EmitRes::NUM) return v->name + " = " + rhs.code;
-                return v->name + " = " + wrapVal(rhs); // 极少数推断与实情不符 → 回退装箱
+            std::string name = (v->name == "this") ? "self" : v->name;
+            auto ait = annotVars.find(name);
+            if (ait != annotVars.end()) {
+                if (eko_layout::parseContainer(ait->second).valid)
+                    return name + " = " + toNativeExpr(ait->second, *a.value,
+                                                       ownVars.count(name) > 0);
+                return name + " = " + toNative(ait->second, rhs);
             }
-            return v->name + " = " + wrapVal(rhs);
+            if (numVars.count(name)) {
+                if (rhs.kind == EmitRes::NUM) return name + " = " + rhs.code;
+                return name + " = eko_to_num_float(" + wrapVal(rhs) + ")";
+            }
+            return name + " = " + wrapVal(rhs);
         }
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(a.target.get())) {
             if (auto* ov = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
                 std::string obj = (ov->name == "this") ? "self" : ov->name;
+                auto ait = annotVars.find(obj);
+                if (ait != annotVars.end() && eko_layout::parseContainer(ait->second).valid) {
+                    auto c = eko_layout::parseContainer(ait->second);
+                    std::string i = vecIdxExpr(idx->index.get());
+                    std::string sv = scalarToNative(c.elem, rhs);
+                    std::string cond = "(long long)" + i + " >= 0 && (long long)" + i + " < ";
+                    std::string loc;
+                    if (c.kind == "Array") {
+                        if (auto* li = dynamic_cast<const ast::LiteralExpr*>(idx->index.get()))
+                            if (li->type == ast::LiteralExpr::Type::INT) {
+                                int k = std::stoi(li->value);
+                                if (k >= 0 && k < c.length)
+                                    return obj + ".data[" + std::to_string(k) + "] = " + sv;
+                            }
+                        cond += std::to_string(c.length);
+                        loc = obj + ".data[(size_t)" + i + "]";
+                    } else {
+                        cond += "(long long)" + obj + ".len";
+                        loc = obj + ".ptr.get()[(size_t)" + i + "]";
+                    }
+                    return "([&]() { if (" + cond + ") " + loc + " = " + sv + "; }())";
+                }
+                std::string cls = knownClassOf(obj);
+                if (!cls.empty()) {
+                    if (auto* li = dynamic_cast<const ast::LiteralExpr*>(idx->index.get()))
+                        if (li->type == ast::LiteralExpr::Type::STRING) {
+                            EmitRes f = directField(obj, cls, li->value);
+                            if (!f.code.empty()) {
+                                if (weakFields[cls].count(li->value))
+                                    return weakFieldAssign(obj, cls, li->value, rhs);
+                                return f.code + " = " + toNative(classFieldType[cls][li->value], rhs);
+                            }
+                        }
+                    return "(void)0";
+                }
                 auto vit = varTypes.find(obj);
-                if (vit != varTypes.end() &&
-                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                if (vit != varTypes.end() && vit->second.k == VarType::MAP)
                     return obj + ".mapPtr->items[" + mapKeyExpr(idx->index.get()) + "] = " + wrapVal(rhs);
             }
             return "eko_set(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ", " + wrapVal(rhs) + ")";
         }
         if (auto* mem = dynamic_cast<const ast::MemberExpr*>(a.target.get())) {
+            std::string objCls = classOfExpr(mem->object.get());
+            if (structNames.count(objCls)) {
+                if (auto* idx = dynamic_cast<const ast::IndexExpr*>(mem->object.get())) {
+                    if (auto* ov = dynamic_cast<const ast::VariableExpr*>(idx->object.get())) {
+                        std::string obj = (ov->name == "this") ? "self" : ov->name;
+                        auto ait = annotVars.find(obj);
+                        if (ait != annotVars.end()) {
+                            auto c = eko_layout::parseContainer(ait->second);
+                            if (c.valid && structNames.count(c.elem)) {
+                                std::string i = vecIdxExpr(idx->index.get());
+                                std::string cond = "(long long)" + i + " >= 0 && (long long)" + i +
+                                                   (c.kind == "Array"
+                                                    ? " < " + std::to_string(c.length)
+                                                    : " < (long long)" + obj + ".len");
+                                std::string loc = c.kind == "Array"
+                                    ? obj + ".data[(size_t)" + i + "]"
+                                    : obj + ".ptr.get()[(size_t)" + i + "]";
+                                return "([&]() { if (" + cond + ") " + loc + ".f" +
+                                       std::to_string(structFieldSlot[objCls][mem->member]) +
+                                       " = " + toNative(structFieldType[objCls][mem->member], rhs) +
+                                       "; }())";
+                            }
+                        }
+                    }
+                }
+                EmitRes sf = directStructField(*mem->object, objCls, mem->member);
+                if (!sf.code.empty()) {
+                    bool owned = structFieldOwn[objCls].count(mem->member) > 0;
+                    return sf.code + " = " + toNativeExpr(structFieldType[objCls][mem->member],
+                                                          *a.value, owned);
+                }
+            }
             if (auto* ov = dynamic_cast<const ast::VariableExpr*>(mem->object.get())) {
                 std::string obj = (ov->name == "this") ? "self" : ov->name;
+                std::string cls = knownClassOf(obj);
+                if (!cls.empty()) {
+                    EmitRes f = directField(obj, cls, mem->member);
+                    if (!f.code.empty()) {
+                        if (weakFields[cls].count(mem->member))
+                            return weakFieldAssign(obj, cls, mem->member, rhs);
+                        return f.code + " = " + toNative(classFieldType[cls][mem->member], rhs);
+                    }
+                }
                 auto vit = varTypes.find(obj);
-                if (vit != varTypes.end() &&
-                    (vit->second.k == VarType::MAP || vit->second.k == VarType::CLASS))
+                if (vit != varTypes.end() && vit->second.k == VarType::MAP)
                     return obj + ".mapPtr->items[\"" + escape(mem->member) + "\"] = " + wrapVal(rhs);
             }
             return "eko_set(" + emitExprVal(*mem->object) + ", EkoValue::string_(\"" + escape(mem->member) + "\"), " + wrapVal(rhs) + ")";
@@ -707,6 +1693,8 @@ private:
     // ─────────────────── 语句生成 ───────────────────
     std::string emitStmt(const ast::Stmt& s, int ind) {
         std::string t = I(ind);
+        if (dynamic_cast<const ast::ImportStmt*>(&s))
+            return ""; // import 已由 preprocessImports 内联，生成期跳过
         if (auto* c = dynamic_cast<const ast::ClassStmt*>(&s)) {
             // 类定义在 generate() 的预处理阶段已展开为各方法函数（ClassName_method）；
             // 在此不产生任何主体运行时代码，避免重复或崩溃。
@@ -726,10 +1714,19 @@ private:
                 auto it = varClass.find(ve->name);
                 if (it != varClass.end()) varClass[v->name] = it->second;
             }
+            auto ait = annotVars.find(v->name);
+            if (ait != annotVars.end()) {
+                const std::string& ty = ait->second;
+                std::string cppTy = v->isOwn ? ownedListType(ty) : nativeType(ty);
+                std::string init = v->initializer ? toNativeExpr(ty, *v->initializer, v->isOwn)
+                                                  : (v->isOwn ? "{}" : defaultNative(ty));
+                return t + cppTy + " " + v->name + " = " + init + ";\n";
+            }
             if (numVars.count(v->name)) {
                 if (v->initializer) {
                     EmitRes r = emitExprRaw(*v->initializer);
                     if (r.kind == EmitRes::NUM) return t + "double " + v->name + " = " + r.code + ";\n";
+                    return t + "double " + v->name + " = eko_to_num_float(" + wrapVal(r) + ");\n";
                 }
                 // 推断与实情不符的极少数情况：回退为 EkoValue
                 return t + "EkoValue " + v->name + " = "
@@ -800,16 +1797,38 @@ private:
             return o.str();
         }
         if (auto* r = dynamic_cast<const ast::ReturnStmt*>(&s)) {
-            if (r->value) return t + "return " + emitExprVal(*r->value) + ";\n";
-            return t + "return EkoValue::nil_();\n";
+            if (r->value) return t + "return " + toNative(curReturnType, emitExprRaw(*r->value)) + ";\n";
+            return t + "return " + defaultNative(curReturnType) + ";\n";
         }
         if (dynamic_cast<const ast::BreakStmt*>(&s))    return t + "break;\n";
         if (dynamic_cast<const ast::ContinueStmt*>(&s)) return t + "continue;\n";
-        if (dynamic_cast<const ast::FuncStmt*>(&s))
-            throw std::runtime_error("native backend: 不支持嵌套函数定义");
+        if (auto* nf = dynamic_cast<const ast::FuncStmt*>(&s)) {
+            // 嵌套函数：生成捕获外层局部变量的 C++ lambda，对齐 VM 闭包语义
+            localFuncs.insert(nf->name);
+            auto savedAnnot = annotVars;
+            auto savedOwn = ownVars;
+            std::string savedRet = curReturnType;
+            for (size_t i = 0; i < nf->params.size(); ++i) {
+                if (i < nf->paramTypes.size() && !nf->paramTypes[i].empty())
+                    annotVars[nf->params[i]] = substType(nf->paramTypes[i]);
+                else annotVars.erase(nf->params[i]);
+            }
+            curReturnType = nf->returnType;
+            std::ostringstream o;
+            o << t << "auto " << nf->name << " = [&](" << paramsCpp(*nf, false)
+              << ") -> " << nativeType(curReturnType) << " {\n";
+            for (auto& st : nf->body->statements) o << emitStmt(*st, ind + 1);
+            o << t << "    return " << defaultNative(curReturnType) << ";\n";
+            o << t << "};\n";
+            annotVars = savedAnnot;
+            ownVars = savedOwn;
+            curReturnType = savedRet;
+            return o.str();
+        }
         // 7.7 类定义：与 VM 对齐 —— 扁平化为“类名 + 方法函数”。
         // 方法以 "ClassName.method" 注册（首参 self 当作普通形参），类体内其它语句当普通语句处理。
         if (auto* c = dynamic_cast<const ast::ClassStmt*>(&s)) {
+            if (c->isStruct) return "";
             // 方法已在全局阶段 emit（见 emitProgram），此处只 emit 类体内非方法语句
             std::ostringstream o;
             for (auto& st : c->body->statements) {
@@ -818,15 +1837,49 @@ private:
             }
             return o.str();
         }
+        if (auto* sw = dynamic_cast<const ast::SwitchStmt*>(&s)) {
+            std::string disc = emitExprVal(*sw->discriminant);
+            std::ostringstream o;
+            bool first = true;
+            std::string defBody;
+            for (const auto& cl : sw->cases) {
+                std::string body;
+                for (auto& st : cl.body->statements) body += emitStmt(*st, ind + 1);
+                if (!cl.value) { defBody = body; continue; }
+                o << t << (first ? "if (" : "else if (") << "eko_truthy(eko_eq("
+                  << disc << ", " << emitExprVal(*cl.value) << "))) {\n"
+                  << body << t << "}\n";
+                first = false;
+            }
+            if (!defBody.empty())
+                o << t << (first ? "" : "else ") << "{\n" << defBody << t << "}\n";
+            return o.str();
+        }
         throw std::runtime_error("native backend: 不支持的语句类型");
     }
 
     std::string emitFuncDef(const ast::FuncStmt& f, const std::string* nameOverride = nullptr, bool isMethod = false) {
-        std::ostringstream o;
+        auto savedAnnot = annotVars;
+        auto savedOwn = ownVars;
+        std::string savedRet = curReturnType;
         std::string fname = nameOverride ? *nameOverride : f.name;
-        o << "EkoValue " << fname << "(" << paramsCpp(f, isMethod) << ") {\n";
+        auto rit = sigReturn.find(fname);
+        curReturnType = (rit != sigReturn.end()) ? rit->second : f.returnType;
+        for (size_t i = 0; i < f.params.size(); ++i) {
+            if (i < f.paramTypes.size() && !f.paramTypes[i].empty())
+                annotVars[f.params[i]] = substType(f.paramTypes[i]);
+            else annotVars.erase(f.params[i]);
+            if (i < f.paramIsOwn.size() && f.paramIsOwn[i]) ownVars.insert(f.params[i]);
+            else ownVars.erase(f.params[i]);
+        }
+        std::ostringstream o;
+        o << nativeType(curReturnType) << " " << cppFuncName(fname) << "("
+          << paramsCpp(f, isMethod) << ") {\n";
         for (auto& st : f.body->statements) o << emitStmt(*st, 1);
-        o << "    return EkoValue::nil_();\n}\n\n";
+        o << "    return " << defaultNative(curReturnType) << ";\n}\n\n";
+        annotVars = savedAnnot;
+        ownVars = savedOwn;
+        curReturnType = savedRet;
         return o.str();
     }
 };

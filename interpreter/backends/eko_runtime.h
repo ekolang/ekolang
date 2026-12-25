@@ -13,6 +13,13 @@
 // 容器类型（数组 / 字典）；native 侧以共享所有权持有，对齐 VM 的 LIST/DICTIONARY 引用语义。
 struct EkoVec;
 struct EkoMap;
+// P3 类实例基类：携带固定虚表 id，派生类按编译期偏移展开字段
+struct EkoObject {
+    int vtableId = -1;
+    static inline int liveCount = 0;
+    EkoObject() { ++liveCount; }
+    virtual ~EkoObject() { --liveCount; }
+};
 
 struct EkoValue {
     enum class T { NUM, BOOL, STR, NIL, OBJECT } type;
@@ -21,6 +28,7 @@ struct EkoValue {
     std::string str;
     std::shared_ptr<EkoVec> vecPtr;
     std::shared_ptr<EkoMap> mapPtr;
+    std::shared_ptr<EkoObject> objPtr;
 
     EkoValue() : type(T::NIL), num(0), boolean(false) {}
     static EkoValue number(double d) { EkoValue v; v.type = T::NUM; v.num = d; return v; }
@@ -29,6 +37,7 @@ struct EkoValue {
     static EkoValue nil_() { return EkoValue(); }
     static EkoValue vec(EkoVec* v);
     static EkoValue map(EkoMap* m);
+    static EkoValue instance(std::shared_ptr<EkoObject> o);
 
     bool isTrue() const {
         switch (type) {
@@ -42,13 +51,67 @@ struct EkoValue {
     }
     bool isVec() const { return type == T::OBJECT && static_cast<bool>(vecPtr); }
     bool isMap() const { return type == T::OBJECT && static_cast<bool>(mapPtr); }
+    bool isInstance() const { return type == T::OBJECT && static_cast<bool>(objPtr); }
 };
 
 struct EkoVec { std::vector<EkoValue> items; };
 struct EkoMap { std::unordered_map<std::string, EkoValue> items; };
 
+// P2 类型化容器：控制结构三字 {ptr,len,cap}，元素区连续纯 T（无逐元素 tag）
+// shared_ptr<T[]> 持有元素区，保持引用语义与无 GC 内存安全
+template <typename T, bool Shared = true>
+struct EkoList {
+    std::shared_ptr<T[]> ptr;
+    size_t len = 0;
+    size_t cap = 0;
+    static constexpr bool shared = Shared;
+    EkoList() = default;
+    EkoList(std::initializer_list<T> init) {
+        size_t n = init.size();
+        if (n) {
+            ptr.reset(new T[n]);
+            len = cap = n;
+            size_t i = 0;
+            for (const auto& v : init) ptr[i++] = v;
+        }
+    }
+    void reserve(size_t n) {
+        if (n <= cap) return;
+        std::shared_ptr<T[]> np(new T[n]);
+        for (size_t i = 0; i < len; ++i) np[i] = ptr[i];
+        ptr = np; cap = n;
+    }
+    void push(T v) {
+        if constexpr (Shared) {
+            if (ptr.use_count() > 1) { // 共享时写时复制，保持与 VM append 的值语义一致
+                size_t n = cap ? cap * 2 : 4;
+                reserve(n);
+            }
+        }
+        pushOwned(v);
+    }
+    void pushOwned(T v) { // 编译期证明独占（Shared=false）：免 use_count 检查
+        if (len == cap) reserve(cap ? cap * 2 : 4);
+        ptr[len++] = v;
+    }
+    T& at(size_t i) { return ptr[i]; }
+    const T& at(size_t i) const { return ptr[i]; }
+};
+
+// 定长数组内联在父结构中，元素 T 连续无附加元数据
+template <typename T, size_t N>
+struct EkoArray {
+    T data[N];
+    static constexpr size_t size = N;
+    T& at(size_t i) { return data[i]; }
+    const T& at(size_t i) const { return data[i]; }
+};
+
 inline EkoValue EkoValue::vec(EkoVec* v) { EkoValue x; x.type = T::OBJECT; x.vecPtr.reset(v); return x; }
 inline EkoValue EkoValue::map(EkoMap* m) { EkoValue x; x.type = T::OBJECT; x.mapPtr.reset(m); return x; }
+inline EkoValue EkoValue::instance(std::shared_ptr<EkoObject> o) {
+    EkoValue x; x.type = T::OBJECT; x.objPtr = std::move(o); return x;
+}
 
 // 与 VM::printValue 对齐的打印（整数值去尾零；浮点走默认 6 位有效数字）
 inline void eko_print_impl(std::ostream& out, const EkoValue& v) {
@@ -135,7 +198,7 @@ inline EkoValue eko_eq(const EkoValue& a, const EkoValue& b) {
         case EkoValue::T::NIL:  return EkoValue::boolean_(true);
     }
     if (a.type == EkoValue::T::OBJECT)
-        return EkoValue::boolean_(a.vecPtr == b.vecPtr && a.mapPtr == b.mapPtr);
+        return EkoValue::boolean_(a.vecPtr == b.vecPtr && a.mapPtr == b.mapPtr && a.objPtr == b.objPtr);
     return EkoValue::boolean_(false);
 }
 inline EkoValue eko_ne(const EkoValue& a, const EkoValue& b) { return EkoValue::boolean_(!eko_eq(a, b).boolean); }
@@ -201,32 +264,26 @@ inline EkoValue eko_set(const EkoValue& c, const EkoValue& k, const EkoValue& v)
     return v;
 }
 
-// 虚表运行时分发：实例携带 __vptr 类名，注册表按类名定位方法槽位表
-using EkoDispatchFn = EkoValue (*)(const std::string&, EkoValue, const std::vector<EkoValue>&);
-inline std::unordered_map<std::string, EkoDispatchFn>& eko_vtable_registry() {
-    static std::unordered_map<std::string, EkoDispatchFn> reg;
-    return reg;
+// P3 固定虚表槽位：方法名在编译期映射为整数槽位，分发无字符串查找
+using EkoSlotFn = EkoValue (*)(EkoValue self, const std::vector<EkoValue>& args);
+struct EkoVTable { std::vector<EkoSlotFn> slots; };
+inline std::vector<EkoVTable>& eko_vtables() {
+    static std::vector<EkoVTable> t;
+    return t;
 }
-using EkoInitFn = EkoValue (*)(EkoValue);
-inline std::unordered_map<std::string, EkoInitFn>& eko_init_registry() {
-    static std::unordered_map<std::string, EkoInitFn> reg;
-    return reg;
+template <typename T>
+inline EkoValue eko_new_instance(int vtableId) {
+    auto o = std::make_shared<T>();
+    o->vtableId = vtableId;
+    return EkoValue::instance(o);
 }
-inline EkoValue eko_new_instance(const char* className) {
-    EkoValue v = EkoValue::map(new EkoMap());
-    eko_set(v, EkoValue::string_("__vptr"), EkoValue::string_(className));
-    auto it = eko_init_registry().find(className);
-    if (it != eko_init_registry().end()) return it->second(v);
-    return v;
-}
-inline EkoValue eko_invoke_virtual(const EkoValue& obj, const std::string& method,
-                                   const std::vector<EkoValue>& args) {
-    EkoValue cls = eko_get(obj, "__vptr");
-    if (cls.type == EkoValue::T::STR) {
-        auto it = eko_vtable_registry().find(cls.str);
-        if (it != eko_vtable_registry().end()) return it->second(method, obj, args);
-    }
-    return EkoValue::nil_();
+inline EkoValue eko_invoke_slot(const EkoValue& obj, int slot, const std::vector<EkoValue>& args) {
+    if (!obj.isInstance()) return EkoValue::nil_();
+    auto& vt = eko_vtables();
+    int id = obj.objPtr->vtableId;
+    if (id < 0 || id >= (int)vt.size()) return EkoValue::nil_();
+    if (slot < 0 || slot >= (int)vt[id].slots.size() || !vt[id].slots[slot]) return EkoValue::nil_();
+    return vt[id].slots[slot](obj, args);
 }
 
 inline EkoValue eko_len(const EkoValue& v) {
@@ -234,6 +291,18 @@ inline EkoValue eko_len(const EkoValue& v) {
     if (v.isMap()) return EkoValue::number((double)v.mapPtr->items.size());
     if (v.type == EkoValue::T::STR) return EkoValue::number((double)v.str.size());
     return EkoValue::number(0);
+}
+
+inline EkoValue eko_append(const EkoValue& arr, const EkoValue& v) {
+    if (!arr.isVec()) return arr;
+    EkoValue r = arr;
+    if (r.vecPtr.use_count() > 1) {
+        auto nv = std::make_shared<EkoVec>();
+        nv->items = r.vecPtr->items;
+        r.vecPtr = nv;
+    }
+    r.vecPtr->items.push_back(v);
+    return r;
 }
 
 inline EkoValue eko_has(const EkoValue& v, const EkoValue& key) {

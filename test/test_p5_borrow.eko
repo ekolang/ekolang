@@ -1,0 +1,19 @@
+// P5 生命周期标注与借用检查器：引用只进不出，双端一致
+func sum2<'a>(x: &'a List<int>): int {
+    return x[0] + x[1];
+}
+func readTwo<'a>(x: &'a List<int>, y: &'a List<int>): int {
+    return x[0] + y[0];
+}
+func grow(mut xs: List<int>): int {
+    xs[0] = xs[0] + 1;
+    return xs[0];
+}
+var a: List<int> = [1, 2, 3];
+var b: List<int> = [10, 20];
+print(sum2(&a));
+print(readTwo(&a, &a));
+print(sum2(a));
+print(readTwo(a, b));
+print(grow(b));
+print(b[0]);

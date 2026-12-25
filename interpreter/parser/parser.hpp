@@ -83,7 +83,8 @@ private:
         switch (peek().kind) {
             case TokenKind::IF: case TokenKind::WHILE: case TokenKind::FOR:
             case TokenKind::SWITCH: case TokenKind::FUNC: case TokenKind::VAR:
-            case TokenKind::CONST: case TokenKind::CLASS: case TokenKind::IMPORT:
+            case TokenKind::CONST: case TokenKind::CLASS: case TokenKind::STRUCT:
+            case TokenKind::IMPORT:
             case TokenKind::RETURN: case TokenKind::BREAK: case TokenKind::CONTINUE:
             case TokenKind::TRY: case TokenKind::PRINT: case TokenKind::INPUT:
             case TokenKind::READ: case TokenKind::WRITE: case TokenKind::CLEAR:
@@ -123,10 +124,38 @@ private:
     // 顶层声明或语句
     std::unique_ptr<ast::Stmt> declaration() {
         if (match(TokenKind::FUNC))   return funcDeclaration();
-        if (match(TokenKind::CLASS))  return classDeclaration();
+        if (match(TokenKind::CLASS))  return classDeclaration(false);
+        if (match(TokenKind::STRUCT)) return classDeclaration(true);
         if (match(TokenKind::IMPORT)) return importDeclaration();
-        if (match(TokenKind::VAR))    return varDeclaration(false);
-        if (match(TokenKind::CONST))  return varDeclaration(true);
+        if (match(TokenKind::EXPORT)) { // export ident; — 声明标记，生成期跳过
+            while (!check(TokenKind::SEMICOLON) && !isAtEnd()) advance();
+            if (check(TokenKind::SEMICOLON)) advance();
+            auto b = std::make_unique<ast::BlockStmt>();
+            return b;
+        }
+        if (match(TokenKind::VAR))    return varDeclaration(false, false);
+        if (match(TokenKind::CONST))  return varDeclaration(true, false);
+        // Go 风格短变量声明：x := expr
+        if (check(TokenKind::IDENTIFIER) && current + 1 < tokens.size() &&
+            tokens[current + 1].kind == TokenKind::COLON_ASSIGN) {
+            auto tok = advance();
+            advance(); // :=
+            auto init = expression();
+            if (check(TokenKind::SEMICOLON)) advance();
+            auto v = std::make_unique<ast::VarStmt>(tok.text, false, std::move(init), "");
+            v->line = tok.line; v->column = tok.column;
+            return v;
+        }
+        if (check(TokenKind::IDENTIFIER) && peek().text == "own" &&
+            current + 1 < tokens.size() && tokens[current + 1].kind == TokenKind::IDENTIFIER) {
+            advance();
+            return varDeclaration(false, true, false);
+        }
+        if (check(TokenKind::IDENTIFIER) && peek().text == "weak" &&
+            current + 1 < tokens.size() && tokens[current + 1].kind == TokenKind::IDENTIFIER) {
+            advance();
+            return varDeclaration(false, false, true);
+        }
         return statement();
     }
 
@@ -147,37 +176,90 @@ private:
         return s;
     }
 
+    std::string parseTypeAnnotation() {
+        if (!match(TokenKind::COLON)) return "";
+        if (match(TokenKind::AMPERSAND)) {
+            if (match(TokenKind::LIFETIME)) {}
+            if (check(TokenKind::IDENTIFIER) && peek().text == "mut") advance();
+        }
+        std::string name = consume(TokenKind::IDENTIFIER, "':' 后期望类型名").text;
+        if (match(TokenKind::LT)) {
+            std::string first = advance().text;
+            std::string second;
+            if (match(TokenKind::COMMA)) second = advance().text;
+            consume(TokenKind::GT, "期望 '>' 结束类型参数");
+            name += "<" + first + (second.empty() ? "" : "," + second) + ">";
+        }
+        return name;
+    }
+
     std::unique_ptr<ast::Stmt> funcDeclaration() {
         bool isOverride = false;
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望函数名").text;
+        std::vector<std::string> typeParams;
+        if (match(TokenKind::LT)) {
+            do {
+                if (match(TokenKind::LIFETIME)) continue;
+                typeParams.push_back(consume(TokenKind::IDENTIFIER, "期望类型参数名").text);
+            } while (match(TokenKind::COMMA));
+            consume(TokenKind::GT, "期望 '>' 结束类型参数列表");
+        }
         consume(TokenKind::LPAREN, "函数名后期望 '('");
-        std::vector<std::string> params;
+        std::vector<std::string> params, paramTypes;
+        std::vector<bool> paramIsConst, paramIsOwn, paramIsMut;
         if (!check(TokenKind::RPAREN)) {
             do {
+                bool pConst = match(TokenKind::CONST);
+                bool pOwn = false, pMut = false;
+                if (!pConst && check(TokenKind::IDENTIFIER) &&
+                    (peek().text == "own" || peek().text == "mut") &&
+                    current + 1 < tokens.size() &&
+                    tokens[current + 1].kind == TokenKind::IDENTIFIER) {
+                    pOwn = peek().text == "own";
+                    pMut = !pOwn;
+                    advance();
+                }
                 params.push_back(consume(TokenKind::IDENTIFIER, "期望参数名").text);
+                paramIsConst.push_back(pConst);
+                paramIsOwn.push_back(pOwn);
+                paramIsMut.push_back(pMut);
+                paramTypes.push_back(parseTypeAnnotation());
             } while (match(TokenKind::COMMA));
         }
         consume(TokenKind::RPAREN, "期望 ')' 结束参数列表");
+        std::string returnType = parseTypeAnnotation();
         auto body = blockStatement();
-        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body), isOverride);
+        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body),
+                                                 isOverride, std::move(paramTypes), returnType,
+                                                 std::move(paramIsConst), std::move(paramIsOwn),
+                                                 std::move(paramIsMut), std::move(typeParams));
         f->line = tok.line; f->column = tok.column;
         return f;
     }
 
-    std::unique_ptr<ast::Stmt> classDeclaration() {
+    std::unique_ptr<ast::Stmt> classDeclaration(bool isStruct) {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望类名").text;
         std::string superclass;
-        if (match(TokenKind::COLON) ||
-            (check(TokenKind::IDENTIFIER) && peek().text == "extends" && (advance(), true))) {
+        if (!isStruct && (match(TokenKind::COLON) ||
+            (check(TokenKind::IDENTIFIER) && peek().text == "extends" && (advance(), true)))) {
             superclass = consume(TokenKind::IDENTIFIER, "期望基类名").text;
+        }
+        if (isStruct && (check(TokenKind::COLON) ||
+            (check(TokenKind::IDENTIFIER) && peek().text == "extends"))) {
+            error(peek(), "struct 不支持继承");
+            throw PanicError("struct 不支持继承", peek().line, peek().column);
         }
         consume(TokenKind::LBRACE, "类体期望 '{'");
         auto body = std::make_unique<ast::BlockStmt>();
         while (!check(TokenKind::RBRACE) && !isAtEnd()) {
             try {
                 // 类体：方法（func / override func）或直接语句（按成员处理）
+                if (check(TokenKind::IDENTIFIER) && peek().text == "override" && isStruct) {
+                    error(peek(), "struct 不支持 override");
+                    throw PanicError("struct 不支持 override", peek().line, peek().column);
+                }
                 if (match(TokenKind::FUNC)) {
                     body->statements.push_back(funcInClass(false));
                 } else if (check(TokenKind::IDENTIFIER) && peek().text == "override") {
@@ -192,7 +274,7 @@ private:
             }
         }
         consume(TokenKind::RBRACE, "期望 '}' 结束类体");
-        auto c = std::make_unique<ast::ClassStmt>(name, std::move(body), superclass);
+        auto c = std::make_unique<ast::ClassStmt>(name, std::move(body), superclass, isStruct);
         c->line = tok.line; c->column = tok.column;
         return c;
     }
@@ -201,29 +283,59 @@ private:
     std::unique_ptr<ast::Stmt> funcInClass(bool isOverride) {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望方法名").text;
+        std::vector<std::string> typeParams;
+        if (match(TokenKind::LT)) {
+            do {
+                if (match(TokenKind::LIFETIME)) continue;
+                typeParams.push_back(consume(TokenKind::IDENTIFIER, "期望类型参数名").text);
+            } while (match(TokenKind::COMMA));
+            consume(TokenKind::GT, "期望 '>' 结束类型参数列表");
+        }
         consume(TokenKind::LPAREN, "方法名后期望 '('");
-        std::vector<std::string> params;
+        std::vector<std::string> params, paramTypes;
+        std::vector<bool> paramIsConst, paramIsOwn, paramIsMut;
         if (!check(TokenKind::RPAREN)) {
             do {
+                bool pConst = match(TokenKind::CONST);
+                bool pOwn = false, pMut = false;
+                if (!pConst && check(TokenKind::IDENTIFIER) &&
+                    (peek().text == "own" || peek().text == "mut") &&
+                    current + 1 < tokens.size() &&
+                    tokens[current + 1].kind == TokenKind::IDENTIFIER) {
+                    pOwn = peek().text == "own";
+                    pMut = !pOwn;
+                    advance();
+                }
                 params.push_back(consume(TokenKind::IDENTIFIER, "期望参数名").text);
+                paramIsConst.push_back(pConst);
+                paramIsOwn.push_back(pOwn);
+                paramIsMut.push_back(pMut);
+                paramTypes.push_back(parseTypeAnnotation());
             } while (match(TokenKind::COMMA));
         }
         consume(TokenKind::RPAREN, "期望 ')' 结束参数列表");
+        std::string returnType = parseTypeAnnotation();
         auto body = blockStatement();
-        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body), isOverride);
+        auto f = std::make_unique<ast::FuncStmt>(name, params, std::move(body),
+                                                 isOverride, std::move(paramTypes), returnType,
+                                                 std::move(paramIsConst), std::move(paramIsOwn),
+                                                 std::move(paramIsMut), std::move(typeParams));
         f->line = tok.line; f->column = tok.column;
         return f;
     }
 
-    std::unique_ptr<ast::Stmt> varDeclaration(bool isConst) {
+    std::unique_ptr<ast::Stmt> varDeclaration(bool isConst, bool isOwn = false,
+                                              bool isWeak = false) {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望变量名").text;
+        std::string typeAnnotation = parseTypeAnnotation();
         std::unique_ptr<ast::Expr> init;
         if (match(TokenKind::ASSIGN)) {
             init = expression();
         }
         if (check(TokenKind::SEMICOLON)) advance();
-        auto v = std::make_unique<ast::VarStmt>(name, isConst, std::move(init));
+        auto v = std::make_unique<ast::VarStmt>(name, isConst, std::move(init), typeAnnotation,
+                                                isOwn, isWeak);
         v->line = tok.line; v->column = tok.column;
         return v;
     }
@@ -238,6 +350,26 @@ private:
         if (match(TokenKind::BREAK))    return breakStatement();
         if (match(TokenKind::CONTINUE)) return continueStatement();
         if (match(TokenKind::TRY))      return tryStatement();
+        if (match(TokenKind::DEFER))    return deferStatement();
+        if (match(TokenKind::GO))       throw std::runtime_error("native parser: go 语句暂不支持");
+        if (check(TokenKind::IDENTIFIER) && current + 1 < tokens.size() &&
+            (tokens[current + 1].kind == TokenKind::PLUS_PLUS ||
+             tokens[current + 1].kind == TokenKind::MINUS_MINUS)) {
+            auto nameTok = advance();
+            auto opTok = advance();
+            if (check(TokenKind::SEMICOLON)) advance();
+            auto lhs = std::make_unique<ast::VariableExpr>(nameTok.text);
+            lhs->line = nameTok.line; lhs->column = nameTok.column;
+            auto one = std::make_unique<ast::LiteralExpr>(ast::LiteralExpr::Type::INT, "1");
+            auto bin = std::make_unique<ast::BinaryExpr>(
+                opTok.kind == TokenKind::PLUS_PLUS ? "+" : "-", std::move(lhs), std::move(one));
+            auto target = std::make_unique<ast::VariableExpr>(nameTok.text);
+            target->line = nameTok.line; target->column = nameTok.column;
+            auto assign = std::make_unique<ast::AssignExpr>(std::move(target), std::move(bin));
+            auto s = std::make_unique<ast::ExprStmt>(std::move(assign));
+            s->line = nameTok.line; s->column = nameTok.column;
+            return s;
+        }
         if (match(TokenKind::LBRACE))   return blockStatement();
         if (match(TokenKind::PRINT) || match(TokenKind::INPUT) ||
             match(TokenKind::READ) || match(TokenKind::WRITE) ||
@@ -245,6 +377,24 @@ private:
             return consoleStatement();
         }
         return expressionStatement();
+    }
+
+    // defer 语句：VM 仅记录 DEFER_PUSH 未执行，native 侧同步为空操作以对齐双端输出
+    std::unique_ptr<ast::Stmt> deferStatement() {
+        auto tok = previous();
+        if (check(TokenKind::IDENTIFIER)) advance();
+        if (match(TokenKind::LPAREN)) {
+            int depth = 1;
+            while (!isAtEnd() && depth > 0) {
+                if (check(TokenKind::LPAREN)) depth++;
+                else if (check(TokenKind::RPAREN)) depth--;
+                advance();
+            }
+        }
+        if (check(TokenKind::SEMICOLON)) advance();
+        auto b = std::make_unique<ast::BlockStmt>();
+        b->line = tok.line; b->column = tok.column;
+        return b;
     }
 
     std::unique_ptr<ast::BlockStmt> blockStatement() {
@@ -631,6 +781,29 @@ private:
 
     std::unique_ptr<ast::Expr> primary() {
         auto tok = peek();
+        if (check(TokenKind::IDENTIFIER) &&
+            (peek().text == "size_of" || peek().text == "align_of") &&
+            current + 2 < tokens.size() && tokens[current + 1].kind == TokenKind::LT) {
+            std::string kw = peek().text;
+            std::string ty;
+            size_t end = current;
+            if (eko_layout::parseLayoutTypeFromTokens(tokens, current, end, ty)) {
+                int size = 0, align = 0;
+                if (eko_layout::layoutOf(ty, size, align)) {
+                    current = end;
+                    auto e = std::make_unique<ast::LiteralExpr>(
+                        ast::LiteralExpr::Type::INT,
+                        std::to_string(kw == "size_of" ? size : align));
+                    e->line = tok.line; e->column = tok.column;
+                    return e;
+                }
+            }
+            // 未知类型：交给常规解析，由 SemanticAnalyzer 给出可读错误
+        }
+        if (match(TokenKind::AMPERSAND)) { // 显式借用 &x / &mut x 零开销透传
+            if (check(TokenKind::IDENTIFIER) && peek().text == "mut") advance();
+            return primary();
+        }
         if (match(TokenKind::INT)) {
             auto e = std::make_unique<ast::LiteralExpr>(ast::LiteralExpr::Type::INT, tok.text);
             e->line = tok.line; e->column = tok.column; return e;

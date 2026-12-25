@@ -1,0 +1,16 @@
+// P1 编译期布局规则：size_of<T> / align_of<T>
+var a: int = size_of<int>;
+var b: int = align_of<int>;
+var c: int = size_of<float>;
+var d: int = align_of<float>;
+var e: int = size_of<bool>;
+var f: int = align_of<bool>;
+print(a);
+print(b);
+print(c);
+print(d);
+print(e);
+print(f);
+print(size_of<int> + align_of<bool>);
+var buf: int = size_of<int> * 4;
+print(buf);

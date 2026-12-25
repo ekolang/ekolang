@@ -1,0 +1,22 @@
+// P0 静态类型标注：变量/函数/类字段/any 逃生舱
+var x: int = 3;
+var y: float = 2.5;
+var s: str = "hi";
+var b: bool = true;
+var d: any = "dynamic";
+print(x + 1);
+print(y + x);
+print(s);
+print(b);
+print(d);
+
+class Point {
+    var px: int = 7;
+    func get(self): int { return self.px; }
+}
+func add(a: int, b: int): int {
+    return a + b;
+}
+var p: Point = Point();
+print(p.px);
+print(add(x, 4));

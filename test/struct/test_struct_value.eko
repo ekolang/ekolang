@@ -1,0 +1,26 @@
+// struct 值类型：编译期字段偏移、值拷贝、内联进 List<T>/Array<T,N>
+struct Point {
+    var x: int = 1;
+    var y: int = 2;
+}
+func sum(p: Point): int {
+    return p.x + p.y;
+}
+var p: Point = Point();
+print(p.x);
+print(p.y);
+p.x = 10;
+print(sum(p));
+var q: Point = p;
+q.y = 20;
+print(p.y);
+print(q.y);
+var pts: List<Point> = [p, q];
+print(len(pts));
+print(pts[0].x);
+pts[1].x = 99;
+print(pts[1].x);
+print(sum(pts[0]));
+var arr: Array<Point, 2> = [p, q];
+print(arr[0].x + arr[1].x);
+print(size_of<Point>);

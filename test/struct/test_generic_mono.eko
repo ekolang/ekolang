@@ -1,0 +1,22 @@
+// 泛型单态化：按调用实参类型生成具体实例
+func identity<T>(x: T): T {
+    return x;
+}
+func add<T>(a: T, b: T): T {
+    return a + b;
+}
+struct Point {
+    var x: int = 1;
+}
+func getX<T>(p: T): int {
+    return p.x;
+}
+
+print(identity(42));
+print(identity(3.5));
+print(identity(true));
+print(add(10, 20));
+print(add(1.5, 2.5));
+var p: Point = Point();
+p.x = 9;
+print(getX(p));

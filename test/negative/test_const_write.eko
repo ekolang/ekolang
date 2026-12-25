@@ -1,0 +1,4 @@
+// const 变量不可写
+const x: int = 3;
+x = 4;
+print(x);

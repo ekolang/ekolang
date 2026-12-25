@@ -1,0 +1,32 @@
+// struct 增强：class 字段内联、嵌套 struct、静态绑定方法（无虚表）
+struct Inner {
+    var v: int = 3;
+    func bump(mut self): int {
+        self.v = self.v + 1;
+        return self.v;
+    }
+}
+struct Outer {
+    var inner: Inner;
+}
+struct Point {
+    var x: int = 1;
+    func get(self): int { return self.x; }
+    func add(mut self, d: int): int {
+        self.x = self.x + d;
+        return self.x;
+    }
+}
+class Holder {
+    var p: Point;
+}
+
+var o: Outer = Outer();
+print(o.inner.v);
+print(o.inner.bump());
+print(o.inner.v);
+
+var h: Holder = Holder();
+print(h.p.get());
+print(h.p.add(4));
+print(h.p.x);

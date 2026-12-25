@@ -1,0 +1,23 @@
+// 完整编译期布局：标量 / List / Array / struct（含嵌套与对齐）
+struct Inner {
+    var a: bool = true;
+    var b: int = 2;
+}
+struct Outer {
+    var inner: Inner;
+    var c: bool = false;
+}
+print(size_of<int>);
+print(align_of<int>);
+print(size_of<bool>);
+print(align_of<bool>);
+print(size_of<List<int>>);
+print(align_of<List<int>>);
+print(size_of<Array<bool, 3>>);
+print(align_of<Array<bool, 3>>);
+print(size_of<Inner>);
+print(align_of<Inner>);
+print(size_of<Outer>);
+print(align_of<Outer>);
+print(size_of<Array<Inner, 2>>);
+print(align_of<Array<Inner, 2>>);

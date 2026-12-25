@@ -1,0 +1,9 @@
+// struct 无继承
+struct A {
+    var x: int = 1;
+}
+struct B : A {
+    var y: int = 2;
+}
+var b: B = B();
+print(b.x);

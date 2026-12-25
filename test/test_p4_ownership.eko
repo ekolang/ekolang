@@ -1,0 +1,23 @@
+// P4.2 所有权域：own 独占、move 转移、const/mut 借用形参
+func take(own xs: List<int>): int {
+    return xs[0] + xs[1];
+}
+func readOnly(const xs: List<int>): int {
+    return xs[0] + xs[2];
+}
+func bump(mut xs: List<int>): int {
+    xs[0] = 99;
+    return xs[0];
+}
+own a: List<int> = [1, 2];
+var b: List<int> = [10, 20, 30];
+print(take(move(a)));
+print(readOnly(b));
+print(bump(b));
+print(b[0]);
+a = [3, 4];
+own c: List<int> = move(a);
+print(c[0]);
+print(take(move(c)));
+a = [7, 8];
+print(take(move(a)));

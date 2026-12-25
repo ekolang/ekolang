@@ -3,6 +3,8 @@
 
 #include "Lexer.hpp"
 #include <vector>
+#include <map>
+#include <set>
 #include <unordered_map>
 #include <string>
 #include <memory>
@@ -27,6 +29,7 @@ enum class TypeKind : uint8_t {
     MAP,
     FUNCTION,
     CLASS,
+    ANY, // 逃生舱：显式动态类型，不向静态类型隐式流动
 };
 
 struct Symbol {
@@ -37,6 +40,21 @@ struct Symbol {
     int scope_level;
     int line;
     int column;
+    bool explicitType = false;                 // 是否来自源码类型标注
+    std::string className;                     // CLASS 类型名
+    std::vector<TypeKind> paramTypes;          // 形参标注类型（UNKNOWN 表示未标注）
+    std::vector<std::string> paramClassNames;  // 形参类名
+    std::vector<bool> paramIsOwn;              // own 独占形参（P4.2）
+    std::vector<bool> paramIsBorrow;           // 借用形参（P4.2 / P5）
+    std::vector<bool> paramIsBorrowMut;        // mut 借用形参（P5）
+    std::vector<std::string> paramLifetimes;   // 形参生命周期标注（P5）
+    std::set<std::string> funcLifetimes;       // 函数生命周期参数（P5）
+    TypeKind declaredReturn = TypeKind::UNKNOWN; // 函数声明返回类型
+    std::string returnClassName;
+    bool isOwn = false;       // 独占所有权（P4.2）
+    bool isMoved = false;     // 已通过 move 转移（P4.2）
+    bool isBorrowMut = false; // mut 可变借用形参（P4.2）
+    bool isWeak = false;      // weak 弱引用字段（P4.3）
 
     Symbol() : kind(SymbolKind::VARIABLE), type(TypeKind::UNKNOWN),
                returnType(TypeKind::UNKNOWN),
@@ -88,6 +106,126 @@ private:
     std::vector<SemanticError> errors;
     ErrorCallback error_callback;
     int loop_depth;
+    TypeKind currentReturnType = TypeKind::UNKNOWN;
+    std::string currentReturnClass;
+    bool hasCurrentReturn = false;
+    // P3 类强签名校验：继承链与方法签名表
+    struct MethodSig {
+        std::vector<TypeKind> paramTypes;
+        std::vector<std::string> paramClassNames;
+        TypeKind retType = TypeKind::UNKNOWN;
+        std::string retClassName;
+    };
+    std::map<std::string, std::string> classBaseNames;
+    std::map<std::string, std::map<std::string, MethodSig>> classMethodSigs;
+    struct FieldSig {
+        TypeKind type = TypeKind::UNKNOWN;
+        std::string className;
+        bool isConst = false;
+        bool isWeak = false;
+    };
+    std::map<std::string, std::map<std::string, FieldSig>> classFieldSigs;
+    std::string currentClassName;
+    std::set<std::string> structNames;   // struct 值类型名（P5）
+    std::set<std::string> ownStructs;    // 含 own 字段的 struct，须显式 move
+    std::map<std::string, std::vector<std::string>> structFieldOrder;
+    std::set<std::string> genericFuncs;  // 泛型函数名（调用点单态化）
+
+    // P5 借用状态机：显式 &x / &mut x 为词法作用域借用，隐式调用借用仅存活于该次调用
+    struct BorrowRecord {
+        std::string name;
+        bool isMut;
+        int scopeLevel; // -1 表示调用期临时借用
+    };
+    std::vector<BorrowRecord> activeBorrows;
+    static const int TEMP_BORROW_SCOPE = -1;
+    std::string lastBorrowName;   // 最近一次显式 &x / &mut x 的目标
+    bool lastBorrowIsMut = false;
+    bool inBorrowExpr = false;    // 正在分析借用目标，交由 checkBorrowCreate 统一报错
+
+    int borrowCount(const std::string& name, bool isMut) const {
+        int n = 0;
+        for (const auto& b : activeBorrows)
+            if (b.name == name && b.isMut == isMut) n++;
+        return n;
+    }
+    void addBorrow(const std::string& name, bool isMut, int scopeLevel) {
+        activeBorrows.push_back({name, isMut, scopeLevel});
+    }
+    void releaseBorrowsAt(int scopeLevel) {
+        std::vector<BorrowRecord> kept;
+        for (const auto& b : activeBorrows)
+            if (b.scopeLevel != scopeLevel) kept.push_back(b);
+        activeBorrows.swap(kept);
+    }
+    // 借用冲突检查；返回是否有冲突（已负责报错）
+    bool checkBorrowCreate(const std::string& name, bool isMut,
+                           const Token& tok) {
+        Symbol* s = current_scope ? current_scope->find(name) : nullptr;
+        if (!s) return false;
+        if (s->isMoved) {
+            addError("Use of moved value '" + name + "'", tok.line, tok.column);
+            return true;
+        }
+        if (isMut) {
+            if (s->kind == SymbolKind::CONSTANT) {
+                addError("Cannot mutably borrow constant '" + name + "'", tok.line, tok.column);
+                return true;
+            }
+            if (borrowCount(name, false) > 0 || borrowCount(name, true) > 0) {
+                addError("Cannot borrow '" + name +
+                         "' as mutable: already borrowed", tok.line, tok.column);
+                return true;
+            }
+        } else if (borrowCount(name, true) > 0) {
+            addError("Cannot borrow '" + name +
+                     "' as immutable: mutably borrowed", tok.line, tok.column);
+            return true;
+        }
+        return false;
+    }
+    void checkBorrowUse(const std::string& name, const Token& tok) {
+        if (borrowCount(name, true) > 0)
+            addError("Cannot use '" + name + "' while mutably borrowed",
+                     tok.line, tok.column);
+    }
+    void checkBorrowWrite(const std::string& name, const Token& tok) {
+        if (!activeBorrows.empty())
+            for (const auto& b : activeBorrows)
+                if (b.name == name) {
+                    addError("Cannot write to '" + name + "' while borrowed",
+                             tok.line, tok.column);
+                    return;
+                }
+    }
+
+    std::string classOfSymbol(const std::string& name) const {
+        if (name == "self" || name == "this") return currentClassName;
+        Symbol* s = current_scope ? current_scope->find(name) : nullptr;
+        if (s && s->type == TypeKind::CLASS) return s->className;
+        return "";
+    }
+    const FieldSig* findClassField(const std::string& cls, const std::string& field) const {
+        std::string cur = cls;
+        for (int guard = 0; !cur.empty() && guard < 64; ++guard) {
+            auto it = classFieldSigs.find(cur);
+            if (it != classFieldSigs.end()) {
+                auto fit = it->second.find(field);
+                if (fit != it->second.end()) return &fit->second;
+            }
+            auto bit = classBaseNames.find(cur);
+            cur = bit == classBaseNames.end() ? "" : bit->second;
+        }
+        return nullptr;
+    }
+
+    static bool sigTypeCompatible(TypeKind base, TypeKind derived,
+                                  const std::string& baseCls, const std::string& derivedCls) {
+        if (base == TypeKind::UNKNOWN || derived == TypeKind::UNKNOWN) return true;
+        if (base == derived && baseCls == derivedCls) return true;
+        if (base == TypeKind::ANY || derived == TypeKind::ANY) return true;
+        return false;
+    }
 
     void pushScope() {
         int level = current_scope ? current_scope->level + 1 : 0;
@@ -97,6 +235,7 @@ private:
 
     void popScope() {
         if (current_scope && current_scope->parent) {
+            releaseBorrowsAt(current_scope->level);
             current_scope = current_scope->parent;
         }
     }
@@ -124,11 +263,168 @@ private:
         return t == TypeKind::INT || t == TypeKind::FLOAT;
     }
 
-    bool isCompatible(TypeKind a, TypeKind b) const {
-        if (a == TypeKind::UNKNOWN || b == TypeKind::UNKNOWN) return true;
-        if (a == b) return true;
-        if (isNumeric(a) && isNumeric(b)) return true;
-        return false;
+    static const char* typeName(TypeKind t) {
+        switch (t) {
+            case TypeKind::NIL: return "nil";
+            case TypeKind::BOOL: return "bool";
+            case TypeKind::INT: return "int";
+            case TypeKind::FLOAT: return "float";
+            case TypeKind::STRING: return "str";
+            case TypeKind::ARRAY: return "array";
+            case TypeKind::MAP: return "map";
+            case TypeKind::FUNCTION: return "func";
+            case TypeKind::CLASS: return "class";
+            case TypeKind::ANY: return "any";
+            default: return "unknown";
+        }
+    }
+
+    // 静态类型兼容：UNKNOWN 为存量未标注代码（渐进迁移）；ANY 只进不出，保证静态代码不降级
+    bool isCompatible(TypeKind target, TypeKind src,
+                      const std::string& targetCls = "", const std::string& srcCls = "") const {
+        if (target == TypeKind::ANY || target == TypeKind::UNKNOWN ||
+            src == TypeKind::UNKNOWN) return true;
+        if (src == TypeKind::ANY) return false;
+        if (target == TypeKind::CLASS && src == TypeKind::CLASS) {
+            if (!targetCls.empty() && !srcCls.empty() && targetCls != srcCls) {
+                return false; // 继承链向上兼容留待 P3
+            }
+            return true;
+        }
+        if (target == src) return true;
+        return target == TypeKind::FLOAT && src == TypeKind::INT;
+    }
+
+    // 解析 ': Type' 标注；支持 P5 借用引用 '&'a [mut] Type'
+    bool parseType(const std::vector<Token>& tokens, size_t& pos,
+                   TypeKind& ty, std::string& cls,
+                   std::string* lifeOut = nullptr, bool* refMutOut = nullptr) {
+        ty = TypeKind::UNKNOWN;
+        cls.clear();
+        if (lifeOut) lifeOut->clear();
+        if (refMutOut) *refMutOut = false;
+        if (pos >= tokens.size() || tokens[pos].kind != TokenKind::COLON) return false;
+        size_t p = pos + 1;
+        if (p < tokens.size() && tokens[p].kind == TokenKind::AMPERSAND) {
+            p++;
+            if (p < tokens.size() && tokens[p].kind == TokenKind::LIFETIME) {
+                if (lifeOut) *lifeOut = tokens[p].text;
+                p++;
+            }
+            if (p < tokens.size() && tokens[p].kind == TokenKind::IDENTIFIER &&
+                tokens[p].text == "mut") {
+                if (refMutOut) *refMutOut = true;
+                p++;
+            }
+        }
+        if (p >= tokens.size() || tokens[p].kind != TokenKind::IDENTIFIER) {
+            addError("Expected type name after ':'", tokens[p < tokens.size() ? p : pos].line,
+                     tokens[p < tokens.size() ? p : pos].column);
+            pos = p;
+            return true;
+        }
+        const Token& tt = tokens[p];
+        pos = p + 1;
+        std::string tyName = tt.text;
+        if (pos < tokens.size() && tokens[pos].kind == TokenKind::LT) {
+            pos++;
+            tyName += "<";
+            while (pos < tokens.size() && tokens[pos].kind != TokenKind::GT &&
+                   tokens[pos].kind != TokenKind::END) {
+                tyName += tokens[pos].text;
+                pos++;
+            }
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::GT) { tyName += ">"; pos++; }
+        }
+        if (tt.text == "int") ty = TypeKind::INT;
+        else if (tt.text == "float") ty = TypeKind::FLOAT;
+        else if (tt.text == "bool") ty = TypeKind::BOOL;
+        else if (tt.text == "str" || tt.text == "string") ty = TypeKind::STRING;
+        else if (tt.text == "any") ty = TypeKind::ANY;
+        else if (eko_layout::parseContainer(tyName).valid) { ty = TypeKind::ARRAY; cls = tyName; }
+        else if (current_scope && current_scope->find(tt.text) &&
+                 current_scope->find(tt.text)->kind == SymbolKind::CLASS) {
+            if (current_scope->find(tt.text)->type == TypeKind::UNKNOWN) {
+                ty = TypeKind::UNKNOWN; // 泛型类型参数占位，单态化实例校验
+                cls.clear();
+            } else {
+                ty = TypeKind::CLASS;
+                cls = tt.text;
+            }
+        } else {
+            addError("Unknown type '" + tyName + "'", tt.line, tt.column);
+        }
+        return true;
+    }
+
+    static std::string typeLabel(TypeKind ty, const std::string& cls) {
+        return eko_layout::parseContainer(cls).valid ? cls : std::string(typeName(ty));
+    }
+
+    // 容器标注精确匹配；非容器（含未标注 UNKNOWN）不在此处拦截，保持渐进迁移
+    bool containerCompatible(const std::string& target, const std::string& src) const {
+        if (!eko_layout::parseContainer(target).valid || !eko_layout::parseContainer(src).valid)
+            return true;
+        return target == src;
+    }
+
+    // struct 值拷贝契约：含 own 字段时必须显式 move
+    void checkStructCopy(const std::vector<Token>& tokens, size_t exprPos,
+                         const std::string& targetStruct, int line, int col) {
+        if (targetStruct.empty() || !ownStructs.count(targetStruct)) return;
+        if (exprPos < tokens.size() && tokens[exprPos].kind == TokenKind::IDENTIFIER) {
+            const std::string& name = tokens[exprPos].text;
+            if (name == "move" || structNames.count(name)) return;
+            Symbol* s = current_scope ? current_scope->find(name) : nullptr;
+            if (s && s->className == targetStruct) {
+                addError("struct '" + targetStruct + "' contains own fields; use move(...)",
+                         line, col);
+            }
+        }
+    }
+
+    // 从表达式起始 token 粗判其容器标注（字面量或已标注变量）
+    std::string exprContainerType(const std::vector<Token>& tokens, size_t pos,
+                                  const std::string& expected = "") const {
+        if (pos >= tokens.size()) return "";
+        if (tokens[pos].kind == TokenKind::LBRACKET) {
+            pos++;
+            std::string elem;
+            int count = 0;
+            while (pos < tokens.size() && tokens[pos].kind != TokenKind::RBRACKET) {
+                if (tokens[pos].kind == TokenKind::COMMA) { pos++; continue; }
+                std::string t;
+                if (tokens[pos].kind == TokenKind::INT) t = "int";
+                else if (tokens[pos].kind == TokenKind::FLOAT) t = "float";
+                else if (tokens[pos].kind == TokenKind::TRUE || tokens[pos].kind == TokenKind::FALSE) t = "bool";
+                else return "";
+                if (elem.empty()) elem = t;
+                else if (elem != t) return "";
+                count++;
+                pos++;
+            }
+            if (elem.empty()) return expected;
+            auto ec = eko_layout::parseContainer(expected);
+            if (ec.valid && ec.kind == "Array" && ec.elem == elem && count == ec.length)
+                return expected;
+            return "List<" + elem + ">";
+        }
+        if (tokens[pos].kind == TokenKind::IDENTIFIER && current_scope) {
+            Symbol* s = current_scope->find(tokens[pos].text);
+            if (s && eko_layout::parseContainer(s->className).valid) return s->className;
+        }
+        return "";
+    }
+
+    // 从表达式起始位置粗判其类名（用于 var p: Point = Point(); 这类构造赋值）
+    std::string exprClassName(const std::vector<Token>& tokens, size_t pos) const {
+        if (pos + 2 < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER &&
+            tokens[pos + 1].kind == TokenKind::LPAREN && tokens[pos + 2].kind == TokenKind::RPAREN &&
+            current_scope) {
+            Symbol* s = current_scope->find(tokens[pos].text);
+            if (s && s->kind == SymbolKind::CLASS) return s->name;
+        }
+        return "";
     }
 
     // 7.3 合并多 return 分支的类型（数值互通，未知被吸收，差异则降级 UNKNOWN）
@@ -136,7 +432,8 @@ private:
         if (acc == TypeKind::UNKNOWN) return t;
         if (t == TypeKind::UNKNOWN) return acc;
         if (acc == t) return acc;
-        if (isNumeric(acc) && isNumeric(t)) return TypeKind::FLOAT;
+        if (isNumeric(acc) && isNumeric(t))
+            return (acc == TypeKind::INT && t == TypeKind::INT) ? TypeKind::INT : TypeKind::FLOAT;
         return TypeKind::UNKNOWN;
     }
 
@@ -196,6 +493,12 @@ public:
         errors.clear();
         current_scope = nullptr;
         loop_depth = 0;
+        structNames.clear();
+        ownStructs.clear();
+        structFieldOrder.clear();
+        genericFuncs.clear();
+        eko_layout::structTypes().clear();
+        eko_layout::structLayouts().clear();
 
         pushScope();
 
@@ -209,6 +512,14 @@ public:
             lenSym.line = 0;
             lenSym.column = 0;
             current_scope->declare(lenSym);
+            Symbol appendSym;
+            appendSym.name = "append";
+            appendSym.kind = SymbolKind::FUNCTION;
+            appendSym.type = TypeKind::UNKNOWN;
+            appendSym.scope_level = 0;
+            appendSym.line = 0;
+            appendSym.column = 0;
+            current_scope->declare(appendSym);
 
             Symbol hasSym;
             hasSym.name = "has";
@@ -293,6 +604,12 @@ public:
             }
 
             case TokenKind::IDENTIFIER:
+                if ((tok.text == "own" || tok.text == "weak") && pos + 1 < tokens.size() &&
+                    tokens[pos + 1].kind == TokenKind::IDENTIFIER) {
+                    if (tok.text == "weak" && currentClassName.empty())
+                        addError("'weak' is only allowed on class fields", tok.line, tok.column);
+                    return analyzeVarDecl(tokens, pos);
+                }
                 // 多返回值解构：a, b := func()
                 if (pos + 1 < tokens.size() && tokens[pos + 1].kind == TokenKind::COMMA) {
                     size_t p = pos + 2;
@@ -332,7 +649,7 @@ public:
                 return analyzeDefer(tokens, pos);
 
             case TokenKind::STRUCT:
-                return analyzeStruct(tokens, pos);
+                return analyzeClass(tokens, pos);
 
             case TokenKind::TYPE:
                 return analyzeType(tokens, pos);
@@ -356,6 +673,8 @@ public:
 
     size_t analyzeVarDecl(const std::vector<Token>& tokens, size_t pos) {
         bool isConst = tokens[pos].kind == TokenKind::CONST;
+        bool isOwn = tokens[pos].kind == TokenKind::IDENTIFIER && tokens[pos].text == "own";
+        bool isWeak = tokens[pos].kind == TokenKind::IDENTIFIER && tokens[pos].text == "weak";
         pos++;
 
         if (pos >= tokens.size() || tokens[pos].kind != TokenKind::IDENTIFIER) {
@@ -369,15 +688,40 @@ public:
         Symbol sym;
         sym.name = nameTok.text;
         sym.kind = isConst ? SymbolKind::CONSTANT : SymbolKind::VARIABLE;
+        sym.isOwn = isOwn;
+        sym.isWeak = isWeak;
         sym.scope_level = current_scope->level;
         sym.line = nameTok.line;
         sym.column = nameTok.column;
+        sym.explicitType = parseType(tokens, pos, sym.type, sym.className);
+        if (isWeak && sym.explicitType &&
+            sym.type != TypeKind::CLASS && sym.type != TypeKind::ARRAY &&
+            sym.type != TypeKind::MAP)
+            addError("'weak' requires a reference type (class or container)",
+                     nameTok.line, nameTok.column);
 
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::ASSIGN) {
             pos++;
+            size_t initPos = pos;
             TypeKind exprType = TypeKind::UNKNOWN;
             pos = analyzeExpression(tokens, pos, exprType);
-            sym.type = exprType;
+            if (!sym.explicitType) {
+                sym.type = exprType;
+            } else if (!isCompatible(sym.type, exprType, sym.className,
+                                     exprClassName(tokens, initPos)) ||
+                       !containerCompatible(sym.className, exprContainerType(tokens, initPos, sym.className))) {
+                addError("Type mismatch: cannot assign '" +
+                         typeLabel(exprType, exprContainerType(tokens, initPos, sym.className)) +
+                         "' to '" + typeLabel(sym.type, sym.className) + "' variable '" +
+                         sym.name + "'", nameTok.line, nameTok.column);
+            }
+            if (isOwn && tokens[initPos].kind == TokenKind::IDENTIFIER) {
+                Symbol* srcSym = current_scope->find(tokens[initPos].text);
+                if (srcSym && srcSym->isOwn && !srcSym->isMoved)
+                    addError("Cannot copy own value '" + srcSym->name + "'; use move(" +
+                             srcSym->name + ")", nameTok.line, nameTok.column);
+            }
+            checkStructCopy(tokens, initPos, sym.className, nameTok.line, nameTok.column);
         }
 
         if (!current_scope->declare(sym)) {
@@ -453,17 +797,76 @@ public:
 
         pushScope();
 
+        std::set<std::string> declaredLifetimes;
+        if (pos < tokens.size() && tokens[pos].kind == TokenKind::LT) {
+            pos++;
+            bool hasTypeParam = false;
+            while (pos < tokens.size() && tokens[pos].kind != TokenKind::GT &&
+                   tokens[pos].kind != TokenKind::LPAREN) {
+                if (tokens[pos].kind == TokenKind::LIFETIME) {
+                    if (!declaredLifetimes.insert(tokens[pos].text).second)
+                        addError("Duplicate lifetime parameter '" + tokens[pos].text + "'",
+                                 tokens[pos].line, tokens[pos].column);
+                } else if (tokens[pos].kind == TokenKind::IDENTIFIER) {
+                    hasTypeParam = true;
+                    Symbol tp;
+                    tp.name = tokens[pos].text;
+                    tp.kind = SymbolKind::CLASS;
+                    tp.type = TypeKind::UNKNOWN;
+                    tp.className = tokens[pos].text;
+                    tp.scope_level = current_scope->level;
+                    tp.line = tokens[pos].line;
+                    tp.column = tokens[pos].column;
+                    current_scope->declare(tp);
+                }
+                pos++;
+            }
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::GT) pos++;
+            if (hasTypeParam) genericFuncs.insert(nameTok.text);
+        }
+
+        std::vector<TypeKind> paramTypes;
+        std::vector<std::string> paramClassNames;
+        std::vector<bool> paramIsOwn, paramIsBorrow, paramIsBorrowMut;
+        std::vector<std::string> paramLifetimes;
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN) {
             pos++;
             while (pos < tokens.size() && tokens[pos].kind != TokenKind::RPAREN) {
+                bool paramIsConst = tokens[pos].kind == TokenKind::CONST;
+                bool pOwn = tokens[pos].kind == TokenKind::IDENTIFIER &&
+                            tokens[pos].text == "own";
+                bool paramIsMut = tokens[pos].kind == TokenKind::IDENTIFIER &&
+                                  tokens[pos].text == "mut";
+                if (paramIsConst || pOwn || paramIsMut) pos++;
                 if (tokens[pos].kind == TokenKind::IDENTIFIER) {
                     Symbol param;
                     param.name = tokens[pos].text;
-                    param.kind = SymbolKind::PARAMETER;
+                    param.kind = paramIsConst ? SymbolKind::CONSTANT : SymbolKind::PARAMETER;
+                    param.isOwn = pOwn;
+                    param.isBorrowMut = paramIsMut;
                     param.scope_level = current_scope->level;
                     param.line = tokens[pos].line;
                     param.column = tokens[pos].column;
+                    pos++;
+                    std::string pLife;
+                    bool pRefMut = false;
+                    param.explicitType = parseType(tokens, pos, param.type, param.className,
+                                                   &pLife, &pRefMut);
+                    if (!pLife.empty() && !declaredLifetimes.count(pLife))
+                        addError("Undeclared lifetime '" + pLife + "'",
+                                 tokens[pos].line, tokens[pos].column);
+                    bool isBorrow = !pOwn && (paramIsConst || paramIsMut || !pLife.empty());
+                    if (isBorrow && paramIsMut && !pLife.empty())
+                        addError("Use '&'a mut T' instead of 'mut x: &'a mut T'",
+                                 tokens[pos].line, tokens[pos].column);
+                    paramTypes.push_back(param.type);
+                    paramClassNames.push_back(param.className);
+                    paramIsOwn.push_back(pOwn);
+                    paramIsBorrow.push_back(isBorrow);
+                    paramIsBorrowMut.push_back(paramIsMut || pRefMut);
+                    paramLifetimes.push_back(pLife);
                     current_scope->declare(param);
+                    continue;
                 }
                 pos++;
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) {
@@ -474,17 +877,60 @@ public:
                 pos++;
             }
         }
+        if (Symbol* decl = current_scope->parent ? current_scope->parent->find(funcSym.name)
+                                                 : current_scope->find(funcSym.name)) {
+            decl->paramIsOwn = paramIsOwn;
+            decl->paramIsBorrow = paramIsBorrow;
+            decl->paramIsBorrowMut = paramIsBorrowMut;
+            decl->paramLifetimes = paramLifetimes;
+            decl->funcLifetimes = declaredLifetimes;
+        }
+        TypeKind declaredRet = TypeKind::UNKNOWN;
+        std::string declaredRetCls;
+        size_t retPos = pos;
+        bool retHasRef = pos < tokens.size() && tokens[pos].kind == TokenKind::COLON &&
+                         pos + 1 < tokens.size() && tokens[pos + 1].kind == TokenKind::AMPERSAND;
+        std::string retLife;
+        bool retRefMut = false;
+        if (parseType(tokens, pos, declaredRet, declaredRetCls, &retLife, &retRefMut)) {
+            if (retHasRef)
+                addError("Borrowed return type is not allowed: references do not escape functions",
+                         tokens[retPos].line, tokens[retPos].column);
+            Symbol* fs = current_scope->parent ? current_scope->parent->find(funcSym.name)
+                                               : current_scope->find(funcSym.name);
+            if (fs) {
+                fs->declaredReturn = declaredRet;
+                fs->paramTypes = paramTypes;
+                fs->paramClassNames = paramClassNames;
+                fs->returnClassName = declaredRetCls;
+            }
+        }
+
+        TypeKind savedRet = currentReturnType;
+        std::string savedRetCls = currentReturnClass;
+        bool savedHasRet = hasCurrentReturn;
+        currentReturnType = declaredRet;
+        currentReturnClass = declaredRetCls;
+        hasCurrentReturn = declaredRet != TypeKind::UNKNOWN;
 
         size_t bodyStart = pos;
         pos = analyzeBlock(tokens, pos);
 
+        currentReturnType = savedRet;
+        currentReturnClass = savedRetCls;
+        hasCurrentReturn = savedHasRet;
+
         // 7.3 推断函数返回类型，回填到函数符号
         TypeKind rt = collectReturnType(tokens, bodyStart);
-        funcSym.returnType = rt;
-        if (rt != TypeKind::UNKNOWN) {
-            Symbol* fs = current_scope->parent ? current_scope->parent->find(funcSym.name)
-                                               : current_scope->find(funcSym.name);
-            if (fs) fs->returnType = rt;
+        Symbol* fs = current_scope->parent ? current_scope->parent->find(funcSym.name)
+                                           : current_scope->find(funcSym.name);
+        if (fs) {
+            if (fs->declaredReturn != TypeKind::UNKNOWN) fs->returnType = fs->declaredReturn;
+            else {
+                fs->returnType = rt;
+                fs->paramTypes = paramTypes;
+                fs->paramClassNames = paramClassNames;
+            }
         }
 
         popScope();
@@ -494,7 +940,8 @@ public:
 
     // 7.7 类定义：登记类名符号，类体方法（func）首参 self 进入作用域
     size_t analyzeClass(const std::vector<Token>& tokens, size_t pos) {
-        pos++; // 消费 class
+        bool isStruct = tokens[pos].kind == TokenKind::STRUCT;
+        pos++; // 消费 class / struct
 
         if (pos >= tokens.size() || tokens[pos].kind != TokenKind::IDENTIFIER) {
             addError("Expected class name", tokens[pos].line, tokens[pos].column);
@@ -515,38 +962,132 @@ public:
         if (!current_scope->declare(classSym)) {
             addError("Class '" + classSym.name + "' already declared", classSym.line, classSym.column);
         }
+        if (isStruct) {
+            structNames.insert(nameTok.text);
+            eko_layout::structTypes().insert(nameTok.text);
+        }
 
         // 单继承：跳过 ': Base' / 'extends Base'
+        std::string baseName;
         if (pos < tokens.size() &&
             (tokens[pos].kind == TokenKind::COLON ||
              (tokens[pos].kind == TokenKind::IDENTIFIER && tokens[pos].text == "extends"))) {
+            if (isStruct)
+                addError("struct cannot inherit", tokens[pos].line, tokens[pos].column);
             pos++;
-            if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER) pos++;
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER) {
+                baseName = tokens[pos].text;
+                pos++;
+            }
         }
+        classBaseNames[classSym.name] = baseName;
 
         if (pos < tokens.size() && tokens[pos].kind != TokenKind::LBRACE) {
             return pos; // 期望类体，缺失则停止
         }
         pos++; // 消费 '{'
 
+        std::string savedClassName = currentClassName;
+        currentClassName = classSym.name;
         pushScope();
 
         while (pos < tokens.size() && tokens[pos].kind != TokenKind::RBRACE) {
-            if (tokens[pos].kind == TokenKind::FUNC) {
-                pos = analyzeFuncDecl(tokens, pos);
-            } else if (tokens[pos].kind == TokenKind::IDENTIFIER && tokens[pos].text == "override") {
+            bool isOverride = false;
+            if (tokens[pos].kind == TokenKind::IDENTIFIER && tokens[pos].text == "override") {
+                isOverride = true;
                 pos++;
-                if (pos < tokens.size() && tokens[pos].kind == TokenKind::FUNC)
-                    pos = analyzeFuncDecl(tokens, pos);
+            }
+            if (tokens[pos].kind == TokenKind::FUNC) {
+                Token mTok = pos + 1 < tokens.size() ? tokens[pos + 1] : tokens[pos];
+                pos = analyzeFuncDecl(tokens, pos);
+                if (!isStruct && mTok.kind == TokenKind::IDENTIFIER) {
+                    Symbol* ms = current_scope ? current_scope->find(mTok.text) : nullptr;
+                    if (ms) {
+                        MethodSig sig;
+                        sig.paramTypes = ms->paramTypes;
+                        sig.paramClassNames = ms->paramClassNames;
+                        sig.retType = ms->declaredReturn != TypeKind::UNKNOWN ? ms->declaredReturn : ms->returnType;
+                        sig.retClassName = ms->returnClassName;
+                        if (isOverride) {
+                            std::string base = baseName;
+                            bool found = false;
+                            for (int guard = 0; !base.empty() && guard < 64; ++guard) {
+                                auto bit = classMethodSigs.find(base);
+                                if (bit == classMethodSigs.end()) break;
+                                auto mit = bit->second.find(mTok.text);
+                                if (mit == bit->second.end()) {
+                                    auto bnit = classBaseNames.find(base);
+                                    base = bnit == classBaseNames.end() ? "" : bnit->second;
+                                    continue;
+                                }
+                                found = true;
+                                const MethodSig& bs = mit->second;
+                                if (bs.paramTypes.size() != sig.paramTypes.size()) {
+                                    addError("override '" + classSym.name + "." + mTok.text +
+                                             "' parameter count mismatch", mTok.line, mTok.column);
+                                } else {
+                                    for (size_t i = 0; i < sig.paramTypes.size(); ++i) {
+                                        if (!sigTypeCompatible(bs.paramTypes[i], sig.paramTypes[i],
+                                                               bs.paramClassNames[i], sig.paramClassNames[i]))
+                                            addError("override '" + classSym.name + "." + mTok.text +
+                                                     "' parameter " + std::to_string(i) +
+                                                     " type mismatch", mTok.line, mTok.column);
+                                    }
+                                }
+                                if (!sigTypeCompatible(bs.retType, sig.retType,
+                                                      bs.retClassName, sig.retClassName))
+                                    addError("override '" + classSym.name + "." + mTok.text +
+                                             "' return type mismatch", mTok.line, mTok.column);
+                                break;
+                            }
+                            if (!found && !baseName.empty())
+                                addError("override method '" + mTok.text +
+                                         "' not found in base classes of '" + classSym.name +
+                                         "'", mTok.line, mTok.column);
+                        }
+                        classMethodSigs[classSym.name][mTok.text] = sig;
+                    }
+                }
             } else {
+                std::string fname = pos + 1 < tokens.size() &&
+                                    tokens[pos + 1].kind == TokenKind::IDENTIFIER
+                                    ? tokens[pos + 1].text : "";
                 pos = analyzeStatement(tokens, pos);
+                if (!fname.empty()) {
+                    Symbol* fs = current_scope ? current_scope->find(fname) : nullptr;
+                    if (fs) {
+                        classFieldSigs[classSym.name][fname] =
+                            {fs->type, fs->className, fs->kind == SymbolKind::CONSTANT, fs->isWeak};
+                        if (isStruct) structFieldOrder[nameTok.text].push_back(fname);
+                        if (isStruct && fs->isWeak)
+                            addError("'weak' is only allowed on class fields",
+                                     fs->line, fs->column);
+                        if (isStruct && fs->isOwn) ownStructs.insert(nameTok.text);
+                    }
+                }
             }
         }
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::RBRACE) {
             pos++;
         }
 
+        if (isStruct) {
+            int size = 0, align = 1;
+            for (const auto& fname : structFieldOrder[nameTok.text]) {
+                const FieldSig& fsig = classFieldSigs[nameTok.text][fname];
+                std::string ft = fsig.className.empty()
+                                 ? std::string(typeName(fsig.type)) : fsig.className;
+                int fs = 0, fa = 1;
+                if (!eko_layout::layoutOf(ft, fs, fa)) { fs = 24; fa = 8; }
+                size = ((size + fa - 1) / fa) * fa + fs;
+                align = std::max(align, fa);
+            }
+            size = ((size + align - 1) / align) * align;
+            eko_layout::structLayouts()[nameTok.text] = {size, align};
+        }
+
         popScope();
+        currentClassName = savedClassName;
 
         return pos;
     }
@@ -694,8 +1235,21 @@ public:
 
         if (pos < tokens.size() && tokens[pos].kind != TokenKind::SEMICOLON &&
             tokens[pos].kind != TokenKind::RBRACE) {
+            size_t exprPos = pos;
+            if (tokens[pos].kind == TokenKind::AMPERSAND)
+                addError("Cannot return a borrowed reference: references do not escape functions",
+                         tokens[pos].line, tokens[pos].column);
             TypeKind retType = TypeKind::UNKNOWN;
             pos = analyzeExpression(tokens, pos, retType);
+            if (hasCurrentReturn && (!isCompatible(currentReturnType, retType,
+                                                  currentReturnClass, exprClassName(tokens, exprPos)) ||
+                                     !containerCompatible(currentReturnClass,
+                                                          exprContainerType(tokens, exprPos, currentReturnClass)))) {
+                addError("Return type mismatch: expected '" +
+                         typeLabel(currentReturnType, currentReturnClass) + "', got '" +
+                         typeLabel(retType, exprContainerType(tokens, exprPos, currentReturnClass)) + "'",
+                         tokens[exprPos].line, tokens[exprPos].column);
+            }
         }
 
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
@@ -751,22 +1305,36 @@ public:
                      nameTok.line, nameTok.column);
         }
 
+        bool isSimpleTarget = true;
+        std::string fieldName, fieldOwnerCls;
+        bool chainConst = false;
+        std::string curCls = classOfSymbol(nameTok.text);
         // 跳过成员访问 / 下标后缀
         while (pos < tokens.size()) {
             if (tokens[pos].kind == TokenKind::DOT) {
+                isSimpleTarget = false;
                 pos++;
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER) {
+                    fieldOwnerCls = curCls;
+                    fieldName = tokens[pos].text;
+                    const FieldSig* cfs = curCls.empty() ? nullptr
+                                                         : findClassField(curCls, fieldName);
+                    if (cfs && cfs->isConst) chainConst = true;
+                    curCls = cfs ? cfs->className : "";
                     pos++;
                 } else {
                     break;
                 }
             } else if (tokens[pos].kind == TokenKind::LBRACKET) {
+                isSimpleTarget = false;
                 pos++;
                 TypeKind indexType = TypeKind::UNKNOWN;
                 pos = analyzeExpression(tokens, pos, indexType);
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::RBRACKET) {
                     pos++;
                 }
+                auto ct = eko_layout::parseContainer(curCls);
+                if (ct.valid && structNames.count(ct.elem)) curCls = ct.elem;
             } else {
                 break;
             }
@@ -785,10 +1353,48 @@ public:
                 addError("Cannot assign to constant '" + nameTok.text + "'",
                          nameTok.line, nameTok.column);
             }
+            checkBorrowWrite(nameTok.text, nameTok);
             pos++;
 
+            size_t rhsPos = pos;
             TypeKind exprType = TypeKind::UNKNOWN;
             pos = analyzeExpression(tokens, pos, exprType);
+            if (sym && isSimpleTarget) {
+                if (sym->isOwn && tokens[rhsPos].kind == TokenKind::IDENTIFIER) {
+                    Symbol* srcSym = current_scope->find(tokens[rhsPos].text);
+                    if (srcSym && srcSym->isOwn && !srcSym->isMoved)
+                        addError("Cannot copy own value '" + srcSym->name + "'; use move(" +
+                                 srcSym->name + ")", nameTok.line, nameTok.column);
+                }
+                if (sym->isMoved) sym->isMoved = false;
+                if (sym->explicitType)
+                    checkStructCopy(tokens, rhsPos, sym->className, nameTok.line, nameTok.column);
+            }
+            if (sym && sym->explicitType && isSimpleTarget &&
+                (!isCompatible(sym->type, exprType, sym->className, exprClassName(tokens, rhsPos)) ||
+                 !containerCompatible(sym->className, exprContainerType(tokens, rhsPos, sym->className)))) {
+                addError("Type mismatch: cannot assign '" +
+                         typeLabel(exprType, exprContainerType(tokens, rhsPos, sym->className)) +
+                         "' to '" + typeLabel(sym->type, sym->className) + "' variable '" +
+                         nameTok.text + "'", nameTok.line, nameTok.column);
+            }
+            if (!isSimpleTarget && !fieldName.empty()) {
+                const FieldSig* fs = fieldOwnerCls.empty() ? nullptr
+                                                           : findClassField(fieldOwnerCls, fieldName);
+                if ((chainConst || (fs && fs->isConst)) &&
+                    !(sym && sym->kind == SymbolKind::CONSTANT))
+                    addError("Cannot assign to const field '" + fieldName + "'",
+                             nameTok.line, nameTok.column);
+                if (fs && fs->type != TypeKind::UNKNOWN &&
+                    !eko_layout::parseContainer(fs->className).valid &&
+                    !isCompatible(fs->type, exprType, fs->className,
+                                  exprClassName(tokens, rhsPos))) {
+                    addError("Type mismatch: cannot assign '" +
+                             std::string(typeName(exprType)) + "' to '" +
+                             std::string(typeName(fs->type)) + "' field '" +
+                             fieldName + "'", nameTok.line, nameTok.column);
+                }
+            }
         }
 
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::SEMICOLON) {
@@ -882,11 +1488,19 @@ public:
 
         while (pos < tokens.size() &&
                (tokens[pos].kind == TokenKind::PLUS || tokens[pos].kind == TokenKind::MINUS)) {
+            const Token& opTok = tokens[pos];
             pos++;
             TypeKind rightType = TypeKind::UNKNOWN;
             pos = analyzeMulExpr(tokens, pos, rightType);
+            if (!isNumeric(type) && type != TypeKind::UNKNOWN && type != TypeKind::ANY &&
+                !isNumeric(rightType) && rightType != TypeKind::UNKNOWN && rightType != TypeKind::ANY) {
+                addError("Operator '" + opTok.text + "' requires numeric operands, got '" +
+                         std::string(typeName(type)) + "' and '" + std::string(typeName(rightType)) + "'",
+                         opTok.line, opTok.column);
+            }
             if (isNumeric(type) && isNumeric(rightType)) {
-                type = TypeKind::FLOAT;
+                type = (type == TypeKind::INT && rightType == TypeKind::INT)
+                       ? TypeKind::INT : TypeKind::FLOAT;
             } else {
                 type = TypeKind::UNKNOWN;
             }
@@ -902,11 +1516,19 @@ public:
                (tokens[pos].kind == TokenKind::STAR ||
                 tokens[pos].kind == TokenKind::SLASH ||
                 tokens[pos].kind == TokenKind::PERCENT)) {
+            const Token& opTok = tokens[pos];
             pos++;
             TypeKind rightType = TypeKind::UNKNOWN;
             pos = analyzeUnaryExpr(tokens, pos, rightType);
+            if (!isNumeric(type) && type != TypeKind::UNKNOWN && type != TypeKind::ANY &&
+                !isNumeric(rightType) && rightType != TypeKind::UNKNOWN && rightType != TypeKind::ANY) {
+                addError("Operator '" + opTok.text + "' requires numeric operands, got '" +
+                         std::string(typeName(type)) + "' and '" + std::string(typeName(rightType)) + "'",
+                         opTok.line, opTok.column);
+            }
             if (isNumeric(type) && isNumeric(rightType)) {
-                type = TypeKind::FLOAT;
+                type = (type == TypeKind::INT && rightType == TypeKind::INT)
+                       ? TypeKind::INT : TypeKind::FLOAT;
             } else {
                 type = TypeKind::UNKNOWN;
             }
@@ -934,7 +1556,25 @@ public:
     size_t analyzePrimaryExpr(const std::vector<Token>& tokens, size_t pos, TypeKind& type) {
         if (pos >= tokens.size()) return pos;
 
+        if (pos + 3 < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER &&
+            (tokens[pos].text == "size_of" || tokens[pos].text == "align_of") &&
+            tokens[pos + 1].kind == TokenKind::LT) {
+            std::string kw = tokens[pos].text;
+            std::string ty;
+            size_t end = pos;
+            if (eko_layout::parseLayoutTypeFromTokens(tokens, pos, end, ty)) {
+                int size = 0, align = 0;
+                if (!eko_layout::layoutOf(ty, size, align))
+                    addError("Unknown compile-time layout type '" + ty + "' for " + kw,
+                             tokens[pos].line, tokens[pos].column);
+                type = TypeKind::INT;
+                return end;
+            }
+        }
+
         const Token& tok = tokens[pos];
+        Symbol* callSym = nullptr;
+        std::string baseName;
 
         switch (tok.kind) {
             case TokenKind::INT:
@@ -1002,18 +1642,50 @@ public:
                 pos++;
                 break;
 
+            case TokenKind::AMPERSAND: {
+                pos++;
+                bool isMut = false;
+                if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER &&
+                    tokens[pos].text == "mut") { isMut = true; pos++; }
+                size_t targetPos = pos;
+                TypeKind targetType = TypeKind::UNKNOWN;
+                bool savedBorrowExpr = inBorrowExpr;
+                inBorrowExpr = true;
+                pos = analyzePrimaryExpr(tokens, pos, targetType);
+                inBorrowExpr = savedBorrowExpr;
+                type = targetType;
+                lastBorrowName.clear();
+                lastBorrowIsMut = isMut;
+                if (targetPos < tokens.size() &&
+                    tokens[targetPos].kind == TokenKind::IDENTIFIER) {
+                    const std::string& name = tokens[targetPos].text;
+                    if (!checkBorrowCreate(name, isMut, tok))
+                        addBorrow(name, isMut, current_scope ? current_scope->level : 0);
+                    lastBorrowName = name;
+                } else {
+                    addError("Borrow expression requires a variable", tok.line, tok.column);
+                }
+                break;
+            }
+
             case TokenKind::IDENTIFIER: {
+                baseName = tok.text;
                 // 内置函数不报未声明错误
                 static const std::unordered_set<std::string> builtins = {
                     "len", "has", "append", "make", "panic", "recover",
-                    "new", "delete", "cap", "int", "float64", "string", "bool", "this", "self", "print"
+                    "new", "delete", "cap", "int", "float64", "string", "bool", "this", "self", "print", "move"
                 };
                 if (builtins.count(tok.text) == 0) {
                     Symbol* sym = current_scope->find(tok.text);
                     if (!sym) {
                         addError("Variable '" + tok.text + "' not declared", tok.line, tok.column);
                     } else {
+                        if (sym->isMoved)
+                            addError("Use of moved value '" + tok.text + "'", tok.line, tok.column);
+                        if (sym->kind != SymbolKind::FUNCTION && !inBorrowExpr)
+                            checkBorrowUse(tok.text, tok);
                         type = sym->type;
+                        if (sym->kind == SymbolKind::FUNCTION) callSym = sym;
                     }
                 }
                 pos++;
@@ -1038,24 +1710,143 @@ public:
                 tokens[pos].kind == TokenKind::DOT ||
                 tokens[pos].kind == TokenKind::LBRACKET)) {
             if (tokens[pos].kind == TokenKind::LPAREN) {
+                const Token& callTok = tokens[pos];
+                size_t firstArgPos = pos + 1;
                 pos++;
+                size_t argIdx = 0;
+                std::map<std::string, std::pair<std::string, int>> lifeBindings;
                 while (pos < tokens.size() && tokens[pos].kind != TokenKind::RPAREN) {
+                    size_t argPos = pos;
                     TypeKind argType = TypeKind::UNKNOWN;
+                    lastBorrowName.clear();
+                    lastBorrowIsMut = false;
                     pos = analyzeExpression(tokens, pos, argType);
+                    // P5：显式借用已由 &x / &mut x 登记；隐式借用按形参只读/可变属性在调用期存活
+                    bool explicitBorrow = !lastBorrowName.empty();
+                    std::string targetName = explicitBorrow ? lastBorrowName
+                                             : (tokens[argPos].kind == TokenKind::IDENTIFIER
+                                                ? tokens[argPos].text : "");
+                    bool paramBorrow = callSym && argIdx < callSym->paramIsBorrow.size() &&
+                                       callSym->paramIsBorrow[argIdx];
+                    bool paramBorrowMut = callSym && argIdx < callSym->paramIsBorrowMut.size() &&
+                                          callSym->paramIsBorrowMut[argIdx];
+                    if (!explicitBorrow && paramBorrow && !targetName.empty()) {
+                        if (!checkBorrowCreate(targetName, paramBorrowMut, tokens[argPos]))
+                            addBorrow(targetName, paramBorrowMut, TEMP_BORROW_SCOPE);
+                    }
+                    if (callSym && argIdx < callSym->paramLifetimes.size() &&
+                        !callSym->paramLifetimes[argIdx].empty()) {
+                        const std::string& life = callSym->paramLifetimes[argIdx];
+                        int lvl = current_scope ? current_scope->level : 0;
+                        if (!targetName.empty()) {
+                            Symbol* ts = current_scope ? current_scope->find(targetName) : nullptr;
+                            if (ts) lvl = ts->scope_level;
+                        }
+                        auto it = lifeBindings.find(life);
+                        if (it == lifeBindings.end()) {
+                            if (targetName.empty())
+                                addError("Lifetime '" + life + "' requires a borrowed variable",
+                                         tokens[argPos].line, tokens[argPos].column);
+                            else lifeBindings[life] = {targetName, lvl};
+                        } else if (it->second.second != lvl) {
+                            addError("Lifetime mismatch for '" + life + "'",
+                                     tokens[argPos].line, tokens[argPos].column);
+                        }
+                    }
+                    if (callSym && !callSym->paramTypes.empty()) {
+                        if (argIdx >= callSym->paramTypes.size()) {
+                            addError("Too many arguments to '" + callSym->name + "'",
+                                     callTok.line, callTok.column);
+                        } else if (!genericFuncs.count(callSym->name) &&
+                                   (!isCompatible(callSym->paramTypes[argIdx], argType,
+                                                 callSym->paramClassNames[argIdx],
+                                                 exprClassName(tokens, argPos)) ||
+                                   !containerCompatible(callSym->paramClassNames[argIdx],
+                                                        exprContainerType(tokens, argPos,
+                                                                          callSym->paramClassNames[argIdx])))) {
+                            addError("Argument " + std::to_string(argIdx + 1) + " of '" +
+                                     callSym->name + "' expects '" +
+                                     typeLabel(callSym->paramTypes[argIdx],
+                                               callSym->paramClassNames[argIdx]) +
+                                     "', got '" +
+                                     typeLabel(argType,
+                                               exprContainerType(tokens, argPos,
+                                                                 callSym->paramClassNames[argIdx])) + "'",
+                                     tokens[argPos].line, tokens[argPos].column);
+                        }
+                    }
+                    if (callSym && argIdx < callSym->paramClassNames.size())
+                        checkStructCopy(tokens, argPos, callSym->paramClassNames[argIdx],
+                                        tokens[argPos].line, tokens[argPos].column);
+                    if (callSym && argIdx < callSym->paramIsOwn.size() &&
+                        callSym->paramIsOwn[argIdx] &&
+                        tokens[argPos].kind == TokenKind::IDENTIFIER) {
+                        Symbol* argSym = current_scope->find(tokens[argPos].text);
+                        if (argSym && argSym->isOwn && !argSym->isMoved)
+                            addError("Cannot copy own value '" + argSym->name + "'; use move(" +
+                                     argSym->name + ")", tokens[argPos].line, tokens[argPos].column);
+                    }
+                    if (baseName == "append" && argIdx == 0 &&
+                        tokens[firstArgPos].kind == TokenKind::IDENTIFIER) {
+                        const std::string& an = tokens[firstArgPos].text;
+                        Symbol* as = current_scope->find(an);
+                        bool constTarget = as && as->kind == SymbolKind::CONSTANT;
+                        if (!constTarget && firstArgPos + 2 < tokens.size() &&
+                            tokens[firstArgPos + 1].kind == TokenKind::DOT &&
+                            tokens[firstArgPos + 2].kind == TokenKind::IDENTIFIER) {
+                            const FieldSig* afs = findClassField(classOfSymbol(an),
+                                                                 tokens[firstArgPos + 2].text);
+                            constTarget = afs && afs->isConst;
+                        }
+                        if (constTarget)
+                            addError("Cannot call append on constant '" + an + "'",
+                                     tokens[firstArgPos].line, tokens[firstArgPos].column);
+                    }
+                    argIdx++;
                     if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) {
                         pos++;
                     }
                 }
+                if (callSym && !callSym->paramTypes.empty() &&
+                    argIdx < callSym->paramTypes.size()) {
+                    addError("Too few arguments to '" + callSym->name + "'",
+                             callTok.line, callTok.column);
+                }
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::RPAREN) {
                     pos++;
                 }
-                type = TypeKind::UNKNOWN;
+                releaseBorrowsAt(TEMP_BORROW_SCOPE);
+                type = callSym && callSym->declaredReturn != TypeKind::UNKNOWN &&
+                       !genericFuncs.count(callSym->name)
+                       ? callSym->declaredReturn : TypeKind::UNKNOWN;
+                if (baseName == "move" && tokens[firstArgPos].kind == TokenKind::IDENTIFIER) {
+                    Symbol* ms = current_scope->find(tokens[firstArgPos].text);
+                    if (ms) {
+                        if (!ms->isOwn && !ownStructs.count(ms->className))
+                            addError("move requires an own value '" + ms->name + "'",
+                                     tokens[firstArgPos].line, tokens[firstArgPos].column);
+                        else {
+                            checkBorrowWrite(ms->name, tokens[firstArgPos]);
+                            ms->isMoved = true;
+                        }
+                        type = ms->type;
+                    }
+                }
             } else if (tokens[pos].kind == TokenKind::DOT) {
                 pos++;
+                std::string fld;
                 if (pos < tokens.size() && tokens[pos].kind == TokenKind::IDENTIFIER) {
+                    fld = tokens[pos].text;
                     pos++;
                 }
-                type = TypeKind::UNKNOWN;
+                bool isCall = pos < tokens.size() && tokens[pos].kind == TokenKind::LPAREN;
+                const FieldSig* fs = (!isCall && !fld.empty())
+                                     ? findClassField(classOfSymbol(baseName), fld) : nullptr;
+                if (fs && fs->type != TypeKind::UNKNOWN &&
+                    !eko_layout::parseContainer(fs->className).valid)
+                    type = fs->type;
+                else
+                    type = TypeKind::UNKNOWN;
             } else if (tokens[pos].kind == TokenKind::LBRACKET) {
                 pos++;
                 TypeKind indexType = TypeKind::UNKNOWN;

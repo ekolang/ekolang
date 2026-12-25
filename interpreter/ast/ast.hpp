@@ -298,15 +298,21 @@ struct BlockStmt : Stmt {
 
 struct VarStmt : Stmt {
     std::string name;
+    std::string typeAnnotation; // 空表示未标注（渐进迁移）
     bool isConst;
+    bool isOwn = false;
+    bool isWeak = false;
     std::unique_ptr<Expr> initializer; // 可空
-    VarStmt(std::string n, bool c, std::unique_ptr<Expr> init)
-        : name(std::move(n)), isConst(c), initializer(std::move(init)) {}
+    VarStmt(std::string n, bool c, std::unique_ptr<Expr> init, std::string ty = "",
+            bool own = false, bool weak = false)
+        : name(std::move(n)), typeAnnotation(std::move(ty)), isConst(c),
+          isOwn(own), isWeak(weak), initializer(std::move(init)) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
         os << "{\"kind\": \"" << (isConst ? "Const" : "Var") << "\", \"name\": \""
-           << jsonEscape(name) << "\", \"init\": ";
+           << jsonEscape(name) << "\", \"type\": \"" << jsonEscape(typeAnnotation)
+           << "\", \"init\": ";
         if (initializer) initializer->toJson(os, indent);
         else os << "null";
         os << "}";
@@ -316,10 +322,22 @@ struct VarStmt : Stmt {
 struct FuncStmt : Stmt {
     std::string name;
     std::vector<std::string> params;
+    std::vector<std::string> paramTypes; // 与 params 等长，空串表示未标注
+    std::vector<bool> paramIsConst;      // 与 params 等长，const 形参不可写
+    std::vector<bool> paramIsOwn;        // 与 params 等长，own 形参独占转移
+    std::vector<bool> paramIsMut;        // 与 params 等长，mut 形参可变借用
+    std::vector<std::string> typeParams; // 泛型类型参数 <T>（单态化实现）
+    std::string returnType;              // 空表示未标注
     std::unique_ptr<BlockStmt> body;
     bool isOverride = false;
-    FuncStmt(std::string n, std::vector<std::string> p, std::unique_ptr<BlockStmt> b, bool ov = false)
-        : name(std::move(n)), params(std::move(p)), body(std::move(b)), isOverride(ov) {}
+    FuncStmt(std::string n, std::vector<std::string> p, std::unique_ptr<BlockStmt> b,
+             bool ov = false, std::vector<std::string> pt = {}, std::string rt = "",
+             std::vector<bool> pic = {}, std::vector<bool> pio = {}, std::vector<bool> pim = {},
+             std::vector<std::string> tps = {})
+        : name(std::move(n)), params(std::move(p)), paramTypes(std::move(pt)),
+          paramIsConst(std::move(pic)), paramIsOwn(std::move(pio)), paramIsMut(std::move(pim)),
+          typeParams(std::move(tps)), returnType(std::move(rt)),
+          body(std::move(b)), isOverride(ov) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
@@ -327,9 +345,10 @@ struct FuncStmt : Stmt {
            << "\", \"override\": " << (isOverride ? "true" : "false") << ", \"params\": [";
         for (size_t i = 0; i < params.size(); ++i) {
             if (i) os << ", ";
-            os << "\"" << jsonEscape(params[i]) << "\"";
+            os << "{\"name\": \"" << jsonEscape(params[i]) << "\", \"type\": \""
+               << jsonEscape(i < paramTypes.size() ? paramTypes[i] : "") << "\"}";
         }
-        os << "], \"body\": ";
+        os << "], \"returnType\": \"" << jsonEscape(returnType) << "\", \"body\": ";
         body->toJson(os, indent);
         os << "}";
     }
@@ -339,12 +358,16 @@ struct ClassStmt : Stmt {
     std::string name;
     std::string superclass; // 单继承基类，空表示无基类
     std::unique_ptr<BlockStmt> body; // 方法定义在 body 中（FuncStmt）
-    ClassStmt(std::string n, std::unique_ptr<BlockStmt> b, std::string base = "")
-        : name(std::move(n)), body(std::move(b)), superclass(std::move(base)) {}
+    bool isStruct = false;  // struct 值类型（无继承、无虚表）
+    ClassStmt(std::string n, std::unique_ptr<BlockStmt> b, std::string base = "",
+              bool strct = false)
+        : name(std::move(n)), body(std::move(b)), superclass(std::move(base)),
+          isStruct(strct) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);
-        os << "{\"kind\": \"Class\", \"name\": \"" << jsonEscape(name)
+        os << "{\"kind\": \"" << (isStruct ? "Struct" : "Class")
+           << "\", \"name\": \"" << jsonEscape(name)
            << "\", \"superclass\": \"" << jsonEscape(superclass) << "\", \"body\": ";
         body->toJson(os, indent);
         os << "}";

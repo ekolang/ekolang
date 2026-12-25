@@ -1,0 +1,4 @@
+// any 只进不出：不可赋给静态类型变量
+var a: any = 3;
+var n: int = a;
+print(n);

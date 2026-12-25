@@ -1,0 +1,31 @@
+// P2 类型化容器：List<T> 值内联三字头、Array<T,N> 定长内联
+var a: List<int> = [10, 20, 30];
+print(a[0]);
+print(a[1] + a[2]);
+a[1] = 42;
+print(a[1]);
+a = append(a, 50);
+print(len(a));
+print(a[3]);
+
+var b: Array<int, 4> = [1, 2, 3, 4];
+print(b[0]);
+print(b[3] * 2);
+b[2] = 9;
+print(b[2]);
+print(len(b));
+
+var flags: List<bool> = [true, false];
+print(flags[0]);
+print(not flags[1]);
+flags[1] = true;
+print(flags[1]);
+
+var fixed: Array<bool, 3> = [true, false, true];
+print(fixed[0] and fixed[2]);
+print(len(fixed));
+
+func ends(xs: List<int>): int {
+    return xs[0] + xs[3];
+}
+print(ends(a));

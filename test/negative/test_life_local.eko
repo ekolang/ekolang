@@ -1,0 +1,6 @@
+// 局部变量借用不可返回
+func bad(): &'a List<int> {
+    var a: List<int> = [1, 2];
+    return &a;
+}
+print(bad());

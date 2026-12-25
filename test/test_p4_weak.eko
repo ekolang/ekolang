@@ -1,0 +1,17 @@
+// P4.3 弱引用破环：weak 字段不增引用计数，lock 升级读取
+class Node {
+    var id: int = 0;
+    weak next: Node;
+    func setNext(self, other: Node): int {
+        self.next = other;
+        return self.id;
+    }
+}
+var a: Node = Node();
+var b: Node = Node();
+a.id = 1;
+b.id = 2;
+a.setNext(b);
+b.setNext(a);
+print(a.next.id);
+print(b.next.id);

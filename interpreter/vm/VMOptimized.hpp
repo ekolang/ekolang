@@ -776,6 +776,11 @@ public:
             return 0;
         }
         call_fnIdx = static_cast<uint8_t>(found->getInt());
+        // 模块命名空间函数（无 __vptr）不带 self 形参：移除栈底接收者占位
+        if (static_cast<MapObject*>(obj)->get("__vptr").isNil() && call_argc > 0) {
+            call_stack.erase(call_stack.begin() + (call_stack.size() - call_argc));
+            call_argc--;
+        }
         goto invoke_setup;
     }
 

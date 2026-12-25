@@ -1,0 +1,5 @@
+// any 只进不出：不可隐式作为 int 返回
+func f(x: any): int {
+    return x;
+}
+print(f(3));

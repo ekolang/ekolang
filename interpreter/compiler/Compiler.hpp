@@ -223,10 +223,43 @@ private:
     }
 
     // ---- 函数定义（5.2）----
+    // 跳过静态类型标注 ': Type'（VM 后端忽略类型，仅由 SemanticAnalyzer 校验）
+    inline void skipTypeAnnotation() {
+        if (peek().kind == TokenKind::COLON) {
+            nextToken();
+            if (peek().kind == TokenKind::AMPERSAND) {
+                nextToken();
+                if (peek().kind == TokenKind::LIFETIME) nextToken();
+                if (peek().kind == TokenKind::IDENTIFIER && peek().text == "mut") nextToken();
+            }
+            if (peek().kind == TokenKind::IDENTIFIER) nextToken();
+            if (peek().kind == TokenKind::LT) {
+                nextToken();
+                while (peek().kind != TokenKind::GT && peek().kind != TokenKind::END) nextToken();
+                if (peek().kind == TokenKind::GT) nextToken();
+            }
+        }
+    }
+
+    inline Token expectBodyStart() {
+        Token t = nextToken();
+        if (t.kind == TokenKind::COLON) {
+            restorePos(savePos() - 1);
+            skipTypeAnnotation();
+            t = nextToken();
+        }
+        return t;
+    }
+
     inline void parseFunctionDef() {
         Token nameTok = nextToken(); // IDENTIFIER
         if (nameTok.kind != TokenKind::IDENTIFIER) return;
 
+        if (peek().kind == TokenKind::LT) {
+            while (pos < tokens.size() && tokens[pos].kind != TokenKind::GT &&
+                   tokens[pos].kind != TokenKind::LPAREN) pos++;
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::GT) pos++;
+        }
         if (nextToken().kind != TokenKind::LPAREN) return;
 
         // 收集形参名
@@ -236,14 +269,18 @@ private:
             restorePos(savePos() - 1); // 退回，重新读取该 token
             while (true) {
                 Token p = nextToken();
+                if (p.kind == TokenKind::CONST) p = nextToken();
+                if (p.kind == TokenKind::IDENTIFIER && (p.text == "own" || p.text == "mut") &&
+                    peek().kind == TokenKind::IDENTIFIER) p = nextToken();
                 if (p.kind == TokenKind::IDENTIFIER) params.push_back(p.text);
+                skipTypeAnnotation();
                 Token sep = nextToken();
                 if (sep.kind == TokenKind::RPAREN) break;
                 if (sep.kind != TokenKind::COMMA) break;
             }
         }
 
-        if (nextToken().kind != TokenKind::LBRACE) return;
+        if (expectBodyStart().kind != TokenKind::LBRACE) return;
 
         // 在函数体前放一条跳过指令：模块级顺序执行不会落入函数体，
         // 而 OP_CALL 会跳到 entry（跳过指令之后）开始执行函数体。
@@ -334,14 +371,18 @@ private:
             restorePos(savePos() - 1);
             while (true) {
                 Token p = nextToken();
+                if (p.kind == TokenKind::CONST) p = nextToken();
+                if (p.kind == TokenKind::IDENTIFIER && (p.text == "own" || p.text == "mut") &&
+                    peek().kind == TokenKind::IDENTIFIER) p = nextToken();
                 if (p.kind == TokenKind::IDENTIFIER) params.push_back(p.text);
+                skipTypeAnnotation();
                 Token sep = nextToken();
                 if (sep.kind == TokenKind::RPAREN) break;
                 if (sep.kind != TokenKind::COMMA) break;
             }
         }
         if (params.empty() || params[0] != "self") params.insert(params.begin(), "self");
-        if (nextToken().kind != TokenKind::LBRACE) return;
+        if (expectBodyStart().kind != TokenKind::LBRACE) return;
 
         emit(OP_JUMP);
         emit(0);
@@ -410,9 +451,14 @@ private:
             } else if (t.kind == TokenKind::IDENTIFIER && t.text == "override") {
                 if (peek().kind == TokenKind::FUNC) nextToken();
                 parseMethod(nameTok.text, true);
-            } else if (t.kind == TokenKind::VAR) {
+            } else if (t.kind == TokenKind::VAR || t.kind == TokenKind::CONST ||
+                       (t.kind == TokenKind::IDENTIFIER &&
+                        (t.text == "own" || t.text == "weak"))) {
                 Token fTok = nextToken();
+                if (fTok.kind == TokenKind::IDENTIFIER &&
+                    (fTok.text == "own" || fTok.text == "weak")) fTok = nextToken();
                 if (fTok.kind != TokenKind::IDENTIFIER) return;
+                skipTypeAnnotation();
                 if (peek().kind == TokenKind::ASSIGN) nextToken();
                 size_t start = pos;
                 int depth = 0;
@@ -444,6 +490,26 @@ private:
 
     uint8_t parseFactor() {
         Token tok = nextToken();
+
+        if (tok.kind == TokenKind::IDENTIFIER &&
+            (tok.text == "size_of" || tok.text == "align_of") &&
+            peek().kind == TokenKind::LT) {
+            size_t base = savePos() - 1;
+            std::string kw = tok.text;
+            std::string ty;
+            size_t end = base;
+            if (eko_layout::parseLayoutTypeFromTokens(tokens, base, end, ty)) {
+                int size = 0, align = 0;
+                if (eko_layout::layoutOf(ty, size, align)) {
+                    restorePos(end);
+                    uint8_t reg = allocReg();
+                    emit(OP_LOAD_CONST); emit(reg);
+                    emit(addConstant(Value::fromInt(kw == "size_of" ? size : align)));
+                    return parseIndexPostfix(reg);
+                }
+            }
+            restorePos(base);
+        }
 
         if (tok.kind == TokenKind::MINUS) {
             uint8_t v = parseFactor();
@@ -513,7 +579,8 @@ private:
                 if (tok.text == "len" || tok.text == "has" || tok.text == "append" ||
                     tok.text == "make" || tok.text == "panic" || tok.text == "recover" ||
                     tok.text == "new" || tok.text == "delete" || tok.text == "cap" ||
-                    tok.text == "int" || tok.text == "float64" || tok.text == "string" || tok.text == "bool") {
+                    tok.text == "int" || tok.text == "float64" || tok.text == "string" || tok.text == "bool" ||
+                    tok.text == "move") {
                     return parseIndexPostfix(parseBuiltinCall(tok.text));
                 }
                 if (classMethods.count(tok.text)) {
@@ -829,6 +896,7 @@ private:
             }
         }
 
+        if (name == "move" && argRegs.size() == 1) return argRegs[0];
         uint8_t dst = allocReg();
         if (name == "len" && argRegs.size() >= 1) {
             emit(OP_LEN);
@@ -1143,6 +1211,10 @@ private:
             emit(chanReg);
             return result;
         }
+        if (tok.kind == TokenKind::AMPERSAND) { // 借用标注零开销透传
+            if (peek().kind == TokenKind::IDENTIFIER && peek().text == "mut") nextToken();
+            return parseNot();
+        }
         pos--;
         return parseComparison();
     }
@@ -1420,6 +1492,7 @@ private:
     inline void parseVar() {
         Token name = nextToken();
         if (name.kind != TokenKind::IDENTIFIER) return;
+        skipTypeAnnotation();
         if (nextToken().kind != TokenKind::ASSIGN) return;
         uint8_t valReg = parseExpression();
 
@@ -1962,7 +2035,10 @@ private:
 
         if (tok.kind == TokenKind::PRINT) {
             parsePrint();
-        } else if (tok.kind == TokenKind::VAR) {
+        } else if (tok.kind == TokenKind::VAR || tok.kind == TokenKind::CONST ||
+                   (tok.kind == TokenKind::IDENTIFIER &&
+                    (tok.text == "own" || tok.text == "weak") &&
+                    peek().kind == TokenKind::IDENTIFIER)) {
             parseVar();
         } else if (tok.kind == TokenKind::IF) {
             parseIf();
@@ -1982,7 +2058,7 @@ private:
             // export 只是标记，不影响编译
             while (pos < tokens.size() && tokens[pos].kind != TokenKind::SEMICOLON) pos++;
             if (pos < tokens.size()) pos++; // 跳过 ;
-        } else if (tok.kind == TokenKind::CLASS) {
+        } else if (tok.kind == TokenKind::CLASS || tok.kind == TokenKind::STRUCT) {
             parseClassDef();
         } else if (tok.kind == TokenKind::RETURN) {
             parseReturn();
@@ -2016,7 +2092,8 @@ private:
                 if (tok.text == "len" || tok.text == "has" || tok.text == "append" ||
                     tok.text == "make" || tok.text == "panic" || tok.text == "recover" ||
                     tok.text == "new" || tok.text == "delete" || tok.text == "cap" ||
-                    tok.text == "int" || tok.text == "float64" || tok.text == "string" || tok.text == "bool") {
+                    tok.text == "int" || tok.text == "float64" || tok.text == "string" || tok.text == "bool" ||
+                    tok.text == "move") {
                     parseBuiltinCall(tok.text);
                     if (nextToken().kind != TokenKind::SEMICOLON) pos--;
                     return;
