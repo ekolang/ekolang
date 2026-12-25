@@ -359,10 +359,11 @@ struct ClassStmt : Stmt {
     std::string superclass; // 单继承基类，空表示无基类
     std::unique_ptr<BlockStmt> body; // 方法定义在 body 中（FuncStmt）
     bool isStruct = false;  // struct 值类型（无继承、无虚表）
+    std::vector<std::string> typeParams; // 泛型 struct 类型参数 <T>（单态化实现）
     ClassStmt(std::string n, std::unique_ptr<BlockStmt> b, std::string base = "",
-              bool strct = false)
+              bool strct = false, std::vector<std::string> tps = {})
         : name(std::move(n)), body(std::move(b)), superclass(std::move(base)),
-          isStruct(strct) {}
+          isStruct(strct), typeParams(std::move(tps)) {}
     void accept(AstVisitor&) const override {}
     void toJson(std::ostream& os, int indent = 0) const override {
         indentTo(os, indent);

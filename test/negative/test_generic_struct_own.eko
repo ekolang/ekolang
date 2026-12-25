@@ -1,0 +1,6 @@
+// 泛型 struct 含 own 字段：值拷贝须显式 move
+struct Bag<T> {
+    own xs: List<T>;
+}
+var b: Bag<int> = Bag<int>();
+var b2: Bag<int> = b;

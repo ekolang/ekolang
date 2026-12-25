@@ -1,0 +1,31 @@
+// 泛型 struct：编译期布局、单态化、值拷贝、泛型容器内联
+struct Box<T> {
+    var v: T = 0;
+}
+
+var bi: Box<int> = Box<int>();
+print(bi.v);
+bi.v = 42;
+print(bi.v);
+
+// 值拷贝：互不影响
+var bj: Box<int> = bi;
+bj.v = 99;
+print(bi.v);
+print(bj.v);
+
+var bf: Box<float> = Box<float>();
+bf.v = 1.5;
+print(bf.v);
+
+// 内联进 List<T> / Array<T,N>
+var bs: List<Box<int>> = [bi, bj];
+print(len(bs));
+print(bs[0].v);
+bs[1].v = 7;
+print(bs[1].v);
+print(bi.v);
+
+var arr: Array<Box<int>, 2> = [bi, bj];
+print(arr[0].v + arr[1].v);
+print(size_of<Box<int>>);

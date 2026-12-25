@@ -916,8 +916,17 @@ inline std::unordered_set<std::string>& structTypes() {
 inline bool isScalar(const std::string& t) {
     return t == "int" || t == "float" || t == "bool";
 }
+inline std::unordered_set<std::string>& genericStructTemplates() {
+    static std::unordered_set<std::string> s;
+    return s;
+}
 inline bool isValueType(const std::string& t) {
-    return isScalar(t) || structTypes().count(t) > 0;
+    if (isScalar(t) || structTypes().count(t) > 0) return true;
+    auto lt = t.find('<');
+    auto gt = t.rfind('>');
+    if (lt != std::string::npos && gt != std::string::npos && gt > lt &&
+        genericStructTemplates().count(t.substr(0, lt)) > 0) return true;
+    return false;
 }
 inline std::string scalarNative(const std::string& t) {
     return t == "bool" ? "bool" : "double";
@@ -947,13 +956,21 @@ inline ContainerType parseContainer(const std::string& s) {
     r.valid = isValueType(r.elem);
     return r;
 }
+// 泛型 struct 单态化实例的 C++ 名称映射：Box<int> -> Box__int
+inline std::unordered_map<std::string, std::string>& structNativeNames() {
+    static std::unordered_map<std::string, std::string> m;
+    return m;
+}
+inline std::string structCppName(const std::string& t) {
+    auto it = structNativeNames().find(t);
+    return "EkoStruct_" + (it == structNativeNames().end() ? t : it->second);
+}
 inline std::string nativeType(const std::string& t) {
     if (isScalar(t)) return scalarNative(t);
-    if (structTypes().count(t)) return "EkoStruct_" + t;
+    if (structTypes().count(t)) return structCppName(t);
     auto c = parseContainer(t);
     if (c.valid) {
-        std::string elemTy = isScalar(c.elem) ? scalarNative(c.elem)
-                                              : "EkoStruct_" + c.elem;
+        std::string elemTy = nativeType(c.elem);
         if (c.kind == "List") return "EkoList<" + elemTy + ">";
         return "EkoArray<" + elemTy + ", " + std::to_string(c.length) + ">";
     }

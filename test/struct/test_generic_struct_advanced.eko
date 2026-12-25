@@ -1,0 +1,45 @@
+// 泛型 struct 进阶：多参数、方法、嵌套、无显式实参构造、泛型函数交互
+struct Box<T> {
+    var v: T = 0;
+    func get(self): T { return self.v; }
+    func set(mut self, x: T): T {
+        self.v = x;
+        return self.v;
+    }
+}
+struct Pair<T, U> {
+    var first: T = 0;
+    var second: U = 0;
+}
+
+var b: Box<int> = Box();
+b.v = 11;
+print(b.get());
+print(b.set(22));
+print(b.v);
+
+var bf: Box<float> = Box<float>();
+bf.v = 2.5;
+print(bf.get());
+
+var p: Pair<int, bool> = Pair<int, bool>();
+print(p.first);
+print(p.second);
+p.first = 5;
+p.second = true;
+print(p.first);
+print(p.second);
+
+// 嵌套泛型 struct
+var bb: Box<Box<int>> = Box<Box<int>>();
+bb.v.v = 77;
+print(bb.v.v);
+
+// 元素为泛型 struct 的 List<Box<int>>
+var bs: List<Box<int>> = [b, Box<int>()];
+print(bs[0].get());
+print(bs[1].v);
+
+func identity<T>(x: T): T { return x; }
+var c: Box<int> = identity(b);
+print(c.v);

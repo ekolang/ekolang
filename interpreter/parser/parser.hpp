@@ -184,11 +184,17 @@ private:
         }
         std::string name = consume(TokenKind::IDENTIFIER, "':' 后期望类型名").text;
         if (match(TokenKind::LT)) {
-            std::string first = advance().text;
-            std::string second;
-            if (match(TokenKind::COMMA)) second = advance().text;
-            consume(TokenKind::GT, "期望 '>' 结束类型参数");
-            name += "<" + first + (second.empty() ? "" : "," + second) + ">";
+            std::string inner;
+            int depth = 1;
+            while (depth > 0 && !isAtEnd()) {
+                if (check(TokenKind::LT)) depth++;
+                else if (check(TokenKind::GT)) depth--;
+                if (depth == 0) { advance(); break; }
+                inner += peek().text;
+                advance();
+            }
+            if (depth != 0) consume(TokenKind::GT, "期望 '>' 结束类型参数");
+            name += "<" + inner + ">";
         }
         return name;
     }
@@ -241,6 +247,13 @@ private:
     std::unique_ptr<ast::Stmt> classDeclaration(bool isStruct) {
         auto tok = previous();
         std::string name = consume(TokenKind::IDENTIFIER, "期望类名").text;
+        std::vector<std::string> typeParams;
+        if (isStruct && match(TokenKind::LT)) {
+            do {
+                typeParams.push_back(consume(TokenKind::IDENTIFIER, "期望泛型 struct 类型参数名").text);
+            } while (match(TokenKind::COMMA));
+            consume(TokenKind::GT, "期望 '>' 结束类型参数列表");
+        }
         std::string superclass;
         if (!isStruct && (match(TokenKind::COLON) ||
             (check(TokenKind::IDENTIFIER) && peek().text == "extends" && (advance(), true)))) {
@@ -274,7 +287,8 @@ private:
             }
         }
         consume(TokenKind::RBRACE, "期望 '}' 结束类体");
-        auto c = std::make_unique<ast::ClassStmt>(name, std::move(body), superclass, isStruct);
+        auto c = std::make_unique<ast::ClassStmt>(name, std::move(body), superclass, isStruct,
+                                                  std::move(typeParams));
         c->line = tok.line; c->column = tok.column;
         return c;
     }
@@ -799,6 +813,30 @@ private:
                 }
             }
             // 未知类型：交给常规解析，由 SemanticAnalyzer 给出可读错误
+        }
+        // 泛型 struct 构造调用：Box<int>(...) -> CallExpr(VariableExpr("Box<int>"), ...)
+        if (check(TokenKind::IDENTIFIER) && current + 1 < tokens.size() &&
+            tokens[current + 1].kind == TokenKind::LT) {
+            size_t p = current + 2;
+            int depth = 1;
+            std::string args;
+            bool closed = false;
+            while (p < tokens.size()) {
+                if (tokens[p].kind == TokenKind::LT) depth++;
+                else if (tokens[p].kind == TokenKind::GT) {
+                    depth--;
+                    if (depth == 0) { p++; closed = true; break; }
+                }
+                args += tokens[p].kind == TokenKind::COMMA ? "," : tokens[p].text;
+                p++;
+            }
+            if (closed && p < tokens.size() && tokens[p].kind == TokenKind::LPAREN) {
+                std::string callName = tok.text + "<" + args + ">";
+                current = p;
+                auto e = std::make_unique<ast::VariableExpr>(callName);
+                e->line = tok.line; e->column = tok.column;
+                return e;
+            }
         }
         if (match(TokenKind::AMPERSAND)) { // 显式借用 &x / &mut x 零开销透传
             if (check(TokenKind::IDENTIFIER) && peek().text == "mut") advance();

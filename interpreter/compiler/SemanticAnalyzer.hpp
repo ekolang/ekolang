@@ -9,6 +9,7 @@
 #include <string>
 #include <memory>
 #include <functional>
+#include <algorithm>
 
 enum class SymbolKind : uint8_t {
     VARIABLE,
@@ -130,6 +131,8 @@ private:
     std::set<std::string> ownStructs;    // 含 own 字段的 struct，须显式 move
     std::map<std::string, std::vector<std::string>> structFieldOrder;
     std::set<std::string> genericFuncs;  // 泛型函数名（调用点单态化）
+    std::set<std::string> genericStructTemplates; // 泛型 struct 模板名
+    std::map<std::string, std::vector<std::string>> genericStructTypeParams; // 模板 -> 类型参数
 
     // P5 借用状态机：显式 &x / &mut x 为词法作用域借用，隐式调用借用仅存活于该次调用
     struct BorrowRecord {
@@ -344,12 +347,14 @@ private:
         if (pos < tokens.size() && tokens[pos].kind == TokenKind::LT) {
             pos++;
             tyName += "<";
-            while (pos < tokens.size() && tokens[pos].kind != TokenKind::GT &&
-                   tokens[pos].kind != TokenKind::END) {
+            int depth = 1;
+            while (pos < tokens.size() && depth > 0 && tokens[pos].kind != TokenKind::END) {
+                if (tokens[pos].kind == TokenKind::LT) depth++;
+                else if (tokens[pos].kind == TokenKind::GT) depth--;
+                if (depth == 0) { pos++; tyName += ">"; break; }
                 tyName += tokens[pos].text;
                 pos++;
             }
-            if (pos < tokens.size() && tokens[pos].kind == TokenKind::GT) { tyName += ">"; pos++; }
         }
         if (tt.text == "int") ty = TypeKind::INT;
         else if (tt.text == "float") ty = TypeKind::FLOAT;
@@ -361,11 +366,18 @@ private:
             ty = TypeKind::UNKNOWN; // 泛型容器形参占位，单态化实例校验
             cls.clear();
         }
+        else if (genericStructTemplates.count(tt.text) && tyName.find('<') != std::string::npos) {
+            ty = TypeKind::UNKNOWN; // 泛型 struct 单态化实例，编译期布局校验
+            cls = tyName;
+        }
         else if (current_scope && current_scope->find(tt.text) &&
                  current_scope->find(tt.text)->kind == SymbolKind::CLASS) {
             if (current_scope->find(tt.text)->type == TypeKind::UNKNOWN) {
                 ty = TypeKind::UNKNOWN; // 泛型类型参数占位，单态化实例校验
-                cls.clear();
+                auto git = genericStructTypeParams.find(currentClassName);
+                cls = (git != genericStructTypeParams.end() &&
+                       std::find(git->second.begin(), git->second.end(), tt.text) != git->second.end())
+                      ? tt.text : "";
             } else {
                 ty = TypeKind::CLASS;
                 cls = tt.text;
@@ -390,10 +402,12 @@ private:
     // struct 值拷贝契约：含 own 字段时必须显式 move
     void checkStructCopy(const std::vector<Token>& tokens, size_t exprPos,
                          const std::string& targetStruct, int line, int col) {
-        if (targetStruct.empty() || !ownStructs.count(targetStruct)) return;
+        std::string baseTarget = targetStruct.substr(0, targetStruct.find('<'));
+        if (baseTarget.empty() || !ownStructs.count(baseTarget)) return;
         if (exprPos < tokens.size() && tokens[exprPos].kind == TokenKind::IDENTIFIER) {
             const std::string& name = tokens[exprPos].text;
-            if (name == "move" || structNames.count(name)) return;
+            std::string baseName = name.substr(0, name.find('<'));
+            if (name == "move" || structNames.count(name) || structNames.count(baseName)) return;
             Symbol* s = current_scope ? current_scope->find(name) : nullptr;
             if (s && s->className == targetStruct) {
                 addError("struct '" + targetStruct + "' contains own fields; use move(...)",
@@ -516,6 +530,10 @@ public:
         ownStructs.clear();
         structFieldOrder.clear();
         genericFuncs.clear();
+        genericStructTemplates.clear();
+        genericStructTypeParams.clear();
+        eko_layout::genericStructTemplates().clear();
+        eko_layout::structNativeNames().clear();
         eko_layout::structTypes().clear();
         eko_layout::structLayouts().clear();
 
@@ -970,6 +988,19 @@ public:
         const Token& nameTok = tokens[pos];
         pos++;
 
+        std::vector<std::string> typeParams;
+        if (isStruct && pos < tokens.size() && tokens[pos].kind == TokenKind::LT) {
+            pos++;
+            while (pos < tokens.size() && tokens[pos].kind != TokenKind::GT &&
+                   tokens[pos].kind != TokenKind::LBRACE) {
+                if (tokens[pos].kind == TokenKind::IDENTIFIER) {
+                    typeParams.push_back(tokens[pos].text);
+                }
+                pos++;
+            }
+            if (pos < tokens.size() && tokens[pos].kind == TokenKind::GT) pos++;
+        }
+
         Symbol classSym;
         classSym.name = nameTok.text;
         classSym.kind = SymbolKind::CLASS;
@@ -984,6 +1015,11 @@ public:
         if (isStruct) {
             structNames.insert(nameTok.text);
             eko_layout::structTypes().insert(nameTok.text);
+            if (!typeParams.empty()) {
+                genericStructTemplates.insert(nameTok.text);
+                genericStructTypeParams[nameTok.text] = typeParams;
+                eko_layout::genericStructTemplates().insert(nameTok.text);
+            }
         }
 
         // 单继承：跳过 ': Base' / 'extends Base'
@@ -1009,6 +1045,18 @@ public:
         std::string savedClassName = currentClassName;
         currentClassName = classSym.name;
         pushScope();
+
+        for (const auto& tp : typeParams) {
+            Symbol tpSym;
+            tpSym.name = tp;
+            tpSym.kind = SymbolKind::CLASS;
+            tpSym.type = TypeKind::UNKNOWN;
+            tpSym.className = tp;
+            tpSym.scope_level = current_scope->level;
+            tpSym.line = nameTok.line;
+            tpSym.column = nameTok.column;
+            current_scope->declare(tpSym);
+        }
 
         while (pos < tokens.size() && tokens[pos].kind != TokenKind::RBRACE) {
             bool isOverride = false;
@@ -1090,7 +1138,7 @@ public:
             pos++;
         }
 
-        if (isStruct) {
+        if (isStruct && typeParams.empty()) {
             int size = 0, align = 1;
             for (const auto& fname : structFieldOrder[nameTok.text]) {
                 const FieldSig& fsig = classFieldSigs[nameTok.text][fname];
@@ -1572,6 +1620,58 @@ public:
         return pos;
     }
 
+    // 泛型 struct 实例编译期布局（与 NativeBackend 单态化规则一致）
+    bool computeGenericStructLayout(const std::string& ty, int& size, int& align) {
+        auto lt = ty.find('<'), gt = ty.rfind('>');
+        if (lt == std::string::npos || gt == std::string::npos || gt <= lt) return false;
+        std::string tmpl = ty.substr(0, lt);
+        auto pit = genericStructTypeParams.find(tmpl);
+        if (pit == genericStructTypeParams.end()) return false;
+        std::string inner = ty.substr(lt + 1, gt - lt - 1);
+        std::vector<std::string> args;
+        int depth = 0;
+        size_t start = 0;
+        auto trim = [](const std::string& s) {
+            size_t a = s.find_first_not_of(" \t");
+            size_t b = s.find_last_not_of(" \t");
+            return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+        };
+        for (size_t i = 0; i < inner.size(); ++i) {
+            if (inner[i] == '<') depth++;
+            else if (inner[i] == '>') depth--;
+            else if (inner[i] == ',' && depth == 0) {
+                args.push_back(trim(inner.substr(start, i - start)));
+                start = i + 1;
+            }
+        }
+        args.push_back(trim(inner.substr(start)));
+        if (args.size() != pit->second.size()) return false;
+        std::map<std::string, std::string> subst;
+        for (size_t k = 0; k < args.size(); ++k) subst[pit->second[k]] = args[k];
+        int s = 0, a = 1;
+        for (const auto& fname : structFieldOrder[tmpl]) {
+            std::string ft = classFieldSigs[tmpl][fname].className;
+            auto sit = subst.find(ft);
+            if (sit != subst.end()) ft = sit->second;
+            else {
+                auto ilt = ft.find('<'), igt = ft.rfind('>');
+                if (ilt != std::string::npos && igt != std::string::npos && igt > ilt) {
+                    auto eit = subst.find(ft.substr(ilt + 1, igt - ilt - 1));
+                    if (eit != subst.end())
+                        ft = ft.substr(0, ilt + 1) + eit->second + ft.substr(igt);
+                }
+            }
+            int fs = 0, fa = 1;
+            if (!eko_layout::layoutOf(ft, fs, fa)) { fs = 24; fa = 8; }
+            s = ((s + fa - 1) / fa) * fa + fs;
+            a = std::max(a, fa);
+        }
+        s = ((s + a - 1) / a) * a;
+        size = s; align = a;
+        eko_layout::structLayouts()[ty] = {s, a};
+        return true;
+    }
+
     size_t analyzePrimaryExpr(const std::vector<Token>& tokens, size_t pos, TypeKind& type) {
         if (pos >= tokens.size()) return pos;
 
@@ -1583,7 +1683,8 @@ public:
             size_t end = pos;
             if (eko_layout::parseLayoutTypeFromTokens(tokens, pos, end, ty)) {
                 int size = 0, align = 0;
-                if (!eko_layout::layoutOf(ty, size, align))
+                if (!eko_layout::layoutOf(ty, size, align) &&
+                    !computeGenericStructLayout(ty, size, align))
                     addError("Unknown compile-time layout type '" + ty + "' for " + kw,
                              tokens[pos].line, tokens[pos].column);
                 type = TypeKind::INT;
@@ -1706,6 +1807,18 @@ public:
                         type = sym->type;
                         if (sym->kind == SymbolKind::FUNCTION) callSym = sym;
                     }
+                }
+                // 泛型 struct 构造调用 Box<int>(...)：跳过尖括号类型实参，避免按比较表达式误报
+                if (genericStructTemplates.count(tok.text) && pos + 1 < tokens.size() &&
+                    tokens[pos + 1].kind == TokenKind::LT) {
+                    size_t p = pos + 2;
+                    int depth = 1;
+                    while (p < tokens.size() && depth > 0) {
+                        if (tokens[p].kind == TokenKind::LT) depth++;
+                        else if (tokens[p].kind == TokenKind::GT) depth--;
+                        p++;
+                    }
+                    if (depth == 0) pos = p;
                 }
                 pos++;
                 break;

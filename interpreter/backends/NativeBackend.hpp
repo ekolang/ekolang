@@ -93,6 +93,40 @@ public:
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
                     if (c->isStruct) {
+                        if (!c->typeParams.empty()) {
+                            nb.genericStructTemplates[c->name] = c;
+                            // 先登记模板字段，供实例收集期按实参替换
+                            int tslot = 0;
+                            for (auto& st : c->body->statements) {
+                                if (auto* v = dynamic_cast<ast::VarStmt*>(st.get())) {
+                                    nb.structFields[c->name].push_back({v->name, v->typeAnnotation});
+                                    nb.structFieldSlot[c->name][v->name] = tslot++;
+                                    nb.structFieldType[c->name][v->name] = v->typeAnnotation;
+                                    if (v->isOwn) nb.structFieldOwn[c->name].insert(v->name);
+                                }
+                            }
+                            for (auto& st : c->body->statements) {
+                                if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
+                                    nb.structMethods[c->name].insert(m->name);
+                                    nb.sigParams[c->name + "_" + m->name] = nb.visibleParamTypes(*m);
+                                    nb.sigReturn[c->name + "_" + m->name] = m->returnType;
+                                    if (!m->params.empty() && m->params[0] == "self" &&
+                                        m->paramTypes[0].empty()) {
+                                        std::string selfTy = c->name;
+                                        if (!c->typeParams.empty()) {
+                                            selfTy += "<";
+                                            for (size_t k = 0; k < c->typeParams.size(); ++k) {
+                                                if (k) selfTy += ",";
+                                                selfTy += c->typeParams[k];
+                                            }
+                                            selfTy += ">";
+                                        }
+                                        m->paramTypes[0] = selfTy;
+                                    }
+                                }
+                            }
+                            continue;
+                        }
                         eko_layout::structTypes().insert(c->name);
                         nb.structNames.insert(c->name);
                         int slot = 0, size = 0, align = 1;
@@ -146,6 +180,8 @@ public:
                     }
                 }
             }
+            nb.seedAnnotVars(topStmts);
+            nb.collectStructInstances();
             std::string classErr = nb.validateClasses();
             if (!classErr.empty()) { err = classErr; return false; }
 
@@ -157,7 +193,7 @@ public:
             // struct 值类型布局：编译期字段偏移，默认成员初始化，直接内联
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
-                    if (!c->isStruct) continue;
+                    if (!c->isStruct || !c->typeParams.empty()) continue;
                     o << "struct EkoStruct_" << c->name << " {\n";
                     for (const auto& f : nb.structFields[c->name]) {
                         std::string init;
@@ -172,6 +208,28 @@ public:
                     }
                     o << "};\n";
                 }
+            }
+            // 泛型 struct 单态化实例：按实参替换字段类型后内联布局（与容器元素共用）
+            for (const auto& name : nb.orderedStructInstances()) {
+                const std::string& tmpl = nb.structInstances.at(name).first;
+                o << "struct " << nb.structCppName(name) << " {\n";
+                for (const auto& f : nb.structFields[name]) {
+                    std::string init;
+                    bool structField = eko_layout::structTypes().count(f.second) > 0;
+                    for (auto& st : nb.genericStructTemplates[tmpl]->body->statements)
+                        if (auto* v = dynamic_cast<ast::VarStmt*>(st.get()))
+                            if (v->name == f.first && v->initializer) {
+                                // 模板标量的字面量默认值（如 var v: T = 0）不适用于 struct 实例字段
+                                if (structField && !dynamic_cast<const ast::CallExpr*>(v->initializer.get()))
+                                    continue;
+                                init = " = " + nb.toNativeExpr(f.second, *v->initializer);
+                            }
+                    bool owned = nb.structFieldOwn[name].count(f.first) > 0;
+                    o << "    " << (owned ? nb.ownedListType(f.second)
+                                          : nb.nativeType(f.second)) << " f"
+                      << nb.structFieldSlot[name][f.first] << init << ";\n";
+                }
+                o << "};\n";
             }
             // P3 编译期类布局：按继承链展开字段，每个字段编译期固定偏移
             for (auto* s : topStmts) {
@@ -225,6 +283,7 @@ public:
             // 类方法前向声明（与 VM 对齐：方法以 ClassName_method 注册为全局函数）
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    if (c->isStruct && !c->typeParams.empty()) continue;
                     for (auto& st : c->body->statements) {
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             o << nb.nativeType(m->returnType) << " " << (c->name + "_" + m->name)
@@ -233,6 +292,18 @@ public:
                     }
                 }
             }
+            // 泛型 struct 实例方法前向声明（按实参替换形参/返回类型）
+            for (const auto& name : nb.orderedStructInstances()) {
+                const std::string& tmpl = nb.structInstances.at(name).first;
+                nb.activeTypeSubst = nb.structInstances.at(name).second;
+                for (auto& st : nb.genericStructTemplates[tmpl]->body->statements) {
+                    if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get()))
+                        o << nb.nativeType(m->returnType) << " "
+                          << nb.structMethodName(name, m->name) << "("
+                          << nb.paramsCpp(*m, true) << ");\n";
+                }
+            }
+            nb.activeTypeSubst.clear();
             // 类字段初始化函数 / 实例构造 / 固定槽位分发函数前向声明
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
@@ -276,6 +347,7 @@ public:
             // 类方法定义（提到 main 之外，避免 C++ 不允许在函数内定义函数）
             for (auto* s : topStmts) {
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    if (c->isStruct && !c->typeParams.empty()) continue;
                     for (auto& st : c->body->statements) {
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             std::string fullName = c->name + "_" + m->name;
@@ -293,6 +365,30 @@ public:
                     }
                 }
             }
+
+            // 泛型 struct 实例方法定义
+            for (const auto& name : nb.orderedStructInstances()) {
+                const std::string& tmpl = nb.structInstances.at(name).first;
+                nb.activeTypeSubst = nb.structInstances.at(name).second;
+                for (auto& st : nb.genericStructTemplates[tmpl]->body->statements) {
+                    if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
+                        std::string fn = nb.structMethodName(name, m->name);
+                        nb.applyVarTypes(nb.inferVarTypes(m->body->statements));
+                        nb.seedAnnotVars(m->body->statements);
+                        for (auto& av : nb.annotVars) av.second = nb.substType(av.second);
+                        std::string savedSelf = nb.varClass["self"];
+                        nb.varClass["self"] = name;
+                        nb.selfClass = name;
+                        o << nb.emitFuncDef(*m, &fn, true);
+                        nb.selfClass.clear();
+                        nb.localFuncs.clear();
+                        if (savedSelf.empty()) nb.varClass.erase("self");
+                        else nb.varClass["self"] = savedSelf;
+                        nb.annotVars.clear();
+                    }
+                }
+            }
+            nb.activeTypeSubst.clear();
 
             // 类字段默认值初始化（按继承链 基类 -> 子类，直接写编译期固定偏移）
             for (auto* s : topStmts) {
@@ -396,6 +492,69 @@ private:
             if (c == '<' || c == '>' || c == ',' || c == ' ') c = '_';
         return s;
     }
+    static std::string trimTy(const std::string& s) {
+        size_t a = s.find_first_not_of(" \t");
+        size_t b = s.find_last_not_of(" \t");
+        return a == std::string::npos ? "" : s.substr(a, b - a + 1);
+    }
+    // 拆分 T<A, B> -> ("T", {"A", "B"})；非模板返回 {"", {}}
+    static std::pair<std::string, std::vector<std::string>> splitTemplate(const std::string& t) {
+        auto lt = t.find('<');
+        auto gt = t.rfind('>');
+        if (lt == std::string::npos || gt == std::string::npos || gt <= lt)
+            return { "", {} };
+        std::string kind = trimTy(t.substr(0, lt));
+        std::string inner = t.substr(lt + 1, gt - lt - 1);
+        std::vector<std::string> args;
+        int depth = 0;
+        size_t start = 0;
+        for (size_t i = 0; i < inner.size(); ++i) {
+            if (inner[i] == '<') depth++;
+            else if (inner[i] == '>') depth--;
+            else if (inner[i] == ',' && depth == 0) {
+                args.push_back(trimTy(inner.substr(start, i - start)));
+                start = i + 1;
+            }
+        }
+        args.push_back(trimTy(inner.substr(start)));
+        return { kind, args };
+    }
+    static std::string replaceTypeParams(
+            const std::string& t, const std::map<std::string, std::string>& subst) {
+        if (subst.empty()) return t;
+        auto it = subst.find(t);
+        if (it != subst.end()) return it->second;
+        auto sp = splitTemplate(t);
+        if (sp.second.empty()) return t;
+        std::string r = sp.first + "<";
+        for (size_t i = 0; i < sp.second.size(); ++i) {
+            if (i) r += ",";
+            r += replaceTypeParams(sp.second[i], subst);
+        }
+        return r + ">";
+    }
+    std::string structCppName(const std::string& t) const {
+        return eko_layout::structCppName(substType(t));
+    }
+    std::string structMethodName(const std::string& cls, const std::string& m) const {
+        return structInstances.count(cls) ? structCppName(cls) + "_" + m : cls + "_" + m;
+    }
+    // 单态化实例按嵌套深度/名称长度排序，确保被嵌套的实例先生成定义
+    std::vector<std::string> orderedStructInstances() const {
+        std::vector<std::string> keys;
+        for (const auto& kv : structInstances) keys.push_back(kv.first);
+        auto depth = [](const std::string& s) {
+            int d = 0;
+            for (char c : s) if (c == '<') d++;
+            return d;
+        };
+        std::sort(keys.begin(), keys.end(), [&](const std::string& a, const std::string& b) {
+            if (depth(a) != depth(b)) return depth(a) < depth(b);
+            if (a.size() != b.size()) return a.size() < b.size();
+            return a < b;
+        });
+        return keys;
+    }
     std::string inferArgType(const ast::Expr* e,
                              const std::map<std::string, std::string>& hints) const {
         if (!e) return "";
@@ -413,6 +572,8 @@ private:
             if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
                 if (eko_layout::structTypes().count(ve->name) || classNames.count(ve->name))
                     return ve->name;
+                std::string tmpl = ve->name.substr(0, ve->name.find('<'));
+                if (genericStructTemplates.count(tmpl)) return ve->name;
                 if (ve->name == "move" && !c->arguments.empty())
                     return inferArgType(c->arguments[0].get(), hints);
             }
@@ -560,6 +721,100 @@ private:
             for (auto& arg : c->arguments) collectVarTypeHintsExpr(arg.get(), hints);
         }
     }
+    // ── 泛型 struct 单态化实例收集 ───────────────────────────────────
+    void seedStructType(const std::string& t, std::set<std::string>& seeds) const {
+        if (t.empty()) return;
+        seeds.insert(t);
+        auto sp = splitTemplate(t);
+        for (const auto& a : sp.second) seedStructType(a, seeds);
+    }
+    void collectTypeInstances(const std::string& t) {
+        if (t.empty()) return;
+        auto sp = splitTemplate(t);
+        if (sp.second.empty()) return;
+        auto tit = genericStructTemplates.find(sp.first);
+        if (tit != genericStructTemplates.end()) {
+            ast::ClassStmt* tmpl = tit->second;
+            if (sp.second.size() != tmpl->typeParams.size())
+                throw std::runtime_error("generic struct '" + sp.first + "' expects " +
+                    std::to_string(tmpl->typeParams.size()) + " type argument(s), got " +
+                    std::to_string(sp.second.size()));
+            std::map<std::string, std::string> subst;
+            for (size_t k = 0; k < sp.second.size(); ++k)
+                subst[tmpl->typeParams[k]] = sp.second[k];
+            if (structInstances.emplace(t, std::make_pair(sp.first, subst)).second) {
+                for (const auto& f : structFields[sp.first])
+                    collectTypeInstances(replaceTypeParams(f.second, subst));
+                for (const auto& m : structMethods[sp.first]) {
+                    std::string fn = sp.first + "_" + m;
+                    auto pit = sigParams.find(fn);
+                    if (pit != sigParams.end())
+                        for (const auto& pt : pit->second)
+                            collectTypeInstances(replaceTypeParams(pt, subst));
+                    auto rit = sigReturn.find(fn);
+                    if (rit != sigReturn.end())
+                        collectTypeInstances(replaceTypeParams(rit->second, subst));
+                }
+            }
+        }
+        for (const auto& a : sp.second) collectTypeInstances(a);
+    }
+    void collectStructInstances() {
+        if (genericStructTemplates.empty()) return;
+        std::set<std::string> seeds;
+        for (const auto& kv : annotVars) seedStructType(kv.second, seeds);
+        for (const auto& kv : genericHints) seedStructType(kv.second, seeds);
+        for (const auto& kv : sigParams)
+            for (const auto& t : kv.second) seedStructType(t, seeds);
+        for (const auto& kv : sigReturn) seedStructType(kv.second, seeds);
+        for (const auto& kv : structFields)
+            for (const auto& f : kv.second) seedStructType(f.second, seeds);
+        for (const auto& kv : classDeclFields)
+            for (const auto& f : kv.second) seedStructType(f.second, seeds);
+        for (const auto& kv : genericBindings)
+            for (const auto& ts : kv.second)
+                for (const auto& t : ts) seedStructType(t, seeds);
+        for (const auto& t : seeds) collectTypeInstances(t);
+
+        // 为每个实例生成编译期布局、字段类型替换、方法签名与 C++ 名称
+        for (const auto& inst : structInstances) {
+            const std::string& name = inst.first;       // Box<int>
+            const std::string& tmpl = inst.second.first; // Box
+            const auto& subst = inst.second.second;      // T -> int
+            auto sp = splitTemplate(name);
+            std::string tag = tmpl + "__" + monoTag(joinTypes(sp.second));
+            eko_layout::structNativeNames()[name] = tag;
+            eko_layout::structTypes().insert(name);
+            structNames.insert(name);
+            int slot = 0, size = 0, align = 1;
+            for (const auto& f : structFields[tmpl]) {
+                std::string ft = replaceTypeParams(f.second, subst);
+                structFields[name].push_back({f.first, ft});
+                structFieldSlot[name][f.first] = slot++;
+                structFieldType[name][f.first] = ft;
+                if (structFieldOwn[tmpl].count(f.first)) structFieldOwn[name].insert(f.first);
+                int fs = 8, fa = 8;
+                if (!eko_layout::layoutOf(ft, fs, fa)) { fs = 24; fa = 8; }
+                size = ((size + fa - 1) / fa) * fa + fs;
+                align = std::max(align, fa);
+            }
+            size = ((size + align - 1) / align) * align;
+            eko_layout::structLayouts()[name] = {size, align};
+            for (const auto& m : structMethods[tmpl]) {
+                structMethods[name].insert(m);
+                std::string fn = structMethodName(name, m);
+                auto pit = sigParams.find(tmpl + "_" + m);
+                if (pit != sigParams.end()) {
+                    sigParams[fn].clear();
+                    for (const auto& pt : pit->second)
+                        sigParams[fn].push_back(replaceTypeParams(pt, subst));
+                }
+                auto rit = sigReturn.find(tmpl + "_" + m);
+                if (rit != sigReturn.end())
+                    sigReturn[fn] = replaceTypeParams(rit->second, subst);
+            }
+        }
+    }
     void collectGenericCalls(const ast::Program* p,
                              const std::map<std::string, std::string>& hints) {
         if (!p) return;
@@ -663,7 +918,9 @@ private:
     std::set<std::string> ownVars;                                // own 独占变量名（P4.2）
     std::set<std::string> localFuncs;                             // 嵌套函数（局部 lambda）名
     std::map<std::string, std::set<std::string>> weakFields;      // 类 -> weak 字段名（P4.3）
-    std::set<std::string> structNames;                            // struct 值类型名
+    std::set<std::string> structNames;                            // struct 值类型名（含单态化实例）
+    std::map<std::string, ast::ClassStmt*> genericStructTemplates; // 泛型 struct 模板名 -> AST
+    std::map<std::string, std::pair<std::string, std::map<std::string, std::string>>> structInstances;
     std::map<std::string, std::vector<std::pair<std::string, std::string>>> structFields;
     std::map<std::string, std::map<std::string, int>> structFieldSlot;
     std::map<std::string, std::map<std::string, std::string>> structFieldType;
@@ -826,7 +1083,7 @@ private:
         return r.kind == EmitRes::NUM ? r.code : "eko_to_num_float(" + wrapVal(r) + ")";
     }
     static std::string scalarDefault(const std::string& elem) {
-        if (eko_layout::structTypes().count(elem)) return "EkoStruct_" + elem + "{}";
+        if (eko_layout::structTypes().count(elem)) return eko_layout::structCppName(elem) + "{}";
         return elem == "bool" ? "false" : "0.0";
     }
     std::string emitContainerInit(const std::string& ty, const ast::ListExpr& li, bool owned = false) {
@@ -1667,7 +1924,32 @@ private:
                 if (ve->name == "move" && c->arguments.size() == 1)
                     return { "std::move(" + emitExprRaw(*c->arguments[0]).code + ")", EmitRes::VALUE };
                 if (structNames.count(ve->name))
-                    return { "EkoStruct_" + ve->name + "{}", EmitRes::VALUE };
+                    return { eko_layout::structCppName(ve->name) + "{}", EmitRes::VALUE };
+                std::string gbase = ve->name.substr(0, ve->name.find('<'));
+                if (genericStructTemplates.count(gbase)) {
+                    std::string instName = ve->name;
+                    if (instName == gbase) {
+                        // 无显式实参时，从已标注变量/类型提示中查找该模板的实例
+                        for (const auto& kv : annotVars) {
+                            if (kv.second.find(gbase + "<") == std::string::npos) continue;
+                            auto sp = splitTemplate(kv.second);
+                            for (const auto& a : sp.second)
+                                if (a.find(gbase + "<") == 0) { instName = a; break; }
+                            if (instName != gbase) break;
+                        }
+                        if (instName == gbase) {
+                            for (const auto& kv : genericHints) {
+                                if (kv.second.find(gbase + "<") == std::string::npos) continue;
+                                auto sp = splitTemplate(kv.second);
+                                for (const auto& a : sp.second)
+                                    if (a.find(gbase + "<") == 0) { instName = a; break; }
+                                if (instName != gbase) break;
+                            }
+                        }
+                    }
+                    if (structInstances.count(instName))
+                        return { eko_layout::structCppName(instName) + "{}", EmitRes::VALUE };
+                }
                 if (classNames.count(ve->name))
                     return { "eko_new_" + ve->name + "()", EmitRes::VALUE };
                 // 静态容器的 len / append 原生直连（Array 长度编译期常量折叠）
@@ -1707,7 +1989,7 @@ private:
             } else if (auto* me = dynamic_cast<const ast::MemberExpr*>(c->callee.get())) {
                 std::string objCls = classOfExpr(me->object.get());
                 if (structNames.count(objCls) && structMethods[objCls].count(me->member)) {
-                    std::string fn = objCls + "_" + me->member;
+                    std::string fn = structMethodName(objCls, me->member);
                     std::string sargs;
                     for (size_t i = 0; i < c->arguments.size(); ++i) {
                         if (i) sargs += ", ";

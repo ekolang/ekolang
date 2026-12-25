@@ -1,0 +1,5 @@
+// 泛型 struct 类型实参数量不匹配
+struct Box<T> {
+    var v: T = 0;
+}
+var b: Box<int,int> = Box<int,int>();
