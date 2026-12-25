@@ -2,7 +2,8 @@
 # native_diff.py  —  T2: VM vs Native 差异回归测试
 #
 # 用法:
-#   python test/native_diff.py                    扫描全部 test/*.eko
+#   python test/native_diff.py                    扫描 test/*.eko（双端）与 test/struct/*.eko（native-only）
+#   native-only 用例（VM 已归档的新语法）与同名 .expected 比对输出，不跑 VM
 #   python test/native_diff.py --filter "test_feature_*"  仅匹配特征文件
 #   python test/native_diff.py --filter "probe_speed_*" --probe   速度探针（超时更长）
 #   python test/native_diff.py --keep-cpp          保留 .gen.cpp / .native.exe
@@ -25,6 +26,7 @@ except Exception:
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 EKO = os.path.abspath(os.path.join(ROOT, "interpreter", "ekoc.exe"))
 TEST_DIR = os.path.join(ROOT, "test")
+NATIVE_ONLY_SUBDIRS = ("struct", "negative")
 
 
 # ── 归一化 ────────────────────────────────────────────────────────────────
@@ -84,10 +86,10 @@ def cleanup(eko_path: str):
 
 
 def cleanup_all(test_dir: str):
-    """清理 test/ 下所有遗留生成物。"""
+    """清理 test/ 及子目录下所有遗留生成物。"""
     removed = 0
     for pattern in ["*.gen.cpp", "*.native.exe"]:
-        for f in glob.glob(os.path.join(test_dir, pattern)):
+        for f in glob.glob(os.path.join(test_dir, "**", pattern), recursive=True):
             os.remove(f)
             removed += 1
     print(f"已清理 {removed} 个生成文件。")
@@ -146,17 +148,23 @@ def main():
     else:
         TIMEOUT_NAT = 180 if args.probe else 90
 
-    # 扫描 .eko
+    # 扫描 .eko（双端 + native-only 子目录）
     eko_files = sorted(glob.glob(os.path.join(TEST_DIR, "*.eko")))
+    native_only_files = []
+    for sub in NATIVE_ONLY_SUBDIRS:
+        native_only_files += sorted(glob.glob(os.path.join(TEST_DIR, sub, "*.eko")))
     if args.filter:
         eko_files = [f for f in eko_files
                      if fnmatch.fnmatch(os.path.basename(f), args.filter)]
-    if not eko_files:
+        native_only_files = [f for f in native_only_files
+                             if fnmatch.fnmatch(os.path.basename(f), args.filter)]
+    all_files = eko_files + native_only_files
+    if not all_files:
         print("没有匹配的 .eko 文件。")
         return 0
 
     if args.list:
-        for f in eko_files:
+        for f in all_files:
             print(os.path.relpath(f, ROOT))
         return 0
 
@@ -169,7 +177,7 @@ def main():
 
     t_start = time.time()
 
-    for eko_path in eko_files:
+    for eko_path in all_files:
         rel = os.path.relpath(eko_path, ROOT)
 
         # ── 跳过交互用例 ──
@@ -179,6 +187,58 @@ def main():
             continue
 
         total += 1
+
+        # ── native-only 用例：与 .expected 基线比对 ──
+        if os.path.dirname(eko_path) != TEST_DIR:
+            try:
+                nat_rc, nat_out, nat_err = run_native(eko_path, TIMEOUT_NAT)
+            except subprocess.TimeoutExpired:
+                print(f"[SKIP] {rel}  (Native 超时 >{TIMEOUT_NAT}s)")
+                skipped += 1
+                total -= 1
+                cleanup(eko_path)
+                continue
+            except Exception as e:
+                print(f"[SKIP] {rel}  (Native 异常: {e})")
+                skipped += 1
+                total -= 1
+                cleanup(eko_path)
+                continue
+            if not args.keep_cpp:
+                cleanup(eko_path)
+            expected_path = os.path.splitext(eko_path)[0] + ".expected"
+            if not os.path.exists(expected_path):
+                failed += 1
+                msg = f"{rel}: 缺少 native-only 基线 {os.path.basename(expected_path)}"
+                failures.append(msg)
+                print(f"[FAIL-N] {msg}")
+                continue
+            with open(expected_path, encoding="utf-8") as ef:
+                exp_norm = normalize(ef.read())
+            nat_norm = normalize(nat_out)
+            is_negative = os.path.basename(os.path.dirname(eko_path)) == "negative"
+            if is_negative:
+                diag = nat_norm + "\n" + normalize(nat_err)
+                if nat_rc != 0 and exp_norm in diag:
+                    passed += 1
+                    print(f"[PASS-X] {rel}")
+                else:
+                    failed += 1
+                    msg = f"{rel}: 期望 rc!=0 且含 '{exp_norm}'，实际 rc={nat_rc}"
+                    failures.append(msg)
+                    print(f"[FAIL-X] {msg}")
+            elif nat_rc == 0 and nat_norm == exp_norm:
+                passed += 1
+                print(f"[PASS-N] {rel}")
+            else:
+                failed += 1
+                ln, vl, nl = first_diff(exp_norm, nat_norm)
+                msg = f"{rel}#L{ln}: EXPECTED[{vl}] NAT[{nl}] (rc={nat_rc})"
+                failures.append(msg)
+                print(f"[FAIL-N] {msg}")
+                if nat_err.strip():
+                    print(f"       NAT stderr: {nat_err.strip()[:200]}")
+            continue
 
         # ── VM ──
         try:

@@ -1,0 +1,1 @@
+struct 'Holder' contains own fields; use move(...)
