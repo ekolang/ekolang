@@ -32,6 +32,7 @@ private:
     };
     std::vector<FunctionInfo> functions;
     std::unordered_map<std::string, uint8_t> functionIndex; // name -> functions 下标
+    std::unordered_map<std::string, std::unordered_map<std::string, uint8_t>> classMethods; // 类名 -> 方法名 -> 函数索引
 
     // 当前正在编译的函数的局部变量/形参作用域（5.3）
     struct Scope {
@@ -330,6 +331,7 @@ private:
                 if (sep.kind != TokenKind::COMMA) break;
             }
         }
+        if (params.empty() || params[0] != "self") params.insert(params.begin(), "self");
         if (nextToken().kind != TokenKind::LBRACE) return;
 
         emit(OP_JUMP);
@@ -346,6 +348,7 @@ private:
         info.arity = static_cast<uint8_t>(params.size());
         functions.push_back(info);
         functionIndex[fullName] = idx;
+        classMethods[className][nameTok.text] = idx;
         functionUpvalues.push_back({});
 
         Scope saved = scope;
@@ -353,6 +356,7 @@ private:
         scope = Scope{};
         scope.inFunction = true;
         for (const auto& p : params) declareLocal(p);
+        scope.locals["this"] = 0;
 
         parseBlock(); // 方法体 { ... }，parseBlock 消费匹配的 '}'
 
@@ -462,8 +466,16 @@ private:
                 if (tok.text == "len" || tok.text == "has" || tok.text == "append" ||
                     tok.text == "make" || tok.text == "panic" || tok.text == "recover" ||
                     tok.text == "new" || tok.text == "delete" || tok.text == "cap" ||
-                    tok.text == "int" || tok.text == "float64" || tok.text == "string") {
+                    tok.text == "int" || tok.text == "float64" || tok.text == "string" || tok.text == "bool") {
                     return parseIndexPostfix(parseBuiltinCall(tok.text));
+                }
+                if (classMethods.count(tok.text)) {
+                    while (pos < tokens.size() && tokens[pos].kind != TokenKind::RPAREN) {
+                        parseExpression();
+                        if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) nextToken();
+                    }
+                    nextToken(); // 消费 ')'
+                    return parseIndexPostfix(emitClassNew(tok.text));
                 }
                 int fn = lookupFunction(tok.text);
                 if (fn >= 0) {
@@ -560,6 +572,22 @@ private:
         return 0;
     }
 
+    // 类实例化：A(args) -> 创建空 MapObject 实例，并写入方法索引字段
+    uint8_t emitClassNew(const std::string& className) {
+        uint8_t inst = allocReg();
+        emit(OP_STRUCT_NEW); emit(inst); emit(0);
+        auto it = classMethods.find(className);
+        if (it != classMethods.end()) {
+            for (const auto& kv : it->second) {
+                uint8_t keyIdx = addStringConstant(kv.first);
+                uint8_t vReg = allocReg();
+                emit(OP_LOAD_CONST); emit(vReg); emit(addConstant(Value::fromInt(kv.second)));
+                emit(OP_SET_FIELD); emit(inst); emit(keyIdx); emit(vReg);
+            }
+        }
+        return inst;
+    }
+
     // 索引/成员后缀：base[i] / base["k"] / base.field（数组下标 / 字典键 / 点成员）
     uint8_t parseIndexPostfix(uint8_t base) {
         while (peek().kind == TokenKind::LBRACKET || peek().kind == TokenKind::DOT) {
@@ -568,6 +596,7 @@ private:
                 nextToken(); // 消费 '.'
                 if (peek().kind != TokenKind::IDENTIFIER) break;
                 std::string field = nextToken().text;
+                uint8_t receiver = base;
                 uint8_t keyIdx = addStringConstant(field);
                 uint8_t dst = allocReg();
                 emit(OP_GET_FIELD);
@@ -578,7 +607,8 @@ private:
                 // 方法调用：base.method(args)?
                 if (peek().kind == TokenKind::LPAREN) {
                     nextToken(); // 消费 '('
-                    uint8_t argc = 0;
+                    emit(OP_PUSH); emit(receiver);
+                    uint8_t argc = 1;
                     while (peek().kind != TokenKind::RPAREN && peek().kind != TokenKind::END) {
                         uint8_t argReg = parseExpression();
                         emit(OP_PUSH); emit(argReg);
@@ -795,6 +825,13 @@ private:
             emit(OP_FLOAT_TO_STRING);
             emit(dst);
             emit(argRegs[0]);
+        } else if (name == "bool" && argRegs.size() >= 1) {
+            emit(OP_NOT);
+            emit(dst);
+            emit(argRegs[0]);
+            emit(OP_NOT);
+            emit(dst);
+            emit(dst);
         } else {
             // 未知内置函数，生成 nil
             emit(OP_LOAD_CONST);
@@ -1896,8 +1933,18 @@ private:
                 if (tok.text == "len" || tok.text == "has" || tok.text == "append" ||
                     tok.text == "make" || tok.text == "panic" || tok.text == "recover" ||
                     tok.text == "new" || tok.text == "delete" || tok.text == "cap" ||
-                    tok.text == "int" || tok.text == "float64" || tok.text == "string") {
+                    tok.text == "int" || tok.text == "float64" || tok.text == "string" || tok.text == "bool") {
                     parseBuiltinCall(tok.text);
+                    if (nextToken().kind != TokenKind::SEMICOLON) pos--;
+                    return;
+                }
+                if (classMethods.count(tok.text)) {
+                    while (pos < tokens.size() && tokens[pos].kind != TokenKind::RPAREN) {
+                        parseExpression();
+                        if (pos < tokens.size() && tokens[pos].kind == TokenKind::COMMA) nextToken();
+                    }
+                    nextToken(); // 消费 ')'
+                    emitClassNew(tok.text);
                     if (nextToken().kind != TokenKind::SEMICOLON) pos--;
                     return;
                 }
@@ -1965,8 +2012,9 @@ private:
                     emit(addStringConstant(memberName.text));
                     // 3. 消费 '('
                     nextToken();
+                    emit(OP_PUSH); emit(base);
                     // 4. 解析参数
-                    uint8_t argc = 0;
+                    uint8_t argc = 1;
                     while (pos < tokens.size() && tokens[pos].kind != TokenKind::RPAREN && tokens[pos].kind != TokenKind::END) {
                         uint8_t argReg = parseExpression();
                         emit(OP_PUSH); emit(argReg);

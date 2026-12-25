@@ -615,7 +615,11 @@ public:
     op_not: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        registers[dst] = Value::fromBool(!registers[src].isTrue());
+        const Value& v = registers[src];
+        bool truthy = v.isTrue();
+        if (v.isObject() && v.objectType() == ObjectType::STRING)
+            truthy = static_cast<StringObject*>(v.getObject())->c_str()[0] != '\0';
+        registers[dst] = Value::fromBool(!truthy);
         DISPATCH();
     }
 
@@ -983,6 +987,10 @@ public:
                 registers[dst] = Value::fromInt(
                     static_cast<int64_t>(
                         static_cast<ArrayObject*>(obj)->capacity));
+            } else if (obj->type == ObjectType::MAP) {
+                registers[dst] = Value::fromInt(
+                    static_cast<int64_t>(
+                        static_cast<MapObject*>(obj)->entry_count));
             } else if (obj->type == ObjectType::STRING) {
                 registers[dst] = Value::fromInt(
                     static_cast<int64_t>(
@@ -1459,14 +1467,30 @@ public:
     op_int_to_float: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        registers[dst] = Value::fromFloat(static_cast<double>(registers[src].getInt()));
+        const Value& v = registers[src];
+        double d = 0.0;
+        if (v.isInt())        d = static_cast<double>(v.getInt());
+        else if (v.isFloat()) d = v.getFloat();
+        else if (v.isBool())  d = v.getBool() ? 1.0 : 0.0;
+        else if (v.isObject() && v.objectType() == ObjectType::STRING) {
+            try { d = std::stod(valueToString(v)); } catch (...) { d = 0.0; }
+        }
+        registers[dst] = Value::fromFloat(d);
         DISPATCH();
     }
 
     op_float_to_int: {
         uint8_t dst = readByte();
         uint8_t src = readByte();
-        registers[dst] = Value::fromInt(static_cast<int64_t>(registers[src].getFloat()));
+        const Value& v = registers[src];
+        int64_t n = 0;
+        if (v.isInt())        n = v.getInt();
+        else if (v.isFloat()) n = static_cast<int64_t>(v.getFloat());
+        else if (v.isBool())  n = v.getBool() ? 1 : 0;
+        else if (v.isObject() && v.objectType() == ObjectType::STRING) {
+            try { n = std::stoll(valueToString(v)); } catch (...) { n = 0; }
+        }
+        registers[dst] = Value::fromInt(n);
         DISPATCH();
     }
 

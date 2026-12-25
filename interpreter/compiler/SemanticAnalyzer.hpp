@@ -734,7 +734,7 @@ public:
         // 7.7 目标可以是简单名、成员访问 (obj.x) 或下标 (arr[i] / map["k"])
         // 仅对最左基础名做声明检查；成员名不查、下标表达式需分析
         Symbol* sym = current_scope->find(nameTok.text);
-        if (!sym) {
+        if (!sym && nameTok.text != "this" && nameTok.text != "self") {
             addError("Variable '" + nameTok.text + "' not declared",
                      nameTok.line, nameTok.column);
         }
@@ -994,7 +994,7 @@ public:
                 // 内置函数不报未声明错误
                 static const std::unordered_set<std::string> builtins = {
                     "len", "has", "append", "make", "panic", "recover",
-                    "new", "delete", "cap", "int", "float64", "string", "print"
+                    "new", "delete", "cap", "int", "float64", "string", "bool", "this", "self", "print"
                 };
                 if (builtins.count(tok.text) == 0) {
                     Symbol* sym = current_scope->find(tok.text);

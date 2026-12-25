@@ -43,6 +43,14 @@ public:
                 if (auto* f = dynamic_cast<ast::FuncStmt*>(s.get())) funcs.push_back(f);
                 else topStmts.push_back(s.get());
             }
+            for (auto* s : topStmts) {
+                if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
+                    nb.classNames.insert(c->name);
+                    for (auto& st : c->body->statements)
+                        if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get()))
+                            nb.classMethods[c->name].insert(m->name);
+                }
+            }
 
             std::ostringstream o;
             o << "#include <iostream>\n#include <string>\n#include <vector>\n"
@@ -60,9 +68,7 @@ public:
                 if (auto* c = dynamic_cast<ast::ClassStmt*>(s)) {
                     for (auto& st : c->body->statements) {
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
-                            o << "EkoValue " << (c->name + "_" + m->name) << "(";
-                            for (size_t i = 0; i < m->params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << m->params[i]; }
-                            o << ");\n";
+                            o << "EkoValue " << (c->name + "_" + m->name) << "(" << nb.paramsCpp(*m, true) << ");\n";
                         }
                     }
                 }
@@ -80,7 +86,7 @@ public:
                         if (auto* m = dynamic_cast<ast::FuncStmt*>(st.get())) {
                             std::string fullName = c->name + "_" + m->name;
                             nb.numVars = inferNumVars(m->body->statements);
-                            o << nb.emitFuncDef(*m, &fullName);
+                            o << nb.emitFuncDef(*m, &fullName, true);
                         }
                     }
                 }
@@ -103,8 +109,21 @@ public:
 
 private:
     std::set<std::string> numVars; // 当前函数/作用域内“永远是数值”的变量名
+    std::set<std::string> classNames;
+    std::map<std::string, std::set<std::string>> classMethods;
+    std::map<std::string, std::string> varClass; // 变量名 -> 实例类名
 
     static std::string I(int n) { return std::string((size_t)n * 4, ' '); }
+
+    static std::string paramsCpp(const ast::FuncStmt& f, bool withSelf) {
+        bool explicitSelf = !f.params.empty() && f.params[0] == "self";
+        std::string ps = (withSelf && !explicitSelf) ? "EkoValue self" : "";
+        for (size_t i = 0; i < f.params.size(); ++i) {
+            if (i || !ps.empty()) ps += ", ";
+            ps += "EkoValue " + f.params[i];
+        }
+        return ps;
+    }
 
     static std::string escape(const std::string& s) {
         std::string o; o.reserve(s.size());
@@ -155,7 +174,8 @@ private:
             return num.count(v->name) > 0;
         if (auto* c = dynamic_cast<const ast::CallExpr*>(e))
             if (auto* callee = dynamic_cast<const ast::VariableExpr*>(c->callee.get()))
-                return callee->name == "len"; // len 一定返回数值
+                return c->arguments.size() == 1 &&
+                       (callee->name == "len" || callee->name == "int" || callee->name == "float64");
         return false;
     }
 
@@ -252,8 +272,9 @@ private:
             return { "EkoValue::nil_()", EmitRes::VALUE }; // NONE
         }
         if (auto* v = dynamic_cast<const ast::VariableExpr*>(&e)) {
-            if (numVars.count(v->name)) return { v->name, EmitRes::NUM };
-            return { v->name, EmitRes::VALUE };
+            std::string name = (v->name == "this") ? "self" : v->name;
+            if (numVars.count(name)) return { name, EmitRes::NUM };
+            return { name, EmitRes::VALUE };
         }
         if (auto* u = dynamic_cast<const ast::UnaryExpr*>(&e)) {
             EmitRes op = emitExprRaw(*u->operand);
@@ -295,14 +316,37 @@ private:
             return { emitAssign(*a), EmitRes::VALUE };
         }
         if (auto* c = dynamic_cast<const ast::CallExpr*>(&e)) {
+            if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
+                if (classNames.count(ve->name))
+                    return { "EkoValue::map(new EkoMap())", EmitRes::VALUE };
+            } else if (auto* me = dynamic_cast<const ast::MemberExpr*>(c->callee.get())) {
+                if (auto* obj = dynamic_cast<const ast::VariableExpr*>(me->object.get())) {
+                    std::string objName = (obj->name == "this") ? "self" : obj->name;
+                    auto it = varClass.find(objName);
+                    if (it != varClass.end() && classMethods[it->second].count(me->member)) {
+                        std::string args;
+                        for (size_t i = 0; i < c->arguments.size(); ++i) {
+                            if (i) args += ", ";
+                            args += emitExprVal(*c->arguments[i]);
+                        }
+                        return { it->second + "_" + me->member + "(" + objName
+                                 + (args.empty() ? "" : ", " + args) + ")", EmitRes::VALUE };
+                    }
+                }
+            }
             std::string callee;
+            EmitRes::Kind resKind = EmitRes::VALUE;
             if (auto* ve = dynamic_cast<const ast::VariableExpr*>(c->callee.get())) {
                 std::string name = ve->name;
                 if (name == "print")      callee = "eko_println";
                 else if (name == "input") callee = "eko_input";
-                else if (name == "len")   callee = "eko_len";
+                else if (name == "len")   { callee = "eko_len"; resKind = EmitRes::NUM; }
                 else if (name == "split") callee = "eko_split";
                 else if (name == "has")   callee = "eko_has";
+                else if (name == "string") callee = "eko_to_string_val";
+                else if (name == "bool")  callee = "eko_to_bool";
+                else if (name == "int")   { callee = "eko_to_num_int"; resKind = EmitRes::NUM; }
+                else if (name == "float64") { callee = "eko_to_num_float"; resKind = EmitRes::NUM; }
                 else                      callee = name; // 用户函数
             } else {
                 callee = emitExprVal(*c->callee);
@@ -312,7 +356,11 @@ private:
                 if (i) args += ", ";
                 args += emitExprVal(*c->arguments[i]);
             }
-            return { callee + "(" + args + ")", EmitRes::VALUE };
+            if (c->arguments.empty() && (callee == "eko_to_num_int" || callee == "eko_to_num_float"))
+                args = "EkoValue::nil_()";
+            std::string code = callee + "(" + args + ")";
+            if (resKind == EmitRes::NUM && callee == "eko_len") code += ".num";
+            return { code, resKind };
         }
         if (auto* idx = dynamic_cast<const ast::IndexExpr*>(&e)) {
             return { "eko_index(" + emitExprVal(*idx->object) + ", " + emitExprVal(*idx->index) + ")", EmitRes::VALUE };
@@ -376,6 +424,9 @@ private:
             return o.str();
         }
         if (auto* v = dynamic_cast<const ast::VarStmt*>(&s)) {
+            if (auto* initCall = v->initializer ? dynamic_cast<const ast::CallExpr*>(v->initializer.get()) : nullptr)
+                if (auto* ve = dynamic_cast<const ast::VariableExpr*>(initCall->callee.get()))
+                    if (classNames.count(ve->name)) varClass[v->name] = ve->name;
             if (numVars.count(v->name)) {
                 if (v->initializer) {
                     EmitRes r = emitExprRaw(*v->initializer);
@@ -471,12 +522,10 @@ private:
         throw std::runtime_error("native backend: 不支持的语句类型");
     }
 
-    std::string emitFuncDef(const ast::FuncStmt& f, const std::string* nameOverride = nullptr) {
+    std::string emitFuncDef(const ast::FuncStmt& f, const std::string* nameOverride = nullptr, bool isMethod = false) {
         std::ostringstream o;
         std::string fname = nameOverride ? *nameOverride : f.name;
-        o << "EkoValue " << fname << "(";
-        for (size_t i = 0; i < f.params.size(); ++i) { if (i) o << ", "; o << "EkoValue " << f.params[i]; }
-        o << ") {\n";
+        o << "EkoValue " << fname << "(" << paramsCpp(f, isMethod) << ") {\n";
         for (auto& st : f.body->statements) o << emitStmt(*st, 1);
         o << "    return EkoValue::nil_();\n}\n\n";
         return o.str();

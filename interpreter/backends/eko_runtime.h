@@ -8,8 +8,9 @@
 #include <sstream>
 #include <vector>
 #include <unordered_map>
+#include <memory>
 
-// 容器类型（数组 / 字典）；native 侧以堆对象持有，对齐 VM 的 LIST/DICTIONARY。
+// 容器类型（数组 / 字典）；native 侧以共享所有权持有，对齐 VM 的 LIST/DICTIONARY 引用语义。
 struct EkoVec;
 struct EkoMap;
 
@@ -18,16 +19,16 @@ struct EkoValue {
     double num;
     bool boolean;
     std::string str;
-    EkoVec* vecPtr = nullptr;
-    EkoMap* mapPtr = nullptr;
+    std::shared_ptr<EkoVec> vecPtr;
+    std::shared_ptr<EkoMap> mapPtr;
 
     EkoValue() : type(T::NIL), num(0), boolean(false) {}
     static EkoValue number(double d) { EkoValue v; v.type = T::NUM; v.num = d; return v; }
     static EkoValue boolean_(bool b) { EkoValue v; v.type = T::BOOL; v.boolean = b; return v; }
     static EkoValue string_(const std::string& s) { EkoValue v; v.type = T::STR; v.str = s; return v; }
     static EkoValue nil_() { return EkoValue(); }
-    static EkoValue vec(EkoVec* v) { EkoValue x; x.type = T::OBJECT; x.vecPtr = v; return x; }
-    static EkoValue map(EkoMap* m) { EkoValue x; x.type = T::OBJECT; x.mapPtr = m; return x; }
+    static EkoValue vec(EkoVec* v);
+    static EkoValue map(EkoMap* m);
 
     bool isTrue() const {
         switch (type) {
@@ -39,12 +40,15 @@ struct EkoValue {
         }
         return false;
     }
-    bool isVec() const { return type == T::OBJECT && vecPtr != nullptr; }
-    bool isMap() const { return type == T::OBJECT && mapPtr != nullptr; }
+    bool isVec() const { return type == T::OBJECT && static_cast<bool>(vecPtr); }
+    bool isMap() const { return type == T::OBJECT && static_cast<bool>(mapPtr); }
 };
 
 struct EkoVec { std::vector<EkoValue> items; };
 struct EkoMap { std::unordered_map<std::string, EkoValue> items; };
+
+inline EkoValue EkoValue::vec(EkoVec* v) { EkoValue x; x.type = T::OBJECT; x.vecPtr.reset(v); return x; }
+inline EkoValue EkoValue::map(EkoMap* m) { EkoValue x; x.type = T::OBJECT; x.mapPtr.reset(m); return x; }
 
 // 与 VM::printValue 对齐的打印（整数值去尾零；浮点走默认 6 位有效数字）
 inline void eko_print_impl(std::ostream& out, const EkoValue& v) {
@@ -81,6 +85,30 @@ inline std::string eko_to_string(const EkoValue& v) {
     eko_print_impl(os, v);
     return os.str();
 }
+
+// ── 值类型转换（int / float64 / string / bool）──
+inline double eko_to_num_int(const EkoValue& v) {
+    switch (v.type) {
+        case EkoValue::T::NUM:  return std::trunc(v.num);
+        case EkoValue::T::BOOL: return v.boolean ? 1.0 : 0.0;
+        case EkoValue::T::STR:
+            try { return static_cast<double>(std::stoll(v.str)); } catch (...) { return 0.0; }
+        default: return 0.0; // NIL / OBJECT
+    }
+}
+inline double eko_to_num_float(const EkoValue& v) {
+    switch (v.type) {
+        case EkoValue::T::NUM:  return v.num;
+        case EkoValue::T::BOOL: return v.boolean ? 1.0 : 0.0;
+        case EkoValue::T::STR:
+            try { return std::stod(v.str); } catch (...) { return 0.0; }
+        default: return 0.0; // NIL / OBJECT
+    }
+}
+inline EkoValue eko_to_int(const EkoValue& v) { return EkoValue::number(eko_to_num_int(v)); }
+inline EkoValue eko_to_float(const EkoValue& v) { return EkoValue::number(eko_to_num_float(v)); }
+inline EkoValue eko_to_string_val(const EkoValue& v) { return EkoValue::string_(eko_to_string(v)); }
+inline EkoValue eko_to_bool(const EkoValue& v) { return EkoValue::boolean_(v.isTrue()); }
 
 inline void eko_println(const EkoValue& v) { eko_print_impl(std::cout, v); std::cout << std::endl; }
 inline void eko_println_str(const std::string& s) { std::cout << s << std::endl; }
